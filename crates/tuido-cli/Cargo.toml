@@ -1,0 +1,14 @@
+[package]
+name = "tuido-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tuido"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
