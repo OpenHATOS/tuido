@@ -21,6 +21,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "chrono"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+anyhow = "1.0.105"
+rmcp = { version = "3.13.0", features = ["server", "transport-io", "macros"] }
+schemars = "1.2.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
