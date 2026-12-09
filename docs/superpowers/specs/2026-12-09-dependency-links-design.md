@@ -1,4 +1,4 @@
-# tuido — dependency links and tracker URLs
+# tuido — dependency links, tracker URLs, descriptions and search
 
 Status: draft for approval.
 
@@ -19,6 +19,14 @@ unblocks the original.
 It also adds an optional **tracker URL** to each todo, so a todo that matches
 a GitHub issue (or a ticket elsewhere) can point at it.
 
+Two more additions from the user:
+
+- A **description** on each todo: longer detail than the one-line note, that
+  the user can read in the TUI and an agent can fetch when it needs it.
+- **Full-text search** in the database over every text field of a todo, so
+  the user and agents can find work by what it says, not only by browsing
+  the tree.
+
 ## Goals
 
 - A todo can wait on any number of other todos **in the same list**, and be
@@ -30,6 +38,10 @@ a GitHub issue (or a ticket elsewhere) can point at it.
 - The TUI, CLI and MCP all show what a blocked todo is waiting on.
 - An optional http(s) URL on each todo, shown in the TUI and CLI and
   returned to agents.
+- An optional description on each todo, viewable in the TUI and CLI and
+  fetchable by agents without bloating `list_todos`.
+- Full-text search over title, note, description and URL, in the current
+  list or across all lists, from the TUI, CLI and MCP.
 
 ## Non-goals
 
@@ -40,6 +52,10 @@ a GitHub issue (or a ticket elsewhere) can point at it.
 - Critical-path views, "what's ready next" ordering, or any graph library.
 - Fetching anything from the tracker (issue titles, state). The URL is a
   plain reference.
+- Editing the description inside the TUI's own input line. The TUI hands it
+  to `$EDITOR` instead.
+- Searching the activity log, or by status or actor. Search covers todo text
+  only.
 
 ## Anti-goals
 
@@ -70,6 +86,8 @@ a GitHub issue (or a ticket elsewhere) can point at it.
 - Links stay within one list.
 - Store links in their own table (approach 1).
 - Add an optional tracker URL field.
+- Add a description field that the user and agents can view.
+- Add full-text search in the database over all task fields.
 
 ## Design
 
@@ -90,9 +108,10 @@ a GitHub issue (or a ticket elsewhere) can point at it.
 - Reopening a blocker (done → pending or in progress) blocks its dependents
   again.
 
-### Data model (migration `0002_links_and_url.sql`)
+### Data model (migration `0002_links_url_description_search.sql`)
 
 - `ALTER TABLE todos ADD COLUMN url TEXT;`
+- `ALTER TABLE todos ADD COLUMN description TEXT;`
 - `UPDATE todos SET status = 'pending' WHERE status = 'blocked';` Notes stay as
   they are. (SQLite can't change the existing CHECK constraint in place; the
   service refuses `blocked` instead.)
@@ -102,13 +121,14 @@ a GitHub issue (or a ticket elsewhere) can point at it.
   (blocked_id, blocker_id))`, plus an index on `blocker_id`.
 - `Todo` gains:
   - `url: Option<String>`
+  - `description: Option<String>`
   - `blocked_by: Vec<String>`: ids of every todo it waits on, done or not, in
     the order the links were added. Lets agents and the CLI remove links.
   - `waiting_on: Vec<String>`: the subset of `blocked_by` not yet done.
   - `effective_status()` on `Todo` in `tuido-core`, from the rules above.
 - Both id lists are filled by the service on every read, including the todo
   carried in `TodoChanged`. Both default to empty when absent from JSON, and
-  `url` to `None`.
+  `url` and `description` to `None`.
 
 ### Link rules (enforced by the service)
 
@@ -132,13 +152,49 @@ a GitHub issue (or a ticket elsewhere) can point at it.
   no whitespace, and at most 2048 characters; otherwise `invalid`.
 - On update, an empty string clears it (as it does for `note`).
 
+### Description rules
+
+- Optional plain text (Markdown is fine, shown as-is), at most 64 KiB;
+  longer is `invalid`.
+- The note stays the short one-line "where this is at"; the description is
+  the long "what this is and how". (My call, so the two don't overlap.)
+- On update, an empty string clears it.
+- Activity records "description updated", not the text.
+
+### Full-text search
+
+- An FTS5 table (the bundled SQLite already has FTS5) indexing `title`,
+  `note`, `description` and `url`, kept in step with `todos` by
+  insert/update/delete triggers; the migration fills it from existing rows.
+  Tokenizer `unicode61 remove_diacritics 2`. "All task fields" means these
+  four text fields (my call: ids, timestamps, status and actor names aren't
+  worth searching by text).
+- Query handling: the input is split on whitespace and each word is matched
+  as a prefix, all words required (`"oauth"* AND "secr"*`). FTS5 operators
+  typed by the user are treated as plain words, so no input is a syntax
+  error. An empty query is `invalid`.
+- Ranking by `bm25` with title weighted highest (title 10, note 2,
+  description 1, URL 1).
+- Scope: the request's list by default; `all_lists: true` searches every
+  list on the machine.
+- Each hit carries the list key, todo id, title, effective status, and a
+  short snippet with the matched words marked (FTS5 `snippet()`, about 12
+  words, from whichever field matched). Done todos are included.
+- Limit: default 20, at most 100.
+
 ### Protocol (`tuido-core::protocol`)
 
 - `AddTodo` gains `url: Option<String>` and `blocks: Option<String>`. With
   `blocks`, the new todo is created and the named todo is linked to wait on
   it, in one transaction. `blocks` follows the link rules; if the link is
   refused, the todo is not created.
+- `AddTodo` and `UpdateTodo` gain `description: Option<String>`.
 - `UpdateTodo` gains `url: Option<String>`.
+- `GetList` todos include `description` (lists are small; the TUI needs it
+  for the detail pane). The MCP trims it, below.
+- New `Search { key, query, all_lists: bool, limit: Option<u32> }`, answered
+  with `Response::SearchResults { hits: Vec<SearchHit> }`, where `SearchHit {
+  key, id, title, status, snippet }`.
 - New `AddLink { key, id, blocker_id }` and `RemoveLink { key, id,
   blocker_id }`, both answered with `Response::Todo` carrying the updated
   blocked todo. Removing a link that doesn't exist is `not_found`.
@@ -154,21 +210,41 @@ a GitHub issue (or a ticket elsewhere) can point at it.
 - `add_todo` gains `url` and `blocks` (the id of the todo the new one
   unblocks).
 - `update_todo` gains `url`; its `status` no longer accepts `blocked`.
+- `add_todo` and `update_todo` gain `description`.
+- New tool `get_todo(id)`: the full todo, including description, note, URL,
+  and the titles (not just ids) of what it waits on and what waits on it.
+- New tool `search_todos(query, all_lists?, limit?)`: the hits above. Hits
+  from other lists show their list's display name and branch.
 - New tools `add_blocker(id, blocker_id)` and `remove_blocker(id,
   blocker_id)`.
 - `list_todos` compact output: `status` is the effective status, plus
-  `waiting_on` (ids) when non-empty, `blocked_by` (ids) when non-empty, and
-  `url` when set.
+  `waiting_on` (ids) when non-empty, `blocked_by` (ids) when non-empty,
+  `url` when set, and `has_description: true` instead of the text.
+- Write tools (`add_todo`, `update_todo`, `move_todo`, `add_blocker`,
+  `remove_blocker`) return the same compact form as `list_todos`, not the
+  full todo with timestamps and list id. (Found while using tuido on itself:
+  the full form wastes agent tokens.)
 - Instructions text: replace "mark it blocked with a note" with: "When you
   can't proceed, add a todo describing what would unblock it with
   `blocks` set to the stuck todo's id. Blocked status comes only from these
   links. Don't start a todo whose status is blocked."
-- Tool count goes from 6 to 8; the stdio test's expected list changes with
+- Instructions also say: put the detail of a todo in `description`, keep
+  `note` to one line, and use `search_todos` before adding a todo that may
+  already exist.
+- Tool count goes from 6 to 10; the stdio test's expected list changes with
   it.
 
 ### CLI (`tuido`)
 
-- `tuido add <title> [--parent ID] [--blocks ID] [--url URL]`.
+- `tuido add <title> [--parent ID] [--blocks ID] [--url URL]
+  [--description TEXT]`.
+- `tuido show <id>`: every field, the description in full, and the titles of
+  what it waits on and what waits on it.
+- `tuido describe <id> [TEXT]`: set the description; with no TEXT, read it
+  from stdin when stdin isn't a terminal, otherwise open `$EDITOR` (falling
+  back to `vi`) on the current text. An empty result clears it.
+- `tuido search <words…> [--all]`: one hit per line with glyph, title,
+  short id, snippet, and the list's name when `--all`.
 - `tuido block <id> <blocker-id>` and `tuido unblock <id> <blocker-id>`
   (both ids resolved like today's short ids).
 - `tuido ls` shows the effective status glyph (`[!]` for blocked), a
@@ -179,7 +255,19 @@ a GitHub issue (or a ticket elsewhere) can point at it.
 
 - `[!]` and red now mean effectively blocked. A blocked row shows
   `⧗ waiting on: <title>[, …]` after its title, dimmed, truncated to fit.
-- A todo with a URL shows a `↗` marker after its title.
+- A todo with a URL shows a `↗` marker after its title; one with a
+  description shows `≡`.
+- `v` toggles a **detail pane** under the tree that follows the selection:
+  title, effective status, URL, waits on / blocks (titles), note, then the
+  description, wrapped. `PgUp`/`PgDn` scroll it. The activity strip hides
+  while it's open.
+- `E` edits the description in `$EDITOR` (falling back to `vi`): the TUI
+  suspends, the editor opens on a temp file holding the current text, and on
+  exit the TUI resumes and saves the result if it changed.
+- `/` **searches** the current list: type words, Enter runs the service's
+  search, and the tree shows only the hits and their ancestors (ancestors
+  dimmed). The footer shows `search: <words> · n hits · esc clears`. Esc
+  clears; live updates keep coming and re-run the search.
 - `b` changes from "toggle blocked" to **add a blocker**: a prompt for the
   title of a new todo that the selected todo will wait on. The new todo goes
   at the end of the selected todo's siblings (same parent).
@@ -189,9 +277,10 @@ a GitHub issue (or a ticket elsewhere) can point at it.
   output discarded. Without a URL it shows a footer message.
 - `space` on a blocked todo: the service refuses it and the footer shows its
   message (the existing error path).
-- Footer hints: add `b blocker` after `a add`. `u` and `o` appear only in
-  the key table in `docs/cli-and-tui.md`, not in the footer (my call: no
-  help screen in this change).
+- Footer hints: add `b blocker` after `a add`, and `/ search`, `v detail`
+  after that. `u`, `o` and `E` appear only in the key table in
+  `docs/cli-and-tui.md`, not in the footer (my call: no help screen in this
+  change).
 
 ### Docs
 
@@ -208,5 +297,6 @@ push is part of the change.
 - How the loop check is written (a DFS over the list's links is enough).
 - Whether `blocked_by`/`waiting_on` are filled with one query per list or per
   todo; lists are small.
+- Detail pane height and layout, within "under the tree".
 - Exact wording of error and activity messages, within the rules above.
 - Test layout, following the existing per-crate pattern.
