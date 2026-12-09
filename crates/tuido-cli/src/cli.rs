@@ -25,6 +25,34 @@ pub enum Command {
         /// Id (or unique id suffix) of the parent todo.
         #[arg(long)]
         parent: Option<String>,
+        /// Id of an existing todo that will wait on this new one.
+        #[arg(long)]
+        blocks: Option<String>,
+        /// Tracker link (issue or ticket), http(s).
+        #[arg(long)]
+        url: Option<String>,
+        /// Long-form detail.
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Make a todo wait on another.
+    Block { id: String, blocker: String },
+    /// Stop a todo waiting on another.
+    Unblock { id: String, blocker: String },
+    /// Print everything about one todo.
+    Show { id: String },
+    /// Set a todo's description: from TEXT, from stdin when piped, or in $EDITOR.
+    Describe { id: String, text: Option<String> },
+    /// Full-text search: open todos in this list unless --all / --done.
+    Search {
+        #[arg(required = true, num_args = 1..)]
+        words: Vec<String>,
+        /// Search every list on this machine.
+        #[arg(long)]
+        all: bool,
+        /// Include done todos.
+        #[arg(long)]
+        done: bool,
     },
     /// Print the list as a tree.
     Ls,
@@ -46,7 +74,7 @@ mod tests {
         assert!(Cli::try_parse_from(["tuido"]).unwrap().command.is_none());
         let c = Cli::try_parse_from(["tuido", "add", "x", "--parent", "p1"]).unwrap();
         assert!(
-            matches!(c.command, Some(Command::Add { title, parent: Some(p) }) if title == "x" && p == "p1")
+            matches!(c.command, Some(Command::Add { title, parent: Some(p), .. }) if title == "x" && p == "p1")
         );
         let c = Cli::try_parse_from(["tuido", "move-list", "old", "new"]).unwrap();
         assert!(
@@ -68,5 +96,58 @@ mod tests {
         assert_eq!(c.branch.as_deref(), Some("feat/x"));
         let c = Cli::try_parse_from(["tuido", "-b", "main"]).unwrap();
         assert_eq!(c.branch.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn parses_new_commands() {
+        let c = Cli::try_parse_from([
+            "tuido",
+            "add",
+            "x",
+            "--blocks",
+            "a",
+            "--url",
+            "https://e.x",
+            "--description",
+            "d",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::Add { blocks: Some(b), url: Some(_), description: Some(_), .. }) if b == "a"
+        ));
+        let c = Cli::try_parse_from(["tuido", "block", "a", "b"]).unwrap();
+        assert!(
+            matches!(c.command, Some(Command::Block { id, blocker }) if id == "a" && blocker == "b")
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["tuido", "unblock", "a", "b"])
+                .unwrap()
+                .command,
+            Some(Command::Unblock { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tuido", "show", "a"]).unwrap().command,
+            Some(Command::Show { .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tuido", "describe", "a"])
+                .unwrap()
+                .command,
+            Some(Command::Describe { text: None, .. })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["tuido", "describe", "a", "text"])
+                .unwrap()
+                .command,
+            Some(Command::Describe { text: Some(_), .. })
+        ));
+        let c =
+            Cli::try_parse_from(["tuido", "search", "oauth", "secret", "--all", "--done"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::Search { words, all: true, done: true }) if words == ["oauth", "secret"]
+        ));
+        assert!(Cli::try_parse_from(["tuido", "search"]).is_err());
     }
 }

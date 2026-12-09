@@ -1,11 +1,13 @@
 //! Non-interactive subcommands.
 
+use std::io::{IsTerminal, Read};
+
 use anyhow::{Result, bail};
 use tuido_core::client::{ServiceClient, ensure_running};
 use tuido_core::config::Config;
-use tuido_core::model::{ListKey, Status, Todo};
+use tuido_core::model::{ListKey, Status, Todo, dependents};
 use tuido_core::paths::{self, Paths};
-use tuido_core::protocol::{Request, Response};
+use tuido_core::protocol::{Request, Response, SearchHit};
 use tuido_core::tree::{build_tree, flatten};
 
 use crate::cli::Command;
@@ -22,19 +24,24 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
     match command {
         Command::Init => unreachable!("handled above"),
         Command::Ls => print!("{}", render_ls(todos(&mut c, &key).await?)),
-        Command::Add { title, parent } => {
-            let parent_id = match parent {
-                Some(p) => Some(resolve_id(&todos(&mut c, &key).await?, &p)?),
-                None => None,
-            };
+        Command::Add {
+            title,
+            parent,
+            blocks,
+            url,
+            description,
+        } => {
+            let list = todos(&mut c, &key).await?;
+            let parent_id = parent.map(|p| resolve_id(&list, &p)).transpose()?;
+            let blocks = blocks.map(|b| resolve_id(&list, &b)).transpose()?;
             let req = Request::AddTodo {
                 key,
                 parent_id,
                 title,
                 note: None,
-                url: None,
-                description: None,
-                blocks: None,
+                url,
+                description,
+                blocks,
             };
             if let Response::Todo { todo } = c.call(USER, req).await? {
                 println!("added {}  {}", short_id(&todo.id), todo.title);
@@ -66,6 +73,94 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
             )
             .await?;
             println!("deleted {}", short_id(&id));
+        }
+        cmd @ (Command::Block { .. } | Command::Unblock { .. }) => {
+            let block = matches!(cmd, Command::Block { .. });
+            let (Command::Block { id, blocker } | Command::Unblock { id, blocker }) = cmd else {
+                unreachable!("matched above")
+            };
+            let list = todos(&mut c, &key).await?;
+            let (id, blocker_id) = (resolve_id(&list, &id)?, resolve_id(&list, &blocker)?);
+            let title = |i: &str| {
+                list.iter()
+                    .find(|t| t.id == i)
+                    .map_or_else(String::new, |t| t.title.clone())
+            };
+            let (a, b) = (title(&id), title(&blocker_id));
+            let req = if block {
+                Request::AddLink {
+                    key,
+                    id,
+                    blocker_id,
+                }
+            } else {
+                Request::RemoveLink {
+                    key,
+                    id,
+                    blocker_id,
+                }
+            };
+            c.call(USER, req).await?;
+            let verb = if block {
+                "now waits on"
+            } else {
+                "no longer waits on"
+            };
+            println!("\"{a}\" {verb} \"{b}\"");
+        }
+        Command::Show { id } => {
+            let list = todos(&mut c, &key).await?;
+            let id = resolve_id(&list, &id)?;
+            print!("{}", render_show(&list, &id));
+        }
+        Command::Describe { id, text } => {
+            let list = todos(&mut c, &key).await?;
+            let id = resolve_id(&list, &id)?;
+            let new = match text {
+                Some(t) => Some(t),
+                None if !std::io::stdin().is_terminal() => {
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    Some(s.strip_suffix('\n').unwrap_or(&s).to_string())
+                }
+                None => {
+                    let current = list
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.description.clone())
+                        .unwrap_or_default();
+                    crate::editor::edit(&current)?
+                }
+            };
+            let Some(description) = new else {
+                println!("unchanged");
+                return Ok(());
+            };
+            let req = Request::UpdateTodo {
+                key,
+                id,
+                title: None,
+                note: None,
+                status: None,
+                url: None,
+                description: Some(description),
+            };
+            if let Response::Todo { todo } = c.call(USER, req).await? {
+                println!("described {}  {}", short_id(&todo.id), todo.title);
+            }
+        }
+        Command::Search { words, all, done } => {
+            let req = Request::Search {
+                key: key.clone(),
+                query: words.join(" "),
+                all_lists: all,
+                include_done: done,
+                limit: None,
+            };
+            match c.call(USER, req).await? {
+                Response::SearchResults { hits } => print!("{}", render_hits(&hits, &key)),
+                other => bail!("unexpected reply: {other:?}"),
+            }
         }
         Command::MoveList { from, to } => {
             let from = ListKey {
@@ -135,19 +230,117 @@ pub fn status_glyph(s: Status) -> &'static str {
     }
 }
 
-/// `tuido ls` output: one line per todo, two spaces of indent per level.
+/// `tuido ls` output: one line per todo, two spaces of indent per level,
+/// what a blocked todo waits on, and its url.
 pub fn render_ls(todos: Vec<Todo>) -> String {
+    let titles: std::collections::HashMap<String, String> = todos
+        .iter()
+        .map(|t| (t.id.clone(), t.title.clone()))
+        .collect();
     let roots = build_tree(todos);
     let mut out = String::new();
     for (depth, n) in flatten(&roots, &|_| false) {
         let t = &n.todo;
         out.push_str(&format!(
-            "{}{} {}  {}\n",
+            "{}{} {}  {}",
             "  ".repeat(depth),
-            status_glyph(t.status),
+            status_glyph(t.effective_status()),
             t.title,
             short_id(&t.id)
         ));
+        if t.effective_status() == Status::Blocked {
+            let names: Vec<&str> = t
+                .waiting_on
+                .iter()
+                .map(|b| titles.get(b).map_or(b.as_str(), String::as_str))
+                .collect();
+            out.push_str(&format!("  waiting on: {}", names.join(", ")));
+        }
+        if let Some(u) = &t.url {
+            out.push_str(&format!("  {u}"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub fn status_name(s: Status) -> &'static str {
+    match s {
+        Status::Pending => "pending",
+        Status::InProgress => "in progress",
+        Status::Done => "done",
+        Status::Blocked => "blocked",
+    }
+}
+
+/// `tuido show`: every field, what it waits on and blocks, then the
+/// description.
+pub fn render_show(todos: &[Todo], id: &str) -> String {
+    let Some(t) = todos.iter().find(|t| t.id == id) else {
+        return format!("no todo {id}\n");
+    };
+    let line = |o: &Todo| {
+        format!(
+            "  {} {}  {}\n",
+            status_glyph(o.effective_status()),
+            o.title,
+            short_id(&o.id)
+        )
+    };
+    let mut out = format!(
+        "{}\nstatus: {}\nid: {}\n",
+        t.title,
+        status_name(t.effective_status()),
+        t.id
+    );
+    if let Some(u) = &t.url {
+        out.push_str(&format!("url: {u}\n"));
+    }
+    let waits: Vec<&Todo> = t
+        .blocked_by
+        .iter()
+        .filter_map(|b| todos.iter().find(|o| &o.id == b))
+        .collect();
+    if !waits.is_empty() {
+        out.push_str("waits on:\n");
+        waits.into_iter().for_each(|o| out.push_str(&line(o)));
+    }
+    let blocks = dependents(todos, id);
+    if !blocks.is_empty() {
+        out.push_str("blocks:\n");
+        blocks.into_iter().for_each(|o| out.push_str(&line(o)));
+    }
+    if let Some(n) = &t.note {
+        out.push_str(&format!("note: {n}\n"));
+    }
+    if let Some(d) = &t.description {
+        out.push_str(&format!("\n{d}\n"));
+    }
+    out
+}
+
+/// `tuido search`: one hit per line; hits from other lists name their list.
+pub fn render_hits(hits: &[SearchHit], current: &ListKey) -> String {
+    if hits.is_empty() {
+        return "no matches\n".into();
+    }
+    let mut out = String::new();
+    for h in hits {
+        out.push_str(&format!(
+            "{} {}  {}  {}",
+            status_glyph(h.status),
+            h.title,
+            short_id(&h.id),
+            h.snippet
+        ));
+        if &h.key != current {
+            let label = match &h.key.branch {
+                Some(b) => format!("{} @ {b}", h.key.display_name()),
+                None => h.key.display_name(),
+            };
+            out.push_str(&format!("  ({label})"));
+        }
+        out.push('\n');
     }
     out
 }
@@ -157,6 +350,7 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use tuido_core::model::{Status, Todo};
+    use tuido_core::protocol::SearchHit;
 
     fn todo(id: &str) -> Todo {
         Todo {
@@ -225,5 +419,71 @@ mod tests {
         b.status = Status::Done;
         let out = render_ls(vec![a, b]);
         assert_eq!(out, "[~] parent  aaaaaaaa\n  [x] child  bbbbbbbb\n");
+    }
+
+    fn blocked_pair() -> Vec<Todo> {
+        let mut a = todo("id-aaaaaaaa");
+        a.title = "OAuth callback".into();
+        a.blocked_by = vec!["id-bbbbbbbb".into()];
+        a.waiting_on = vec!["id-bbbbbbbb".into()];
+        a.url = Some("https://x.test/42".into());
+        a.note = Some("stuck".into());
+        let mut b = todo("id-bbbbbbbb");
+        b.title = "Get secret".into();
+        b.description = Some("Ask ops for the client secret.".into());
+        vec![a, b]
+    }
+
+    #[test]
+    fn ls_shows_blocked_with_waiting_on_and_url() {
+        let out = render_ls(blocked_pair());
+        let line = out.lines().next().unwrap();
+        assert!(line.starts_with("[!] OAuth callback"), "{line}");
+        assert!(line.contains("waiting on: Get secret"), "{line}");
+        assert!(line.ends_with("https://x.test/42"), "{line}");
+    }
+
+    #[test]
+    fn show_lists_relations_and_description() {
+        let todos = blocked_pair();
+        let a = render_show(&todos, "id-aaaaaaaa");
+        assert!(a.starts_with("OAuth callback\n"), "{a}");
+        assert!(a.contains("status: blocked"), "{a}");
+        assert!(a.contains("id: id-aaaaaaaa"), "{a}");
+        assert!(a.contains("url: https://x.test/42"), "{a}");
+        assert!(a.contains("waits on:"), "{a}");
+        assert!(a.contains("[ ] Get secret"), "{a}");
+        assert!(a.contains("note: stuck"), "{a}");
+        let b = render_show(&todos, "id-bbbbbbbb");
+        assert!(b.contains("blocks:"), "{b}");
+        assert!(b.contains("OAuth callback"), "{b}");
+        assert!(b.ends_with("Ask ops for the client secret.\n"), "{b}");
+    }
+
+    #[test]
+    fn hits_mark_other_lists() {
+        let here = ListKey {
+            project: "/home/u/src/tuido/.git".into(),
+            branch: Some("main".into()),
+        };
+        let there = ListKey {
+            branch: Some("feat".into()),
+            ..here.clone()
+        };
+        let hit = |key: ListKey, id: &str| SearchHit {
+            key,
+            id: id.into(),
+            title: format!("t {id}"),
+            status: Status::Pending,
+            snippet: "[t] x".into(),
+        };
+        let out = render_hits(
+            &[hit(here.clone(), "id-11111111"), hit(there, "id-22222222")],
+            &here,
+        );
+        let lines: Vec<_> = out.lines().collect();
+        assert_eq!(lines[0], "[ ] t id-11111111  11111111  [t] x");
+        assert!(lines[1].ends_with("(src/tuido @ feat)"), "{}", lines[1]);
+        assert_eq!(render_hits(&[], &here), "no matches\n");
     }
 }

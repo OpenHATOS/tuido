@@ -45,3 +45,104 @@ fn ls_fails_cleanly_without_service() {
     assert!(err.contains("service unavailable"), "{err}");
     assert!(!err.contains("panicked"), "{err}");
 }
+
+/// The real `tuido-service`, next to the `tuido` binary. `cargo test -p
+/// tuido-cli` doesn't build other packages' binaries, so build it if needed.
+fn service_bin() -> std::path::PathBuf {
+    let bin = std::path::Path::new(env!("CARGO_BIN_EXE_tuido")).with_file_name("tuido-service");
+    if !bin.exists() {
+        let ok = Command::new(env!("CARGO"))
+            .args(["build", "-p", "tuido-service"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "building tuido-service failed");
+    }
+    bin
+}
+
+/// Stops the auto-started service even if the test fails.
+struct Home {
+    tmp: tempfile::TempDir,
+}
+
+impl Home {
+    fn new() -> Home {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("h");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[service]\npath = {:?}\n",
+                service_bin().display().to_string()
+            ),
+        )
+        .unwrap();
+        Home { tmp }
+    }
+
+    fn run(&self, args: &[&str], stdin: Option<&str>) -> std::process::Output {
+        use std::io::Write;
+        let mut child = tuido()
+            .args(args)
+            .env("TUIDO_HOME", self.tmp.path().join("h"))
+            .current_dir(self.tmp.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        if let Some(text) = stdin {
+            pipe.write_all(text.as_bytes()).unwrap();
+        }
+        drop(pipe);
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, args: &[&str], stdin: Option<&str>) -> String {
+        let out = self.run(args, stdin);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let lock = self.tmp.path().join("h").join("serve.lock");
+        if let Ok(pid) = std::fs::read_to_string(lock)
+            && !pid.trim().is_empty()
+        {
+            let _ = Command::new("kill").args(["-TERM", pid.trim()]).status();
+        }
+    }
+}
+
+/// `added <short id>  <title>` → short id.
+fn added_id(out: &str) -> String {
+    out.split_whitespace().nth(1).unwrap().to_string()
+}
+
+#[test]
+fn block_search_describe_end_to_end() {
+    let h = Home::new();
+    let oauth = added_id(&h.ok(&["add", "OAuth callback"], None));
+    let secret = added_id(&h.ok(&["add", "Get secret", "--blocks", &oauth], None));
+    let ls = h.ok(&["ls"], None);
+    assert!(ls.contains("[!] OAuth callback"), "{ls}");
+    assert!(ls.contains("waiting on: Get secret"), "{ls}");
+    let done = h.run(&["done", &oauth], None);
+    assert!(!done.status.success());
+    assert!(String::from_utf8_lossy(&done.stderr).contains("waiting on"));
+    h.ok(&["describe", &secret], Some("rotate keys"));
+    let found = h.ok(&["search", "rotate"], None);
+    assert!(found.contains("Get secret"), "{found}");
+    let show = h.ok(&["show", &secret], None);
+    assert!(show.contains("rotate keys"), "{show}");
+    assert!(show.contains("blocks:"), "{show}");
+}
