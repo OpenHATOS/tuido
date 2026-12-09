@@ -94,17 +94,17 @@ development work (by the user and by agents) can start from immediately.
 ### Architecture: background service owns the DB (user chose option A)
 
 ```
- Claude Code ──stdio──▶ tuido mcp ─┐
- Claude Code ──stdio──▶ tuido mcp ─┤  Unix socket        ┌──────────────┐
- user pane ───────────▶ tuido (TUI)┼──~/.tuido/tuido.sock─▶ tuido serve │──▶ tuido.db
- shell ───────────────▶ tuido add  ┘  NDJSON requests    │  (service)   │
-                                      + event stream     └──────────────┘
+ Claude Code ──stdio──▶ tuido-mcp ─┐
+ Claude Code ──stdio──▶ tuido-mcp ─┤  Unix socket         ┌───────────────┐
+ user pane ───────────▶ tuido (TUI)┼──~/.tuido/tuido.sock─▶ tuido-service │──▶ tuido.db
+ shell ───────────────▶ tuido add  ┘  NDJSON requests     │               │
+                                      + event stream      └───────────────┘
 ```
 
-- `tuido serve` (the service) is the only process that opens `tuido.db`.
+- `tuido-service` is the only process that opens `tuido.db`.
 - Clients (MCP server, TUI, CLI subcommands) talk to it over the Unix socket.
 - The TUI subscribes and receives change events, so the pane updates live.
-- **Auto-start**: any client that cannot connect spawns `tuido serve
+- **Auto-start**: any client that cannot connect spawns `tuido-service
   --daemon` detached, then retries connecting with a short backoff. A lock
   file (`~/.tuido/serve.lock`) prevents two services racing. (Stubbed in the
   skeleton; the doc and function signature exist.)
@@ -116,9 +116,9 @@ Cargo.toml                 # [workspace], shared deps, lints, edition 2024
 rust-toolchain.toml        # stable
 crates/
   tuido-core/              # shared lib
-  tuido-service/           # lib: daemon (socket server + SQLite store)
-  tuido-mcp/               # lib: MCP server (stdio) -> service client
-  tuido-cli/               # bin `tuido`: CLI + TUI, depends on the other three
+  tuido-service/           # bin `tuido-service`: daemon (socket server + SQLite store)
+  tuido-mcp/               # bin `tuido-mcp`: MCP server (stdio) -> service client
+  tuido-cli/               # bin `tuido`: CLI + TUI
 docs/
   architecture.md
   data-model.md
@@ -133,8 +133,16 @@ AGENTS.md
 CLAUDE.md                  # one line: see AGENTS.md
 ```
 
-One binary, `tuido`, so MCP config is simply `command: "tuido", args: ["mcp"]`.
-Service and MCP are libraries consumed by `tuido-cli`.
+**Three separate binaries** (user decision, 2026-12-09): `tuido` (TUI + CLI),
+`tuido-service`, and `tuido-mcp`. Each binary crate depends only on
+`tuido-core`; none depends on another binary crate. SQLite/`rusqlite` is a
+dependency of `tuido-service` only; `rmcp` of `tuido-mcp` only;
+`ratatui`/`crossterm` of `tuido-cli` only. MCP config is
+`command: "tuido-mcp"`.
+
+**Finding the service binary for auto-start**: `config.toml`
+`service.path` if set, else a `tuido-service` file next to the current
+executable (`std::env::current_exe()`), else `tuido-service` on `PATH`.
 
 ### tuido-core (shared lib)
 
@@ -158,12 +166,15 @@ Service and MCP are libraries consumed by `tuido-cli`.
   Signatures + stub bodies returning `Error::NotImplemented`.
 - `error` — `thiserror` error type.
 
-### tuido-service
+### tuido-service (binary `tuido-service`)
+
+- `clap` args: `--daemon` (detach; logs to `~/.tuido/tuido.log`), otherwise
+  runs in the foreground logging to stderr. Calls `bootstrap()` on start.
 
 - `store` — SQLite via `rusqlite` (bundled). Schema in
   `migrations/0001_init.sql`, applied with `PRAGMA user_version`.
   **Migration runner implemented** (opening the DB creates the schema) so
-  `tuido serve` bootstrapping the DB works end to end. CRUD methods stubbed.
+  `tuido-service` bootstrapping the DB works end to end. CRUD methods stubbed.
 - `server` — tokio Unix socket listener, per-connection NDJSON loop, a
   `tokio::sync::broadcast` channel for events. Skeleton accepts connections and
   answers `Ping` and returns `NotImplemented` for everything else.
@@ -171,12 +182,15 @@ Service and MCP are libraries consumed by `tuido-cli`.
   as integer, index on `(list_id, parent_id, position)`), `activity`.
   WAL mode, `foreign_keys=ON`.
 
-### tuido-mcp
+### tuido-mcp (binary `tuido-mcp`)
+
+- Calls `bootstrap()` on start. Logs to stderr only (stdout is the MCP
+  channel).
 
 - Uses `rmcp` (official Rust MCP SDK), stdio transport.
 - Resolves `ListKey` from cwd at startup.
 - **Connects lazily** (builder-check call): the MCP handshake and tool listing
-  never need the service, so `tuido mcp` works in Claude Code even against
+  never need the service, so `tuido-mcp` works in Claude Code even against
   the skeleton. Each tool call connects (via `ensure_running`) on demand; in
   the skeleton that yields a tool error "not implemented yet".
 - **Actor attribution** (builder-check call): it is not confirmed that Claude
@@ -193,7 +207,7 @@ Service and MCP are libraries consumed by `tuido-cli`.
 ### tuido-cli (binary `tuido`)
 
 - `clap` derive. `tuido` with no args opens the TUI. Subcommands:
-  `serve [--daemon]`, `mcp`, `add <title> [--parent <id>]`, `ls`,
+  `add <title> [--parent <id>]`, `ls`,
   `done <id>`, `rm <id>`, `move-list <from> <to>`, `init` (just runs
   bootstrap and prints paths — **implemented**).
 - **When the service is unreachable** (builder-check call): `add/ls/done/rm/
