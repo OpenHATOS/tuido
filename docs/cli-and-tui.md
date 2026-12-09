@@ -10,8 +10,12 @@ position) picks another branch of the same repository.
 |---|---|
 | `tuido` | open the TUI |
 | `tuido init` | create `~/.tuido` (or `$TUIDO_HOME`) and default config; print paths |
-| `tuido ls` | print the tree: `[~] title  <short id>` |
-| `tuido add <title> [--parent <id>]` | add a todo, optionally nested |
+| `tuido ls` | print the tree: `[~] title  <short id>`, plus `waiting on: …` on blocked todos and the url |
+| `tuido add <title> [--parent <id>] [--blocks <id>] [--url <url>] [--description <text>]` | add a todo, optionally nested; `--blocks` makes that todo wait on the new one |
+| `tuido show <id>` | every field, what it waits on and blocks, then the description |
+| `tuido describe <id> [text]` | set the description: from `text`, else from stdin when piped, else in `$EDITOR` (default `vi`); empty clears |
+| `tuido block <id> <blocker>` / `tuido unblock <id> <blocker>` | make a todo wait on another, or stop |
+| `tuido search <words…> [--all] [--done]` | full-text search: open todos in this list, or every list with `--all`, done ones too with `--done` |
 | `tuido done <id>` | mark done |
 | `tuido rm <id>` | delete (with children) |
 | `tuido move-list <from> <to>` | re-key a list from one branch name to another in this repo, e.g. after `git branch -m` |
@@ -31,19 +35,21 @@ Errors print `tuido: <message>` to stderr and exit 1.
      [x] Add users table migration
    ▾ [~] Login endpoint
        [ ] Rate limiting
-     [!] OAuth callback — need client secret
- ▸ [ ] Write docs (2)
+     [!] OAuth callback ⧗ waiting on: Get OAuth client secret
+     [ ] Get OAuth client secret ≡
+ ▸ [ ] Write docs ↗ (2)
  ─────────────────────────────────────────────────────────
  14:02 claude-code:3f2a9c1e  status → done: "Add users table migration"
- q quit  j/k move  space status  a add  A child  e edit  d del  b block  ⏎ fold
+ q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold
 ```
 
 - Header: repository (last two path parts) and branch; `● live` while
   subscribed to the service, `○ offline` otherwise (it retries every second,
   starting the service if needed).
-- Tree: `[ ]` pending, `[~]` in progress, `[x]` done, `[!]` blocked. `▾`/`▸`
-  mark expanded/folded parents; folded parents show their descendant count.
-  Notes follow the title after `—`.
+- Tree: `[ ]` pending, `[~]` in progress, `[x]` done, `[!]` blocked (waiting
+  on an open todo; `⧗ waiting on:` names them). `≡` marks a description, `↗`
+  a url. `▾`/`▸` mark expanded/folded parents; folded parents show their
+  descendant count. Notes follow the title after `—`.
 - Activity: the three most recent changes, local time.
 - Footer: key hints (most important first, so narrow panes lose the least),
   the input prompt, or the last error.
@@ -52,8 +58,11 @@ Errors print `tuido: <message>` to stderr and exit 1.
 |---|---|
 | `j`/`↓`, `k`/`↑` | move |
 | `⏎` / `Tab` | fold/unfold |
-| `space` | cycle status: pending → in progress → done → pending (blocked → in progress) |
-| `b` | toggle blocked |
+| `space` | cycle status: pending → in progress → done → pending. On a blocked todo the service refuses and the footer says what it waits on |
+| `b` | add a blocker: type the title of a new todo the selected one will wait on (it goes among the selected todo's siblings) |
+| `u` | edit the url (empty clears) |
+| `o` | open the url (`xdg-open`, or `open` on macOS) |
+| `E` | edit the description in `$EDITOR` (default `vi`); the TUI steps aside and comes back when the editor exits |
 | `a` | add a sibling of the selected todo (top level on an empty list) |
 | `A` | add a child of the selected todo |
 | `e` | edit title |

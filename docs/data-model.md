@@ -1,7 +1,9 @@
 # Data model
 
 Types: `crates/tuido-core/src/model.rs`. Schema:
-`crates/tuido-service/migrations/0001_init.sql`.
+`crates/tuido-service/migrations/` (`0001_init.sql`, then
+`0002_links_url_description_search.sql`; the database is at schema version
+2).
 
 ## List keys
 
@@ -33,8 +35,12 @@ in `UNIQUE (project, branch)`, so the store looks lists up with
 | `list_id` | owning list |
 | `parent_id` | `null` for top level; nesting to any depth |
 | `title` | required, trimmed, non-empty |
-| `note` | optional; updating with `""` clears it |
-| `status` | `pending` · `in_progress` · `done` · `blocked` |
+| `note` | optional one-line status; updating with `""` clears it |
+| `description` | optional long-form detail, at most 64 KiB; `""` clears it |
+| `url` | optional tracker link (issue, ticket): `http://` or `https://`, no whitespace, at most 2048 chars; `""` clears it |
+| `status` | stored: `pending` · `in_progress` · `done`. See [Blocked](#blocked) |
+| `blocked_by` | ids of every todo this one waits on, done or not, in link order (filled by the service) |
+| `waiting_on` | the subset of `blocked_by` that isn't done yet (filled by the service) |
 | `position` | order among siblings (same parent), `0..n` |
 | `created_at`/`updated_at` | UTC |
 | `created_by`/`updated_by` | actor strings (see below) |
@@ -46,11 +52,54 @@ in `UNIQUE (project, branch)`, so the store looks lists up with
 - **Moving** under itself or a descendant is rejected (`invalid`). A parent
   must be in the same list (`not_found` otherwise).
 
+## Blocked
+
+Nobody sets "blocked". A todo waits on other todos through **links**
+(`todo_links`), and its **effective status** is `blocked` while it isn't done
+and anything in `waiting_on` isn't done; otherwise it is the stored status
+(`Todo::effective_status`). Everything that displays a status shows the
+effective one.
+
+- Setting `status: blocked` is refused (`invalid`): add a blocker todo
+  instead. When an agent gets stuck it creates a todo saying what would
+  unblock it, with `blocks` set to the stuck todo.
+- Setting `in_progress` or `done` on a blocked todo is refused (`invalid`,
+  naming the blockers). `pending` is always allowed.
+- A todo already `in_progress` that gains a blocker shows as blocked and
+  returns to in progress when unblocked. Reopening a done blocker blocks its
+  dependents again.
+
+Link rules: both todos must be in the same list (`not_found` otherwise); no
+self-links and no loops (A waits on B waits on A), both `invalid`; adding a
+blocker to a done todo is `invalid` ("reopen it first"); adding an existing
+link is a no-op. Links ignore the tree: a todo may wait on its parent or
+child. Deleting a todo deletes its links, which can unblock its dependents.
+
+Migration 0002 turned every stored `blocked` into `pending`, keeping notes.
+
+## Search
+
+`todos_fts` is an FTS5 index of `title`, `note`, `description` and `url`
+(tokenizer `unicode61 remove_diacritics 2`, so `cafe` finds `Café`), kept in
+step by triggers. It's a self-contained FTS table keyed by an unindexed `id`
+column, not an external-content index: `todos` has a TEXT primary key, so its
+implicit rowid can change on `VACUUM`, which would silently break an index
+keyed on it.
+
+Queries are words, not FTS syntax: each word matches as a prefix (`secr`
+finds `secret`), all words are required, and quotes, `*`, `AND`/`OR`/`NEAR`
+and the like are plain text. Words with no letters or digits are dropped; a
+query with no words left is `invalid`. Hits rank by bm25 with title weighted
+highest (title 10, note 2, description 1, url 1). Scope is the request's list
+unless `all_lists`; done todos are left out unless `include_done`.
+
 ## Activity log
 
 Every write appends `{ actor, action, summary, todo_id, at }` in the same
-transaction: actions `add`, `update`, `move`, `delete`, `move_list`. The
-summary is human-readable (`status → done: "Write docs"`). Reads are not
+transaction: actions `add`, `update`, `move`, `delete`, `move_list`,
+`linked`, `unlinked`. The summary is human-readable (`status → done: "Write
+docs"`, `"OAuth callback" now waits on "Get secret"`); a description change
+is logged as `description`, never with its text. Reads are not
 logged. `GetActivity` returns newest first.
 
 ## Actors

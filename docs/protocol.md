@@ -32,13 +32,27 @@ Every request except `Ping` carries a `ListKey`
 |---|---|---|
 | `Ping` | — | `Pong` |
 | `GetList` | `key` | `List { list: TodoList\|null, todos: [Todo] }`: flat, ordered by parent then position |
-| `AddTodo` | `key, parent_id?, title, note?` | `Todo { todo }` |
-| `UpdateTodo` | `key, id, title?, note?, status?` | `Todo { todo }`; `note: ""` clears |
+| `AddTodo` | `key, parent_id?, title, note?, url?, description?, blocks?` | `Todo { todo }`; with `blocks`, that existing todo now waits on the new one (one transaction: if the link is refused, nothing is created) |
+| `UpdateTodo` | `key, id, title?, note?, status?, url?, description?` | `Todo { todo }`; `""` clears `note`, `url`, `description`; `status: blocked` is refused |
 | `MoveTodo` | `key, id, parent_id?, position?` | `Todo { todo }`; `parent_id: null` = top level, `position: null` = append |
 | `DeleteTodo` | `key, id` | `Deleted { id }` (descendants go too) |
 | `GetActivity` | `key, limit?` | `Activity { entries }`, newest first; default 20, max 500 |
 | `MoveList` | `from, to` (both `ListKey`) | `ListMoved`; `to` must not exist |
 | `Subscribe` | `key` | `Subscribed`, then events (below) |
+| `AddLink` | `key, id, blocker_id` | `Todo { todo }`: the todo that now waits |
+| `RemoveLink` | `key, id, blocker_id` | `Todo { todo }`; `not_found` if there was no such link |
+| `Search` | `key, query, all_lists?, include_done?, limit?` | `SearchResults { hits: [{key, id, title, status, snippet}] }`; default 20, max 100 |
+
+Every `Todo` in a response carries `blocked_by` and `waiting_on` (see
+[data-model.md](data-model.md#blocked)); its `status` is the stored one, and
+clients show `effective_status()`. A search hit's `status` is already
+effective; its `snippet` marks matches with `[` `]`.
+
+```json
+{"id":3,"actor":"claude-code:3f2a9c1e","req":{"type":"AddTodo","key":{"project":"/home/u/src/app/.git","branch":"main"},"title":"Get the OAuth client secret","blocks":"01a2…"}}
+{"id":4,"actor":"user","req":{"type":"Search","key":{"project":"/home/u/src/app/.git","branch":"main"},"query":"oauth secr"}}
+{"id":4,"ok":{"type":"SearchResults","hits":[{"key":{…},"id":"01a2…","title":"Get the OAuth client secret","status":"pending","snippet":"Get the [OAuth] client [secret]"}]}}
+```
 
 Optional fields may be omitted or `null`.
 
@@ -53,6 +67,10 @@ ignored, and closing the connection ends the subscription.
 {"event":{"type":"ListMoved","from":{…},"to":{…}}}
 ```
 
+Link changes emit `TodoChanged` for the todo that waits. A status change can
+change other todos' effective status too; since clients refetch on any
+event, no separate event is sent for them.
+
 A subscriber receives events whose `key` equals its own (for `ListMoved`:
 `from` or `to`). A slow subscriber can miss events. Clients therefore treat
 any event as "refetch", as the TUI does, rather than applying deltas.
@@ -62,7 +80,7 @@ any event as "refetch", as the TUI does, rather than applying deltas.
 | `code` | Meaning |
 |---|---|
 | `not_found` | list or todo doesn't exist (or isn't in that list) |
-| `invalid` | bad input: blank title, cycle, target list exists, malformed line |
+| `invalid` | bad input: blank title, cycle or link loop, target list exists, bad url, oversized description, setting `blocked`, starting a blocked todo, empty search, malformed line |
 | `already_running` | reserved (a second service exits rather than replying) |
 | `not_implemented` | reserved for requests a service version doesn't support |
 | `internal` | database or other unexpected failure |

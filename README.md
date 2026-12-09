@@ -16,15 +16,17 @@ depend on someone writing a summary.
      [x] Add users table migration
    ▾ [~] Login endpoint
        [ ] Rate limiting
-     [!] OAuth callback — need client secret
-   [ ] Write docs
+     [!] OAuth callback ⧗ waiting on: Get OAuth client secret
+     [ ] Get OAuth client secret ≡
+   [ ] Write docs ↗
  ─────────────────────────────────────────────────────────
  14:02 claude-code:3f2a9c1e  status → done: "Add users table migration"
- q quit  j/k move  space status  a add  A child  e edit  d del  b block  ⏎ fold
+ q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold
 ```
 
 **Status: MVP.** Lists, nesting, live updates, the CLI, the TUI and the MCP
-tools work. See the [roadmap](https://github.com/OpenHATOS/tuido/wiki/Roadmap) for what's next.
+tools work, plus "blocked by" links between todos, tracker urls, long
+descriptions and full-text search. See the [roadmap](https://github.com/OpenHATOS/tuido/wiki/Roadmap) for what's next.
 
 ## How it fits together
 
