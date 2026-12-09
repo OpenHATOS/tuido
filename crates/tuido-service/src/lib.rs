@@ -3,5 +3,6 @@
 pub mod error;
 pub mod server;
 pub mod store;
+pub mod upgrade;
 
 pub use error::ServiceError;
