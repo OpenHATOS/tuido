@@ -1,6 +1,7 @@
 //! Shared types, paths, git context and service client for tuido.
 
 pub mod config;
+pub mod context;
 pub mod error;
 pub mod model;
 pub mod paths;
