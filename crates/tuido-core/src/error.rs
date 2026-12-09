@@ -20,6 +20,9 @@ pub enum Error {
     },
     #[error("cannot determine home directory; set TUIDO_HOME")]
     NoHome,
+    /// The service is not running and could not be started.
+    #[error("service unavailable: {0}")]
+    ServiceUnavailable(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     /// The service answered a request with an error.

@@ -16,6 +16,7 @@ thiserror = "2.0.21"
 toml = "1.2.3"
 uuid = { version = "1.29.3", features = ["v7"] }
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["net", "io-util", "time", "rt", "macros", "process"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
