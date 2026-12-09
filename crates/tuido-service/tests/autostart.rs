@@ -25,4 +25,21 @@ async fn ensure_running_starts_the_real_service() {
         .args(["-TERM", pid])
         .status()
         .unwrap();
+
+    // A clean shutdown removes the socket and clears the pid, so a later
+    // `kill $(cat serve.lock)` cannot hit an unrelated process.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while paths.socket.exists() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !paths.socket.exists(),
+        "socket should be removed on shutdown"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert_eq!(
+        std::fs::read_to_string(&paths.lock).unwrap(),
+        "",
+        "pid should be cleared"
+    );
 }

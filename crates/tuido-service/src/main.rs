@@ -62,7 +62,7 @@ fn run(args: Args) -> Result<(), ServiceError> {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
 
-    let _lock = acquire_lock(&paths.lock)?;
+    let lock = acquire_lock(&paths.lock)?;
     let store = Store::open(&paths.db)?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
@@ -77,6 +77,9 @@ fn run(args: Args) -> Result<(), ServiceError> {
         };
         let result = serve(listener, store, shutdown).await;
         let _ = std::fs::remove_file(&paths.socket);
+        // Clear the pid while still holding the lock, so a stale pid never
+        // outlives a clean shutdown.
+        let _ = lock.set_len(0);
         tracing::info!("tuido-service stopped");
         result
     })

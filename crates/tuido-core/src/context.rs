@@ -2,7 +2,7 @@
 //!
 //! See `docs/data-model.md` ("List keys") for the rules.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use crate::model::ListKey;
@@ -28,13 +28,14 @@ pub fn resolve_with(cwd: &Path, git: &str) -> ListKey {
 }
 
 fn git_key(cwd: &Path, git: &str) -> Option<ListKey> {
-    let common = run(
-        cwd,
-        git,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    let common = PathBuf::from(common);
-    let project = common.canonicalize().unwrap_or(common);
+    // Plain `--git-common-dir` (not `--path-format=absolute`, git >= 2.31) may
+    // be relative to `cwd`; joining handles both forms. Anything but a single
+    // line means an unexpected git; fall back rather than mis-key.
+    let common = run(cwd, git, &["rev-parse", "--git-common-dir"])?;
+    if common.lines().count() != 1 {
+        return None;
+    }
+    let project = cwd.join(common).canonicalize().ok()?;
     let branch = match run(cwd, git, &["symbolic-ref", "--short", "-q", "HEAD"]) {
         Some(b) => b,
         None => format!(
@@ -90,6 +91,7 @@ impl ListKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use std::process::Command;
 
     fn git(dir: &Path, args: &[&str]) {
@@ -200,6 +202,33 @@ mod tests {
             format!("path:{}", dir.canonicalize().unwrap().display())
         );
         assert_eq!(k.branch, None);
+    }
+
+    /// git < 2.31 does not know `--path-format=absolute`: `rev-parse` echoes the
+    /// unknown flag and prints `--git-common-dir` relative to the cwd.
+    #[test]
+    fn old_git_without_path_format() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let fake = tmp.path().join("old-git");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nshift 2\ncase \"$1\" in\n  rev-parse) shift; for a in \"$@\"; do case \"$a\" in\n    --git-common-dir) echo .git ;;\n    --short) ;;\n    HEAD) echo abc1234 ;;\n    *) echo \"$a\" ;;\n  esac; done ;;\n  symbolic-ref) echo main ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let k = resolve_with(&dir, fake.to_str().unwrap());
+        assert_eq!(
+            k.project,
+            dir.join(".git")
+                .canonicalize()
+                .unwrap()
+                .display()
+                .to_string()
+        );
+        assert_eq!(k.branch.as_deref(), Some("main"));
     }
 
     #[test]

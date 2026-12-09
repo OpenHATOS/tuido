@@ -57,6 +57,8 @@ Two clients racing to start it is safe: the loser's service exits with
 
 ## Stopping the service
 
-`kill $(cat ~/.tuido/serve.lock)` (SIGTERM) or Ctrl-C in the foreground. It
+`kill $(cat ~/.tuido/serve.lock)` (SIGTERM) or Ctrl-C in the foreground. The
+lock file holds the pid only while the service runs (it is emptied on clean
+shutdown). It
 removes the socket on the way out. Nothing is lost: every request is
 committed before it is answered.

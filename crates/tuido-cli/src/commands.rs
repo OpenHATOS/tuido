@@ -101,6 +101,10 @@ pub fn short_id(id: &str) -> &str {
 
 /// Match `given` against todo ids: exact, then unique suffix, then unique prefix.
 pub fn resolve_id(todos: &[Todo], given: &str) -> Result<String> {
+    let given = given.trim();
+    if given.is_empty() {
+        bail!("an id is required");
+    }
     if let Some(t) = todos.iter().find(|t| t.id == given) {
         return Ok(t.id.clone());
     }
@@ -192,6 +196,13 @@ mod tests {
                 .to_string()
                 .contains("no todo")
         );
+    }
+
+    #[test]
+    fn blank_id_matches_nothing() {
+        let todos = vec![todo("0001-aaaa1111")];
+        assert!(resolve_id(&todos, "").is_err());
+        assert!(resolve_id(&todos, "  ").is_err());
     }
 
     #[test]

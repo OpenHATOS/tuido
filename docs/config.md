@@ -11,7 +11,7 @@ the paths).
 | `config.toml` | bootstrap (once, never overwritten) | settings |
 | `tuido.db` (+ `-wal`, `-shm`) | `tuido-service` | SQLite database (WAL mode) |
 | `tuido.sock` | `tuido-service` | Unix socket clients connect to |
-| `serve.lock` | `tuido-service` | single-instance lock; contains the service pid |
+| `serve.lock` | `tuido-service` | single-instance lock; holds the service pid while it runs |
 | `tuido.log` | `tuido-service --daemon` | service log when auto-started |
 
 `TUIDO_HOME` is inherited by an auto-started service, so a client and the
