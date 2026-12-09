@@ -1,6 +1,6 @@
 # tuido — dependency links, descriptions, search, and a mouse-driven TUI with notes
 
-Status: draft for approval.
+Status: approved by the user (2026-12-09), with OpenTelemetry added as plan C.
 
 ## Intent and why
 
@@ -109,7 +109,9 @@ And three for the TUI:
 - A clickable / keyboard search over open todos.
 - A Notes tab, vim-like, autosaving after 2 seconds idle, shared with agents.
 - Notes are **per branch** (same key as the todo list), not per repo.
-- Delivery as two plans, data first (my proposal, below; not yet confirmed).
+- Delivery as plan A (data) then plan B (TUI); approved.
+- An optional OpenTelemetry endpoint in config, receiving metrics, logs and
+  spans from every tuido process (plan C).
 
 ## Design
 
@@ -384,6 +386,58 @@ Two implementation plans from this one design (my proposal):
   with `edtui`, notes storage/protocol/MCP/CLI.
 
 B builds on A's protocol, so A goes first.
+
+- **Plan C, OpenTelemetry:** independent of A and B; runs after them.
+
+### OpenTelemetry (plan C)
+
+- Config, all optional; with no `endpoint`, nothing is exported and nothing
+  connects anywhere:
+  ```toml
+  [otel]
+  # endpoint = "http://localhost:4318"
+  # protocol = "http/protobuf"   # or "grpc" (then usually :4317)
+  # headers = { "x-api-key" = "…" }
+  # sample_ratio = 1.0
+  ```
+  Only the config turns it on (my call: the standard `OTEL_EXPORTER_OTLP_*`
+  env vars are not read, so a global setting in the user's shell doesn't
+  silently start exporting). `DEFAULT_CONFIG` gains the commented section.
+- All three binaries export, each with `service.name` `tuido-service`,
+  `tuido-mcp` or `tuido` (the CLI/TUI), plus `service.version`. Built in
+  `tuido-core` as one `telemetry::init(&Config, service_name) -> Guard` so
+  each binary calls one function; the guard flushes and shuts down the
+  exporters on drop.
+- **Logs:** the existing `tracing` events go to OTLP as well as where they go
+  today (stderr / the service log). The TUI writes no logs to the terminal;
+  with OTel on, its events go only to OTLP.
+- **Spans:** one per request in the service (`request.type`, `actor`,
+  `list.project`, `list.branch`, outcome / error code), one per MCP tool
+  call, one per CLI command or TUI action. Trace context crosses the socket:
+  `Envelope` gains an optional `traceparent` (W3C), so an MCP tool call and
+  the service request it causes are one trace.
+- **Metrics:**
+  - `tuido.requests` (counter) and `tuido.request.duration` (histogram, ms),
+    by `request.type` and outcome, in the service.
+  - `tuido.todos.changed` (counter) by action (added, status, moved,
+    deleted, linked) and new status.
+  - `tuido.connections` and `tuido.subscribers` (up/down counters) in the
+    service.
+  - `tuido.mcp.tool_calls` (counter) by tool and outcome.
+- **Privacy:** todo text never leaves the machine through telemetry. Titles,
+  notes, descriptions, URLs, search queries and notes bodies are not span
+  attributes or log fields. Ids, request types, actors, list keys (repo path
+  and branch), counts and durations are. Existing log lines that include
+  titles are changed to use ids.
+- **Failure:** an unreachable endpoint never blocks or fails tuido. Exports
+  are batched in the background; errors are logged once at `warn` locally.
+- Crates (in `[workspace.dependencies]`): `opentelemetry`,
+  `opentelemetry_sdk`, `opentelemetry-otlp` (features for http/protobuf and
+  grpc), `tracing-opentelemetry`, `opentelemetry-appender-tracing`, at
+  versions that agree with each other at planning time.
+- Docs: `docs/config.md` (the section above), `docs/architecture.md`
+  (telemetry), and a short "seeing it locally" note (any OTLP collector on
+  :4318).
 
 ### Docs
 
