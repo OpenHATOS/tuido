@@ -1,0 +1,200 @@
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tuido_core::client::ServiceClient;
+use tuido_core::model::ListKey;
+use tuido_core::paths::Paths;
+use tuido_core::protocol::{ErrorCode, Event, Request, Response};
+use tuido_service::ServiceError;
+use tuido_service::server::{acquire_lock, bind, serve};
+use tuido_service::store::Store;
+
+struct Running {
+    _tmp: tempfile::TempDir,
+    paths: Paths,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+
+async fn start() -> Running {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(tmp.path().to_path_buf());
+    let store = Store::open(&paths.db).unwrap();
+    let listener = bind(&paths.socket).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        serve(listener, store, async {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    Running {
+        _tmp: tmp,
+        paths,
+        _stop: tx,
+    }
+}
+
+fn key(b: &str) -> ListKey {
+    ListKey {
+        project: "/r/.git".into(),
+        branch: Some(b.into()),
+    }
+}
+
+async fn raw(paths: &Paths, lines: &[&str]) -> Vec<String> {
+    let s = UnixStream::connect(&paths.socket).await.unwrap();
+    let (r, mut w) = s.into_split();
+    let mut rd = BufReader::new(r).lines();
+    let mut out = Vec::new();
+    for l in lines {
+        w.write_all(format!("{l}\n").as_bytes()).await.unwrap();
+        out.push(rd.next_line().await.unwrap().unwrap());
+    }
+    out
+}
+
+#[tokio::test]
+async fn ping_roundtrip() {
+    let r = start().await;
+    let out = raw(&r.paths, &[r#"{"id":1,"actor":"t","req":{"type":"Ping"}}"#]).await;
+    assert_eq!(out, [r#"{"id":1,"ok":{"type":"Pong"}}"#]);
+}
+
+#[tokio::test]
+async fn malformed_line_keeps_connection() {
+    let r = start().await;
+    let out = raw(
+        &r.paths,
+        &["nope", r#"{"id":5,"actor":"t","req":{"type":"Ping"}}"#],
+    )
+    .await;
+    let first: serde_json::Value = serde_json::from_str(&out[0]).unwrap();
+    assert_eq!(first["id"], 0);
+    assert_eq!(first["err"]["code"], "invalid");
+    assert_eq!(out[1], r#"{"id":5,"ok":{"type":"Pong"}}"#);
+}
+
+#[tokio::test]
+async fn crud_over_client() {
+    let r = start().await;
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    let Response::Todo { todo } = c
+        .call(
+            "agent:1",
+            Request::AddTodo {
+                key: key("main"),
+                parent_id: None,
+                title: "a".into(),
+                note: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Todo")
+    };
+    assert_eq!(todo.created_by, "agent:1");
+    let Response::List { list, todos } = c
+        .call("u", Request::GetList { key: key("main") })
+        .await
+        .unwrap()
+    else {
+        panic!("expected List")
+    };
+    assert!(list.is_some());
+    assert_eq!(todos.len(), 1);
+    let Response::Activity { entries } = c
+        .call(
+            "u",
+            Request::GetActivity {
+                key: key("main"),
+                limit: None,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Activity")
+    };
+    assert_eq!(entries.len(), 1);
+}
+
+#[tokio::test]
+async fn store_errors_map_to_codes() {
+    let r = start().await;
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    let err = c
+        .call(
+            "u",
+            Request::DeleteTodo {
+                key: key("main"),
+                id: "nope".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    match err {
+        tuido_core::Error::Service(b) => assert_eq!(b.code, ErrorCode::NotFound),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn subscribers_get_only_their_list() {
+    let r = start().await;
+    let sub = ServiceClient::connect(&r.paths).await.unwrap();
+    let mut events = sub.subscribe("tui", key("main")).await.unwrap();
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    let add = |b: &str, t: &str| Request::AddTodo {
+        key: key(b),
+        parent_id: None,
+        title: t.into(),
+        note: None,
+    };
+    c.call("u", add("other", "elsewhere")).await.unwrap();
+    c.call("u", add("main", "mine")).await.unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match ev {
+        Event::TodoChanged { key: k, todo } => {
+            assert_eq!(k, key("main"));
+            assert_eq!(todo.title, "mine");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn bind_removes_stale_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("tuido.sock");
+    std::fs::write(&sock, "").unwrap();
+    bind(&sock).await.unwrap();
+}
+
+#[tokio::test]
+async fn bind_refuses_live_socket() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("tuido.sock");
+    let _l = bind(&sock).await.unwrap();
+    assert!(matches!(
+        bind(&sock).await,
+        Err(ServiceError::AlreadyRunning)
+    ));
+}
+
+#[test]
+fn second_lock_fails() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("serve.lock");
+    let _held = acquire_lock(&p).unwrap();
+    assert!(matches!(
+        acquire_lock(&p),
+        Err(ServiceError::AlreadyRunning)
+    ));
+}

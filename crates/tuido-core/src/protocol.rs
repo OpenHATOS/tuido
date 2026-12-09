@@ -123,7 +123,7 @@ pub struct EventFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Event {
-    TodoChanged { todo: Todo },
+    TodoChanged { key: ListKey, todo: Todo },
     TodoDeleted { key: ListKey, id: String },
     ListMoved { from: ListKey, to: ListKey },
 }
