@@ -79,9 +79,10 @@ impl Store {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {TODO_COLS} FROM todos WHERE list_id = ? ORDER BY parent_id IS NOT NULL, parent_id, position"
         ))?;
-        let todos = stmt
+        let mut todos = stmt
             .query_map([&list.id], todo_from_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        hydrate(&self.conn, &mut todos)?;
         Ok((Some(list), todos))
     }
 
@@ -92,7 +93,7 @@ impl Store {
             note,
             url,
             description,
-            blocks: _,
+            blocks,
         } = new;
         let title = clean_title(title)?;
         let url = url.map(clean_url).transpose()?.flatten();
@@ -153,6 +154,9 @@ impl Store {
             "add",
             format!("added \"{}\"", todo.title),
         )?;
+        if let Some(target) = blocks {
+            link(&tx, &list.id, target, &todo.id, actor)?;
+        }
         tx.commit()?;
         Ok(todo)
     }
@@ -179,6 +183,19 @@ impl Store {
         }
         let list = require_list(&self.conn, key)?;
         let mut todo = get_todo(&self.conn, &list.id, id)?;
+        hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
+        if matches!(status, Some(Status::InProgress | Status::Done)) && !todo.waiting_on.is_empty()
+        {
+            let titles = todo
+                .waiting_on
+                .iter()
+                .map(|b| get_todo(&self.conn, &list.id, b).map(|t| format!("\"{}\"", t.title)))
+                .collect::<Result<Vec<_>>>()?;
+            return Err(ServiceError::Invalid(format!(
+                "waiting on: {}",
+                titles.join(", ")
+            )));
+        }
         let mut changes = Vec::new();
         if let Some(t) = title {
             todo.title = clean_title(t)?;
@@ -280,6 +297,7 @@ impl Store {
         todo.position = at as i64;
         todo.updated_at = now;
         todo.updated_by = actor.to_string();
+        hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
         Ok(todo)
     }
 
@@ -323,6 +341,62 @@ impl Store {
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Make `id` wait on `blocker_id`. Returns the blocked todo.
+    pub fn add_link(
+        &mut self,
+        key: &ListKey,
+        id: &str,
+        blocker_id: &str,
+        actor: &str,
+    ) -> Result<Todo> {
+        let list = require_list(&self.conn, key)?;
+        let tx = self.conn.transaction()?;
+        link(&tx, &list.id, id, blocker_id, actor)?;
+        tx.commit()?;
+        let mut todo = get_todo(&self.conn, &list.id, id)?;
+        hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
+        Ok(todo)
+    }
+
+    /// Stop `id` waiting on `blocker_id`. Returns the blocked todo.
+    pub fn remove_link(
+        &mut self,
+        key: &ListKey,
+        id: &str,
+        blocker_id: &str,
+        actor: &str,
+    ) -> Result<Todo> {
+        let list = require_list(&self.conn, key)?;
+        let blocked = get_todo(&self.conn, &list.id, id)?;
+        let blocker = get_todo(&self.conn, &list.id, blocker_id)?;
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "DELETE FROM todo_links WHERE blocked_id = ? AND blocker_id = ?",
+            params![id, blocker_id],
+        )?;
+        if n == 0 {
+            return Err(ServiceError::NotFound(format!(
+                "\"{}\" does not wait on \"{}\"",
+                blocked.title, blocker.title
+            )));
+        }
+        log(
+            &tx,
+            &list.id,
+            Some(id),
+            actor,
+            "unlinked",
+            format!(
+                "\"{}\" no longer waits on \"{}\"",
+                blocked.title, blocker.title
+            ),
+        )?;
+        tx.commit()?;
+        let mut todo = get_todo(&self.conn, &list.id, id)?;
+        hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
+        Ok(todo)
     }
 
     /// Re-key a list, e.g. after a branch rename. The target must not exist.
@@ -415,6 +489,78 @@ fn log(
         params![new_id(), list_id, todo_id, actor, action, summary, Utc::now()],
     )?;
     Ok(())
+}
+
+/// Fill `blocked_by` (link order) and `waiting_on` (blockers not done).
+fn hydrate(conn: &Connection, todos: &mut [Todo]) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT l.blocker_id, t.status FROM todo_links l JOIN todos t ON t.id = l.blocker_id \
+         WHERE l.blocked_id = ? ORDER BY l.created_at, l.blocker_id",
+    )?;
+    for todo in todos {
+        let rows = stmt
+            .query_map([&todo.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        todo.waiting_on = rows
+            .iter()
+            .filter(|(_, st)| st != "done")
+            .map(|(id, _)| id.clone())
+            .collect();
+        todo.blocked_by = rows.into_iter().map(|(id, _)| id).collect();
+    }
+    Ok(())
+}
+
+/// Make `id` wait on `blocker_id` inside the caller's transaction.
+/// `Ok(false)` when the link already existed.
+fn link(conn: &Connection, list_id: &str, id: &str, blocker_id: &str, actor: &str) -> Result<bool> {
+    let blocked = get_todo(conn, list_id, id)?;
+    let blocker = get_todo(conn, list_id, blocker_id)?;
+    if id == blocker_id {
+        return Err(ServiceError::Invalid("a todo cannot wait on itself".into()));
+    }
+    if blocked.status == Status::Done {
+        return Err(ServiceError::Invalid(format!(
+            "\"{}\" is done; reopen it first",
+            blocked.title
+        )));
+    }
+    // A loop exists if the blocker already (transitively) waits on `id`.
+    let mut next = conn.prepare("SELECT blocker_id FROM todo_links WHERE blocked_id = ?")?;
+    let mut stack = vec![blocker_id.to_string()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if cur == id {
+            return Err(ServiceError::Invalid(format!(
+                "\"{}\" waiting on \"{}\" would create a loop",
+                blocked.title, blocker.title
+            )));
+        }
+        if seen.insert(cur.clone()) {
+            let ups = next
+                .query_map([&cur], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            stack.extend(ups);
+        }
+    }
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO todo_links (blocked_id, blocker_id, created_at, created_by) VALUES (?, ?, ?, ?)",
+        params![id, blocker_id, Utc::now(), actor],
+    )?;
+    if n == 0 {
+        return Ok(false);
+    }
+    log(
+        conn,
+        list_id,
+        Some(id),
+        actor,
+        "linked",
+        format!("\"{}\" now waits on \"{}\"", blocked.title, blocker.title),
+    )?;
+    Ok(true)
 }
 
 fn sibling_ids(conn: &Connection, list_id: &str, parent_id: Option<&str>) -> Result<Vec<String>> {
@@ -1167,6 +1313,266 @@ mod tests {
             !latest.summary.contains("secret plan"),
             "{}",
             latest.summary
+        );
+    }
+
+    fn mk(s: &mut Store, title: &str) -> Todo {
+        add_with(
+            s,
+            NewTodo {
+                title,
+                ..NewTodo::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn set_status(s: &mut Store, id: &str, st: Status) -> Result<Todo> {
+        s.update_todo(
+            &key("main"),
+            id,
+            TodoChanges {
+                status: Some(st),
+                ..Default::default()
+            },
+            "u",
+        )
+    }
+
+    fn find(s: &Store, id: &str) -> Todo {
+        s.get_list(&key("main"))
+            .unwrap()
+            .1
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+    }
+
+    fn count_todos(s: &Store) -> usize {
+        s.get_list(&key("main")).unwrap().1.len()
+    }
+
+    #[test]
+    fn link_blocks_until_blocker_done() {
+        let (_t, mut s) = store();
+        let (a, b) = (mk(&mut s, "A"), mk(&mut s, "B"));
+        let a2 = s.add_link(&key("main"), &a.id, &b.id, "x").unwrap();
+        assert_eq!(a2.blocked_by, std::slice::from_ref(&b.id));
+        assert_eq!(a2.waiting_on, std::slice::from_ref(&b.id));
+        assert_eq!(a2.effective_status(), Status::Blocked);
+        set_status(&mut s, &b.id, Status::Done).unwrap();
+        let a3 = find(&s, &a.id);
+        assert_eq!(a3.blocked_by, std::slice::from_ref(&b.id));
+        assert!(a3.waiting_on.is_empty());
+        assert_eq!(a3.effective_status(), Status::Pending);
+    }
+
+    #[test]
+    fn starting_or_finishing_blocked_todo_is_refused() {
+        let (_t, mut s) = store();
+        let (a, b) = (mk(&mut s, "A"), mk(&mut s, "Get secret"));
+        s.add_link(&key("main"), &a.id, &b.id, "x").unwrap();
+        for st in [Status::InProgress, Status::Done] {
+            let r = set_status(&mut s, &a.id, st);
+            assert!(
+                matches!(&r, Err(ServiceError::Invalid(m)) if m.contains("Get secret")),
+                "{r:?}"
+            );
+        }
+        assert!(set_status(&mut s, &a.id, Status::Pending).is_ok());
+    }
+
+    #[test]
+    fn in_progress_todo_gaining_blocker_resumes_after() {
+        let (_t, mut s) = store();
+        let (a, b) = (mk(&mut s, "A"), mk(&mut s, "B"));
+        set_status(&mut s, &a.id, Status::InProgress).unwrap();
+        let a2 = s.add_link(&key("main"), &a.id, &b.id, "x").unwrap();
+        assert_eq!(a2.status, Status::InProgress);
+        assert_eq!(a2.effective_status(), Status::Blocked);
+        set_status(&mut s, &b.id, Status::Done).unwrap();
+        assert_eq!(find(&s, &a.id).effective_status(), Status::InProgress);
+    }
+
+    #[test]
+    fn reopening_blocker_blocks_again() {
+        let (_t, mut s) = store();
+        let (a, b) = (mk(&mut s, "A"), mk(&mut s, "B"));
+        s.add_link(&key("main"), &a.id, &b.id, "x").unwrap();
+        set_status(&mut s, &b.id, Status::Done).unwrap();
+        set_status(&mut s, &b.id, Status::Pending).unwrap();
+        assert_eq!(find(&s, &a.id).effective_status(), Status::Blocked);
+        assert!(set_status(&mut s, &a.id, Status::InProgress).is_err());
+    }
+
+    #[test]
+    fn link_rules() {
+        let (_t, mut s) = store();
+        let k = key("main");
+        let (a, b, c) = (mk(&mut s, "A"), mk(&mut s, "B"), mk(&mut s, "C"));
+        assert!(matches!(
+            s.add_link(&k, &a.id, &a.id, "x"),
+            Err(ServiceError::Invalid(_))
+        ));
+        s.add_link(&k, &a.id, &b.id, "x").unwrap();
+        assert!(matches!(
+            s.add_link(&k, &b.id, &a.id, "x"),
+            Err(ServiceError::Invalid(m)) if m.contains("loop")
+        ));
+        s.add_link(&k, &b.id, &c.id, "x").unwrap();
+        assert!(matches!(
+            s.add_link(&k, &c.id, &a.id, "x"),
+            Err(ServiceError::Invalid(m)) if m.contains("loop")
+        ));
+        // duplicate is a no-op
+        let before = s.activity(&k, 100).unwrap().len();
+        let a2 = s.add_link(&k, &a.id, &b.id, "x").unwrap();
+        assert_eq!(a2.blocked_by.len(), 1);
+        assert_eq!(s.activity(&k, 100).unwrap().len(), before);
+        // done todo can't gain a blocker
+        let d = mk(&mut s, "D");
+        set_status(&mut s, &d.id, Status::Done).unwrap();
+        assert!(matches!(
+            s.add_link(&k, &d.id, &c.id, "x"),
+            Err(ServiceError::Invalid(m)) if m.contains("reopen")
+        ));
+        // blocker in another list
+        let other = s
+            .add_todo(
+                &key("feat"),
+                NewTodo {
+                    title: "O",
+                    ..NewTodo::default()
+                },
+                "u",
+            )
+            .unwrap();
+        assert!(matches!(
+            s.add_link(&k, &a.id, &other.id, "x"),
+            Err(ServiceError::NotFound(_))
+        ));
+        // links ignore the tree
+        let p = mk(&mut s, "P");
+        let child = add_with(
+            &mut s,
+            NewTodo {
+                title: "child",
+                parent_id: Some(&p.id),
+                ..NewTodo::default()
+            },
+        )
+        .unwrap();
+        assert!(s.add_link(&k, &p.id, &child.id, "x").is_ok());
+    }
+
+    #[test]
+    fn remove_link_unblocks_and_missing_is_not_found() {
+        let (_t, mut s) = store();
+        let k = key("main");
+        let (a, b) = (mk(&mut s, "A"), mk(&mut s, "B"));
+        s.add_link(&k, &a.id, &b.id, "x").unwrap();
+        let a2 = s.remove_link(&k, &a.id, &b.id, "x").unwrap();
+        assert!(a2.blocked_by.is_empty());
+        assert_eq!(a2.effective_status(), Status::Pending);
+        assert!(matches!(
+            s.remove_link(&k, &a.id, &b.id, "x"),
+            Err(ServiceError::NotFound(_))
+        ));
+        let latest = &s.activity(&k, 1).unwrap()[0];
+        assert_eq!(latest.action, "unlinked");
+        assert!(
+            latest.summary.contains("no longer waits on"),
+            "{}",
+            latest.summary
+        );
+    }
+
+    #[test]
+    fn deleting_blocker_unblocks_and_cascades_links() {
+        let (_t, mut s) = store();
+        let k = key("main");
+        let p = mk(&mut s, "P");
+        let c = add_with(
+            &mut s,
+            NewTodo {
+                title: "C",
+                parent_id: Some(&p.id),
+                ..NewTodo::default()
+            },
+        )
+        .unwrap();
+        let a = mk(&mut s, "A");
+        s.add_link(&k, &a.id, &c.id, "x").unwrap();
+        s.delete_todo(&k, &p.id, "x").unwrap();
+        let a2 = find(&s, &a.id);
+        assert!(a2.blocked_by.is_empty());
+        assert_eq!(a2.effective_status(), Status::Pending);
+        let n: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM todo_links", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn add_with_blocks_creates_and_links() {
+        let (_t, mut s) = store();
+        let stuck = mk(&mut s, "OAuth callback");
+        let new = add_with(
+            &mut s,
+            NewTodo {
+                title: "Get secret",
+                blocks: Some(&stuck.id),
+                ..NewTodo::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            find(&s, &stuck.id).waiting_on,
+            std::slice::from_ref(&new.id)
+        );
+    }
+
+    #[test]
+    fn add_with_refused_blocks_creates_nothing() {
+        let (_t, mut s) = store();
+        let done = mk(&mut s, "done");
+        set_status(&mut s, &done.id, Status::Done).unwrap();
+        let before = count_todos(&s);
+        let r = add_with(
+            &mut s,
+            NewTodo {
+                title: "x",
+                blocks: Some("missing"),
+                ..NewTodo::default()
+            },
+        );
+        assert!(matches!(r, Err(ServiceError::NotFound(_))), "{r:?}");
+        let r = add_with(
+            &mut s,
+            NewTodo {
+                title: "x",
+                blocks: Some(&done.id),
+                ..NewTodo::default()
+            },
+        );
+        assert!(matches!(r, Err(ServiceError::Invalid(_))), "{r:?}");
+        assert_eq!(count_todos(&s), before);
+    }
+
+    #[test]
+    fn link_activity_names_both_titles() {
+        let (_t, mut s) = store();
+        let (a, b) = (
+            mk(&mut s, "OAuth callback"),
+            mk(&mut s, "Get OAuth client secret"),
+        );
+        s.add_link(&key("main"), &a.id, &b.id, "x").unwrap();
+        let latest = &s.activity(&key("main"), 1).unwrap()[0];
+        assert_eq!(latest.action, "linked");
+        assert_eq!(
+            latest.summary,
+            "\"OAuth callback\" now waits on \"Get OAuth client secret\""
         );
     }
 }
