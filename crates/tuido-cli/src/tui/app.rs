@@ -1,6 +1,6 @@
 //! TUI state and key handling. Pure: no I/O, so it is unit-tested directly.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tuido_core::model::{Activity, ListKey, Status, Todo};
@@ -14,8 +14,20 @@ pub enum Connection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputPurpose {
-    Add { parent_id: Option<String> },
-    Rename { id: String },
+    Add {
+        parent_id: Option<String>,
+    },
+    Rename {
+        id: String,
+    },
+    /// A new todo that `blocks` will wait on, placed among its siblings.
+    AddBlocker {
+        blocks: String,
+        parent_id: Option<String>,
+    },
+    EditUrl {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +62,23 @@ pub enum Action {
     Delete {
         id: String,
     },
+    AddBlocker {
+        blocks: String,
+        parent_id: Option<String>,
+        title: String,
+    },
+    /// An empty `url` clears it.
+    SetUrl {
+        id: String,
+        url: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    EditDescription {
+        id: String,
+        current: String,
+    },
 }
 
 pub struct App {
@@ -63,6 +92,8 @@ pub struct App {
     pub mode: Mode,
     /// Last error or notice, shown in the footer until the next key.
     pub message: Option<String>,
+    /// Todo id → title, for "waiting on" labels.
+    pub titles: HashMap<String, String>,
 }
 
 /// Space cycles pending → in_progress → done → pending; blocked resumes.
@@ -89,6 +120,7 @@ impl App {
             selected: 0,
             mode: Mode::Normal,
             message: None,
+            titles: HashMap::new(),
         }
     }
 
@@ -97,6 +129,10 @@ impl App {
         let keep = self.selected_node().map(|n| n.todo.id.clone());
         let ids: HashSet<String> = todos.iter().map(|t| t.id.clone()).collect();
         self.folded.retain(|id| ids.contains(id));
+        self.titles = todos
+            .iter()
+            .map(|t| (t.id.clone(), t.title.clone()))
+            .collect();
         self.roots = build_tree(todos);
         self.activity = activity;
         let visible = self.visible();
@@ -129,6 +165,9 @@ impl App {
                 KeyCode::Esc => None,
                 KeyCode::Enter => {
                     let text = buffer.trim().to_string();
+                    if let InputPurpose::EditUrl { id } = purpose {
+                        return Some(Action::SetUrl { id, url: text });
+                    }
                     if text.is_empty() {
                         return None;
                     }
@@ -138,6 +177,12 @@ impl App {
                             title: text,
                         },
                         InputPurpose::Rename { id } => Action::Rename { id, title: text },
+                        InputPurpose::AddBlocker { blocks, parent_id } => Action::AddBlocker {
+                            blocks,
+                            parent_id,
+                            title: text,
+                        },
+                        InputPurpose::EditUrl { .. } => unreachable!("handled above"),
                     })
                 }
                 code => {
@@ -182,13 +227,32 @@ impl App {
                 });
             }
             KeyCode::Char('b') => {
-                return sel.map(|t| {
-                    let status = if t.status == Status::Blocked {
-                        Status::Pending
-                    } else {
-                        Status::Blocked
+                if let Some(t) = sel {
+                    self.mode = Mode::Input {
+                        purpose: InputPurpose::AddBlocker {
+                            blocks: t.id,
+                            parent_id: t.parent_id,
+                        },
+                        buffer: String::new(),
                     };
-                    Action::SetStatus { id: t.id, status }
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some(t) = sel {
+                    self.mode = Mode::Input {
+                        purpose: InputPurpose::EditUrl { id: t.id },
+                        buffer: t.url.unwrap_or_default(),
+                    };
+                }
+            }
+            KeyCode::Char('o') => match sel.and_then(|t| t.url) {
+                Some(url) => return Some(Action::OpenUrl { url }),
+                None => self.message = Some("no url on this todo".into()),
+            },
+            KeyCode::Char('E') => {
+                return sel.map(|t| Action::EditDescription {
+                    id: t.id,
+                    current: t.description.unwrap_or_default(),
                 });
             }
             KeyCode::Char('a') => {
@@ -261,13 +325,19 @@ pub(crate) mod fixtures {
 
     /// The mockup from the design: a parent with three children, one nested deeper.
     pub fn sample() -> (Vec<Todo>, Vec<Activity>) {
+        let mut oauth = todo("o", Some("p"), 2, Status::Pending, "OAuth callback");
+        oauth.blocked_by = vec!["r".into()];
+        oauth.waiting_on = vec!["r".into()];
+        let mut docs = todo("d", None, 1, Status::Pending, "Write docs");
+        docs.url = Some("https://github.com/o/r/issues/7".into());
+        docs.description = Some("Cover the CLI.".into());
         let todos = vec![
             todo("p", None, 0, Status::InProgress, "Implement auth flow"),
             todo("m", Some("p"), 0, Status::Done, "Add users table migration"),
             todo("l", Some("p"), 1, Status::InProgress, "Login endpoint"),
             todo("r", Some("l"), 0, Status::Pending, "Rate limiting"),
-            todo("o", Some("p"), 2, Status::Blocked, "OAuth callback"),
-            todo("d", None, 1, Status::Pending, "Write docs"),
+            oauth,
+            docs,
         ];
         let activity = vec![Activity {
             id: "a1".into(),
@@ -343,7 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn space_cycles_status_and_b_toggles_blocked() {
+    fn space_cycles_status() {
         let mut app = loaded();
         // p is in_progress → done
         assert_eq!(
@@ -351,13 +421,6 @@ mod tests {
             Some(Action::SetStatus {
                 id: "p".into(),
                 status: Status::Done
-            })
-        );
-        assert_eq!(
-            press(&mut app, KeyCode::Char('b')),
-            Some(Action::SetStatus {
-                id: "p".into(),
-                status: Status::Blocked
             })
         );
         assert_eq!(next_status(Status::Pending), Status::InProgress);
@@ -471,5 +534,98 @@ mod tests {
         assert_eq!(selected_id(&app), "l");
         app.set_snapshot(vec![], vec![]);
         assert!(app.selected_node().is_none());
+    }
+
+    fn select(app: &mut App, id: &str) {
+        app.selected = app
+            .visible()
+            .iter()
+            .position(|(_, n)| n.todo.id == id)
+            .unwrap();
+    }
+
+    #[test]
+    fn b_adds_blocker_for_selected() {
+        let mut app = loaded();
+        select(&mut app, "o");
+        assert!(press(&mut app, KeyCode::Char('b')).is_none());
+        type_str(&mut app, "Get secret");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Action::AddBlocker {
+                blocks: "o".into(),
+                parent_id: Some("p".into()),
+                title: "Get secret".into()
+            })
+        );
+    }
+
+    #[test]
+    fn u_edits_url_and_empty_clears() {
+        let mut app = loaded();
+        select(&mut app, "d");
+        press(&mut app, KeyCode::Char('u'));
+        let url = "https://github.com/o/r/issues/7";
+        assert_eq!(
+            app.mode,
+            Mode::Input {
+                purpose: InputPurpose::EditUrl { id: "d".into() },
+                buffer: url.into()
+            }
+        );
+        for _ in 0..url.len() {
+            press(&mut app, KeyCode::Backspace);
+        }
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Action::SetUrl {
+                id: "d".into(),
+                url: String::new()
+            })
+        );
+    }
+
+    #[test]
+    fn o_opens_url_or_says_none() {
+        let mut app = loaded();
+        select(&mut app, "d");
+        assert_eq!(
+            press(&mut app, KeyCode::Char('o')),
+            Some(Action::OpenUrl {
+                url: "https://github.com/o/r/issues/7".into()
+            })
+        );
+        select(&mut app, "p");
+        assert_eq!(press(&mut app, KeyCode::Char('o')), None);
+        assert_eq!(app.message.as_deref(), Some("no url on this todo"));
+    }
+
+    #[test]
+    fn shift_e_edits_description() {
+        let mut app = loaded();
+        assert_eq!(
+            press(&mut app, KeyCode::Char('E')),
+            Some(Action::EditDescription {
+                id: "p".into(),
+                current: String::new()
+            })
+        );
+        select(&mut app, "d");
+        assert_eq!(
+            press(&mut app, KeyCode::Char('E')),
+            Some(Action::EditDescription {
+                id: "d".into(),
+                current: "Cover the CLI.".into()
+            })
+        );
+    }
+
+    #[test]
+    fn snapshot_builds_title_lookup() {
+        let app = loaded();
+        assert_eq!(
+            app.titles.get("r").map(String::as_str),
+            Some("Rate limiting")
+        );
     }
 }

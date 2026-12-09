@@ -1,5 +1,7 @@
 //! Drawing. Layout follows docs/cli-and-tui.md.
 
+use std::collections::HashMap;
+
 use chrono::Local;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
@@ -13,7 +15,8 @@ use super::app::{App, Connection, InputPurpose, Mode};
 use crate::commands::status_glyph;
 
 /// Most important first: narrow panes truncate from the right.
-const KEYS: &str = "q quit  j/k move  space status  a add  A child  e edit  d del  b block  ⏎ fold";
+const KEYS: &str =
+    "q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold";
 const ACTIVITY_ROWS: usize = 3;
 
 pub fn render(frame: &mut Frame, app: &App) {
@@ -64,7 +67,9 @@ pub fn render(frame: &mut Frame, app: &App) {
     } else {
         let items: Vec<ListItem> = rows
             .iter()
-            .map(|(depth, n)| ListItem::new(row(*depth, n, app.folded.contains(&n.todo.id))))
+            .map(|(depth, n)| {
+                ListItem::new(row(*depth, n, app.folded.contains(&n.todo.id), &app.titles))
+            })
             .collect();
         let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         let mut state = ListState::default().with_selected(Some(app.selected));
@@ -90,6 +95,8 @@ pub fn render(frame: &mut Frame, app: &App) {
             let verb = match purpose {
                 InputPurpose::Add { .. } => "add",
                 InputPurpose::Rename { .. } => "edit",
+                InputPurpose::AddBlocker { .. } => "blocker",
+                InputPurpose::EditUrl { .. } => "url",
             };
             Line::from(vec![
                 Span::styled(format!("{verb}: "), Style::new().fg(Color::Yellow)),
@@ -108,14 +115,20 @@ pub fn render(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(foot), footer);
 }
 
-fn row(depth: usize, n: &TodoNode, folded: bool) -> Line<'static> {
+fn row(
+    depth: usize,
+    n: &TodoNode,
+    folded: bool,
+    titles: &HashMap<String, String>,
+) -> Line<'static> {
     let t = &n.todo;
+    let status = t.effective_status();
     let arrow = match (n.children.is_empty(), folded) {
         (true, _) => "  ",
         (false, false) => "▾ ",
         (false, true) => "▸ ",
     };
-    let style = match t.status {
+    let style = match status {
         Status::Done => Style::new().fg(Color::DarkGray),
         Status::InProgress => Style::new().fg(Color::Yellow),
         Status::Blocked => Style::new().fg(Color::Red),
@@ -123,9 +136,27 @@ fn row(depth: usize, n: &TodoNode, folded: bool) -> Line<'static> {
     };
     let mut spans = vec![
         Span::raw(format!("{}{arrow}", "  ".repeat(depth))),
-        Span::styled(format!("{} ", status_glyph(t.status)), style),
+        Span::styled(format!("{} ", status_glyph(status)), style),
         Span::styled(t.title.clone(), style),
     ];
+    let dim = Style::new().fg(Color::DarkGray);
+    if t.description.is_some() {
+        spans.push(Span::styled(" ≡", dim));
+    }
+    if t.url.is_some() {
+        spans.push(Span::styled(" ↗", dim));
+    }
+    if status == Status::Blocked {
+        let names: Vec<&str> = t
+            .waiting_on
+            .iter()
+            .map(|b| titles.get(b).map_or(b.as_str(), String::as_str))
+            .collect();
+        spans.push(Span::styled(
+            format!(" ⧗ waiting on: {}", names.join(", ")),
+            dim,
+        ));
+    }
     if folded {
         spans.push(Span::styled(
             format!(" ({})", descendants(n)),
@@ -202,5 +233,17 @@ mod tests {
         ));
         let s = screen(&app, 64, 12);
         assert!(s.contains("▸ [~] Implement auth flow (4)"), "{s}");
+    }
+
+    #[test]
+    fn blocked_rows_and_markers() {
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        let s = screen(&app, 80, 12);
+        assert!(s.contains("[!] OAuth callback"), "{s}");
+        assert!(s.contains("⧗ waiting on: Rate limiting"), "{s}");
+        assert!(s.contains("Write docs ≡ ↗"), "{s}");
+        assert!(s.contains("b blocker"), "{s}");
     }
 }
