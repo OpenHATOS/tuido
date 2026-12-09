@@ -60,8 +60,8 @@ In order:
 1. Broadcast a new event `Event::Restarting` to all subscribers.
 2. Stop accepting connections, let in-flight requests finish (same path as SIGTERM shutdown),
    remove the socket.
-3. Close the DB and release the lock (`set_len(0)` as today; the lock fd is close-on-exec, so
-   the `exec` releases the flock).
+3. Close the DB. Keep the lock's pid (the pid does not change); the lock fd is close-on-exec,
+   so the `exec` releases the flock and the new process re-takes it.
 4. `exec` the recorded path with the original arguments and environment (`TUIDO_HOME` kept). The
    pid stays the same; the new process re-acquires the lock, writes its pid, binds the socket.
 
