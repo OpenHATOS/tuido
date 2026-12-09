@@ -204,3 +204,132 @@ fn second_lock_fails() {
         Err(ServiceError::AlreadyRunning)
     ));
 }
+
+fn new_todo(b: &str, title: &str, blocks: Option<String>) -> Request {
+    Request::AddTodo {
+        key: key(b),
+        parent_id: None,
+        title: title.into(),
+        note: None,
+        url: None,
+        description: None,
+        blocks,
+    }
+}
+
+fn code(e: tuido_core::Error) -> ErrorCode {
+    match e {
+        tuido_core::Error::Service(b) => b.code,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn added(c: &mut ServiceClient, req: Request) -> tuido_core::model::Todo {
+    match c.call("u", req).await.unwrap() {
+        Response::Todo { todo } => todo,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn search(c: &mut ServiceClient, q: &str, limit: Option<u32>) -> usize {
+    let req = Request::Search {
+        key: key("main"),
+        query: q.into(),
+        all_lists: false,
+        include_done: false,
+        limit,
+    };
+    match c.call("u", req).await.unwrap() {
+        Response::SearchResults { hits } => hits.len(),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn links_and_search_over_the_socket() {
+    let r = start().await;
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    let a = added(&mut c, new_todo("main", "OAuth callback", None)).await;
+    let b = added(&mut c, new_todo("main", "Get secret", Some(a.id.clone()))).await;
+    let Response::List { todos, .. } = c
+        .call("u", Request::GetList { key: key("main") })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let a2 = todos.iter().find(|t| t.id == a.id).unwrap();
+    assert_eq!(a2.waiting_on, std::slice::from_ref(&b.id));
+    assert_eq!(a2.effective_status(), tuido_core::model::Status::Blocked);
+    let err = c
+        .call(
+            "u",
+            Request::UpdateTodo {
+                key: key("main"),
+                id: a.id.clone(),
+                title: None,
+                note: None,
+                status: Some(tuido_core::model::Status::InProgress),
+                url: None,
+                description: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(err), ErrorCode::Invalid);
+    assert_eq!(search(&mut c, "secret", None).await, 1);
+    let remove = || Request::RemoveLink {
+        key: key("main"),
+        id: a.id.clone(),
+        blocker_id: b.id.clone(),
+    };
+    let a3 = added(&mut c, remove()).await;
+    assert!(a3.blocked_by.is_empty());
+    assert_eq!(
+        code(c.call("u", remove()).await.unwrap_err()),
+        ErrorCode::NotFound
+    );
+}
+
+#[tokio::test]
+async fn subscriber_sees_link_change() {
+    let r = start().await;
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    let a = added(&mut c, new_todo("main", "A", None)).await;
+    let b = added(&mut c, new_todo("main", "B", None)).await;
+    let sub = ServiceClient::connect(&r.paths).await.unwrap();
+    let mut events = sub.subscribe("tui", key("main")).await.unwrap();
+    c.call(
+        "u",
+        Request::AddLink {
+            key: key("main"),
+            id: a.id.clone(),
+            blocker_id: b.id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let ev = tokio::time::timeout(Duration::from_secs(5), events.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    match ev {
+        Event::TodoChanged { todo, .. } => {
+            assert_eq!(todo.id, a.id);
+            assert!(todo.blocked_by.contains(&b.id));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn search_limit_is_capped() {
+    let r = start().await;
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    for i in 0..105 {
+        added(&mut c, new_todo("main", &format!("item {i}"), None)).await;
+    }
+    assert_eq!(search(&mut c, "item", Some(1000)).await, 100);
+    assert_eq!(search(&mut c, "item", None).await, 20);
+}

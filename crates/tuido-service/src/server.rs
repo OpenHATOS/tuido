@@ -18,6 +18,8 @@ use crate::ServiceError;
 use crate::store::{NewTodo, Store, TodoChanges};
 
 /// Default and maximum number of activity entries returned by `GetActivity`.
+const SEARCH_DEFAULT: u32 = 20;
+const SEARCH_MAX: u32 = 100;
 pub const ACTIVITY_DEFAULT: u32 = 20;
 pub const ACTIVITY_MAX: u32 = 500;
 
@@ -270,8 +272,32 @@ fn execute(
             store.move_list(&from, &to, actor)?;
             (Response::ListMoved, Some(Event::ListMoved { from, to }))
         }
-        Request::AddLink { .. } | Request::RemoveLink { .. } | Request::Search { .. } => {
-            return Err(ServiceError::Invalid("not yet supported".into()));
+        Request::AddLink {
+            key,
+            id,
+            blocker_id,
+        } => {
+            let todo = store.add_link(&key, &id, &blocker_id, actor)?;
+            changed(key, todo)
+        }
+        Request::RemoveLink {
+            key,
+            id,
+            blocker_id,
+        } => {
+            let todo = store.remove_link(&key, &id, &blocker_id, actor)?;
+            changed(key, todo)
+        }
+        Request::Search {
+            key,
+            query,
+            all_lists,
+            include_done,
+            limit,
+        } => {
+            let limit = limit.unwrap_or(SEARCH_DEFAULT).min(SEARCH_MAX);
+            let hits = store.search(&key, &query, all_lists, include_done, limit)?;
+            (Response::SearchResults { hits }, None)
         }
         Request::Subscribe { .. } => {
             return Err(ServiceError::Invalid(
