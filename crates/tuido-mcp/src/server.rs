@@ -9,9 +9,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use tuido_core::client::ensure_running;
 use tuido_core::config::Config;
-use tuido_core::model::{ListKey, Status};
+use tuido_core::model::{ListKey, Status, Todo, dependents};
 use tuido_core::paths::Paths;
-use tuido_core::protocol::{Request, Response};
+use tuido_core::protocol::{Request, Response, SearchHit};
 use tuido_core::tree::{TodoNode, build_tree};
 
 use crate::actor::resolve_actor;
@@ -20,8 +20,11 @@ const INSTRUCTIONS: &str = "tuido is a shared todo list for the git repository a
 server was started in; the user watches it live in a terminal pane, and the next agent on this \
 branch reads it to pick up where you left off. Call get_activity and list_todos when you start or \
 resume work. Break work into todos (nest sub-steps with parent_id), mark a todo in_progress before \
-you start it and done as soon as it is finished, and mark it blocked with a note explaining why \
-when you cannot proceed. Keep the list current; it is how progress is reported.";
+you start it and done as soon as it is finished. When you can't proceed, add a todo describing \
+what would unblock it, with blocks set to the stuck todo's id; blocked status comes only from \
+these links, and a blocked todo can't be started. Put a todo's detail in description and keep \
+note to one line. Use search_todos before adding a todo that may already exist. Keep the list \
+current; it is how progress is reported.";
 
 /// Status values accepted by the tools.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -30,7 +33,6 @@ pub enum StatusArg {
     Pending,
     InProgress,
     Done,
-    Blocked,
 }
 
 impl From<StatusArg> for Status {
@@ -39,7 +41,6 @@ impl From<StatusArg> for Status {
             StatusArg::Pending => Status::Pending,
             StatusArg::InProgress => Status::InProgress,
             StatusArg::Done => Status::Done,
-            StatusArg::Blocked => Status::Blocked,
         }
     }
 }
@@ -56,8 +57,15 @@ pub struct AddArgs {
     pub title: String,
     /// Id of the todo to nest this one under; omit for a top-level todo.
     pub parent_id: Option<String>,
-    /// Optional longer detail.
+    /// One-line status note.
     pub note: Option<String>,
+    /// Long-form detail: what this is and how to do it.
+    pub description: Option<String>,
+    /// Tracker link (issue or ticket), http(s).
+    pub url: Option<String>,
+    /// Id of an existing todo that must wait for this new one. Use this when you are stuck:
+    /// describe what would unblock the stuck todo as the new todo.
+    pub blocks: Option<String>,
     /// Another branch of this repository to write to instead of the current one.
     pub branch: Option<String>,
     /// Name to record in the activity log instead of the default for this session.
@@ -72,8 +80,12 @@ pub struct UpdateArgs {
     pub title: Option<String>,
     /// New note; an empty string clears it.
     pub note: Option<String>,
-    /// New status.
+    /// New status (pending, in_progress, done). Blocked can't be set.
     pub status: Option<StatusArg>,
+    /// New description; an empty string clears it.
+    pub description: Option<String>,
+    /// New tracker url; an empty string clears it.
+    pub url: Option<String>,
     /// Another branch of this repository instead of the current one.
     pub branch: Option<String>,
     /// Name to record in the activity log instead of the default for this session.
@@ -107,6 +119,40 @@ pub struct DeleteArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ActivityArgs {
     /// Maximum entries to return, newest first (default 20).
+    pub limit: Option<u32>,
+    /// Another branch of this repository instead of the current one.
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct BlockerArgs {
+    /// Id of the todo that waits.
+    pub id: String,
+    /// Id of the todo it waits on.
+    pub blocker_id: String,
+    /// Another branch of this repository instead of the current one.
+    pub branch: Option<String>,
+    /// Name to record in the activity log instead of the default for this session.
+    pub actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GetArgs {
+    /// Id of the todo.
+    pub id: String,
+    /// Another branch of this repository instead of the current one.
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SearchArgs {
+    /// Words to find; each matches as a prefix, all are required.
+    pub query: String,
+    /// Search every list on this machine, not just this branch's.
+    pub all_lists: Option<bool>,
+    /// Include done todos.
+    pub include_done: Option<bool>,
+    /// Maximum hits (default 20, at most 100).
     pub limit: Option<u32>,
     /// Another branch of this repository instead of the current one.
     pub branch: Option<String>,
@@ -157,17 +203,84 @@ impl TuidoMcp {
     /// Send one request, connecting (and starting the service) on demand.
     /// Failures become tool-level errors so the agent sees them as text.
     async fn send(&self, actor: &str, req: Request) -> CallToolResult {
-        let result = async {
-            let mut client = ensure_running(&self.paths, &self.config).await?;
-            client.call(actor, req).await
-        }
-        .await;
-        match result {
+        match self.call(actor, req).await {
             Ok(resp) => render(resp),
-            Err(e) => CallToolResult::error(vec![ContentBlock::text(e.to_string())]),
+            Err(e) => error(e.to_string()),
         }
     }
+
+    async fn call(&self, actor: &str, req: Request) -> tuido_core::Result<Response> {
+        let mut client = ensure_running(&self.paths, &self.config).await?;
+        client.call(actor, req).await
+    }
 }
+
+fn error(msg: String) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(msg)])
+}
+
+fn json(v: serde_json::Value) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(v.to_string())])
+}
+
+/// `"<repo> @ <branch>"` for hits outside the current list.
+fn list_label(key: &ListKey) -> String {
+    match &key.branch {
+        Some(b) => format!("{} @ {b}", key.display_name()),
+        None => key.display_name(),
+    }
+}
+
+fn render_hits(hits: &[SearchHit], current: &ListKey) -> serde_json::Value {
+    let hits: Vec<_> = hits
+        .iter()
+        .map(|h| {
+            let mut v = serde_json::json!({
+                "id": h.id,
+                "title": h.title,
+                "status": h.status,
+                "snippet": h.snippet,
+            });
+            if &h.key != current {
+                v["list"] = list_label(&h.key).into();
+            }
+            v
+        })
+        .collect();
+    serde_json::json!({ "hits": hits })
+}
+
+/// Everything about one todo, with the titles of what it waits on and what
+/// waits on it. `None` if `id` isn't in `todos`.
+fn todo_detail(todos: &[Todo], id: &str) -> Option<serde_json::Value> {
+    let t = todos.iter().find(|t| t.id == id)?;
+    let brief = |o: &Todo| serde_json::json!({ "id": o.id, "title": o.title, "status": o.effective_status() });
+    let mut v = compact_todo(t);
+    if let Some(map) = v.as_object_mut() {
+        map.remove("has_description");
+    }
+    v["description"] = t.description.clone().into();
+    v["note"] = t.note.clone().into();
+    v["url"] = t.url.clone().into();
+    v["created_by"] = t.created_by.clone().into();
+    v["created_at"] = t.created_at.to_rfc3339().into();
+    v["updated_at"] = t.updated_at.to_rfc3339().into();
+    v["waits_on"] = t
+        .blocked_by
+        .iter()
+        .filter_map(|b| todos.iter().find(|o| &o.id == b))
+        .map(brief)
+        .collect::<Vec<_>>()
+        .into();
+    v["blocks"] = dependents(todos, id)
+        .into_iter()
+        .map(brief)
+        .collect::<Vec<_>>()
+        .into();
+    Some(v)
+}
+
+impl TuidoMcp {}
 
 fn render(resp: Response) -> CallToolResult {
     let value = match resp {
@@ -175,26 +288,44 @@ fn render(resp: Response) -> CallToolResult {
             let nodes: Vec<_> = build_tree(todos).iter().map(compact).collect();
             serde_json::json!({ "todos": nodes })
         }
-        Response::Todo { todo } => serde_json::json!({ "todo": todo }),
+        Response::Todo { todo } => serde_json::json!({ "todo": compact_todo(&todo) }),
         Response::Deleted { id } => serde_json::json!({ "deleted": id }),
         Response::Activity { entries } => serde_json::json!({ "activity": entries }),
         other => serde_json::json!({ "result": format!("{other:?}") }),
     };
-    CallToolResult::success(vec![ContentBlock::text(value.to_string())])
+    json(value)
 }
 
-/// The agent-facing shape of a node: only what an agent acts on.
-fn compact(node: &TodoNode) -> serde_json::Value {
-    let t = &node.todo;
+/// The agent-facing shape of a todo: only what an agent acts on. `status` is
+/// effective; the description is flagged, not included (see `get_todo`).
+fn compact_todo(t: &Todo) -> serde_json::Value {
     let mut v = serde_json::json!({
         "id": t.id,
         "title": t.title,
-        "status": t.status,
+        "status": t.effective_status(),
         "updated_by": t.updated_by,
     });
     if let Some(n) = &t.note {
         v["note"] = n.clone().into();
     }
+    if let Some(u) = &t.url {
+        v["url"] = u.clone().into();
+    }
+    if !t.waiting_on.is_empty() {
+        v["waiting_on"] = t.waiting_on.clone().into();
+    }
+    if !t.blocked_by.is_empty() {
+        v["blocked_by"] = t.blocked_by.clone().into();
+    }
+    if t.description.is_some() {
+        v["has_description"] = true.into();
+    }
+    v
+}
+
+/// A tree node: `compact_todo` plus children.
+fn compact(node: &TodoNode) -> serde_json::Value {
+    let mut v = compact_todo(&node.todo);
     if !node.children.is_empty() {
         v["children"] = node.children.iter().map(compact).collect::<Vec<_>>().into();
     }
@@ -204,7 +335,7 @@ fn compact(node: &TodoNode) -> serde_json::Value {
 #[tool_router]
 impl TuidoMcp {
     #[tool(
-        description = "List the todo tree for the current repository and branch. Each todo has id, title, status (pending|in_progress|done|blocked), note and children."
+        description = "List the todo tree for the current repository and branch. Each todo has id, title, status (pending|in_progress|done|blocked), note, children, and when set url, waiting_on (ids of open blockers), blocked_by (all blocker ids) and has_description. Use get_todo for the full description."
     )]
     async fn list_todos(
         &self,
@@ -221,7 +352,7 @@ impl TuidoMcp {
     }
 
     #[tool(
-        description = "Add a todo, optionally nested under parent_id. Returns the created todo with its id."
+        description = "Add a todo, optionally nested under parent_id. Set blocks to make an existing todo wait on the new one. Returns the created todo with its id."
     )]
     async fn add_todo(
         &self,
@@ -234,15 +365,15 @@ impl TuidoMcp {
             parent_id: a.parent_id,
             title: a.title,
             note: a.note,
-            url: None,
-            description: None,
-            blocks: None,
+            url: a.url,
+            description: a.description,
+            blocks: a.blocks,
         };
         Ok(self.send(&actor, req).await)
     }
 
     #[tool(
-        description = "Change a todo's title, note or status. Mark in_progress when starting, done when finished, blocked (with a note) when stuck."
+        description = "Change a todo's title, note, description, url or status. Mark in_progress when starting and done when finished. You can't set blocked; add a blocker instead."
     )]
     async fn update_todo(
         &self,
@@ -256,8 +387,8 @@ impl TuidoMcp {
             title: a.title,
             note: a.note,
             status: a.status.map(Into::into),
-            url: None,
-            description: None,
+            url: a.url,
+            description: a.description,
         };
         Ok(self.send(&actor, req).await)
     }
@@ -314,6 +445,78 @@ impl TuidoMcp {
                 },
             )
             .await)
+    }
+
+    #[tool(
+        description = "Make todo id wait on blocker_id (same list). Blocked status comes only from these links. Refused if it would create a loop or id is done."
+    )]
+    async fn add_blocker(
+        &self,
+        Parameters(a): Parameters<BlockerArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let actor = self.actor(a.actor.as_deref(), &ctx);
+        let req = Request::AddLink {
+            key: self.key_for(a.branch),
+            id: a.id,
+            blocker_id: a.blocker_id,
+        };
+        Ok(self.send(&actor, req).await)
+    }
+
+    #[tool(description = "Stop todo id waiting on blocker_id.")]
+    async fn remove_blocker(
+        &self,
+        Parameters(a): Parameters<BlockerArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let actor = self.actor(a.actor.as_deref(), &ctx);
+        let req = Request::RemoveLink {
+            key: self.key_for(a.branch),
+            id: a.id,
+            blocker_id: a.blocker_id,
+        };
+        Ok(self.send(&actor, req).await)
+    }
+
+    #[tool(
+        description = "Everything about one todo: description, note, url, timestamps, and the titles of what it waits on (waits_on) and what waits on it (blocks)."
+    )]
+    async fn get_todo(
+        &self,
+        Parameters(a): Parameters<GetArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let key = self.key_for(a.branch);
+        Ok(match self.call("reader", Request::GetList { key }).await {
+            Ok(Response::List { todos, .. }) => match todo_detail(&todos, &a.id) {
+                Some(v) => json(serde_json::json!({ "todo": v })),
+                None => error(format!("no todo {} in this list", a.id)),
+            },
+            Ok(other) => error(format!("unexpected reply: {other:?}")),
+            Err(e) => error(e.to_string()),
+        })
+    }
+
+    #[tool(
+        description = "Full-text search over todo titles, notes, descriptions and urls. Each word matches as a prefix; all words are required. Open todos in this list by default; set all_lists or include_done to widen it."
+    )]
+    async fn search_todos(
+        &self,
+        Parameters(a): Parameters<SearchArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let key = self.key_for(a.branch);
+        let req = Request::Search {
+            key: key.clone(),
+            query: a.query,
+            all_lists: a.all_lists.unwrap_or(false),
+            include_done: a.include_done.unwrap_or(false),
+            limit: a.limit,
+        };
+        Ok(match self.call("reader", req).await {
+            Ok(Response::SearchResults { hits }) => json(render_hits(&hits, &key)),
+            Ok(other) => render(other),
+            Err(e) => error(e.to_string()),
+        })
     }
 }
 
@@ -373,5 +576,61 @@ mod tests {
             "leaf nodes omit empty children"
         );
         assert!(p.get("note").is_none(), "null notes omitted");
+    }
+
+    #[test]
+    fn compact_shows_effective_status_and_new_fields() {
+        let mut t = todo("a", None);
+        t.status = Status::Pending;
+        t.waiting_on = vec!["b".into()];
+        t.blocked_by = vec!["b".into()];
+        t.url = Some("https://x.test/1".into());
+        t.description = Some("long".into());
+        let v = compact_todo(&t);
+        assert_eq!(v["status"], "blocked");
+        assert_eq!(v["waiting_on"][0], "b");
+        assert_eq!(v["blocked_by"][0], "b");
+        assert_eq!(v["url"], "https://x.test/1");
+        assert_eq!(v["has_description"], true);
+        assert!(v.get("description").is_none());
+        assert!(v.get("list_id").is_none() && v.get("created_at").is_none());
+    }
+
+    #[test]
+    fn write_tools_return_compact_todo() {
+        let r = render(Response::Todo {
+            todo: todo("p", None),
+        });
+        let text = r.content[0].as_text().unwrap().text.clone();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["todo"]["id"], "p");
+        assert!(v["todo"].get("list_id").is_none());
+        assert!(v["todo"].get("created_at").is_none());
+        assert!(v["todo"].get("has_description").is_none());
+    }
+
+    #[test]
+    fn todo_detail_lists_waits_on_and_blocks_with_titles() {
+        let mut a = todo("a", None);
+        a.blocked_by = vec!["b".into()];
+        a.waiting_on = vec!["b".into()];
+        a.description = Some("full text".into());
+        let b = todo("b", None);
+        let mut c = todo("c", None);
+        c.blocked_by = vec!["a".into()];
+        let todos = vec![a, b, c];
+        let v = todo_detail(&todos, "a").unwrap();
+        assert_eq!(v["waits_on"][0]["id"], "b");
+        assert_eq!(v["waits_on"][0]["title"], "t-b");
+        assert_eq!(v["blocks"][0]["id"], "c");
+        assert_eq!(v["description"], "full text");
+        assert_eq!(v["status"], "blocked");
+        assert!(todo_detail(&todos, "zz").is_none());
+    }
+
+    #[test]
+    fn status_arg_rejects_blocked() {
+        assert!(serde_json::from_str::<StatusArg>(r#""blocked""#).is_err());
+        assert!(serde_json::from_str::<StatusArg>(r#""done""#).is_ok());
     }
 }

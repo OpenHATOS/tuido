@@ -63,6 +63,12 @@ fn lists_six_tools_without_service() {
             .unwrap_or("")
             .contains("in_progress")
     );
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("blocks")
+    );
     send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
     send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let list = wait_for(2);
@@ -76,11 +82,15 @@ fn lists_six_tools_without_service() {
     assert_eq!(
         names,
         [
+            "add_blocker",
             "add_todo",
             "delete_todo",
             "get_activity",
+            "get_todo",
             "list_todos",
             "move_todo",
+            "remove_blocker",
+            "search_todos",
             "update_todo"
         ]
     );
