@@ -1,0 +1,471 @@
+//! TUI state and key handling. Pure: no I/O, so it is unit-tested directly.
+
+use std::collections::HashSet;
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use tuido_core::model::{Activity, ListKey, Status, Todo};
+use tuido_core::tree::{TodoNode, build_tree, flatten};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Live,
+    Offline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputPurpose {
+    Add { parent_id: Option<String> },
+    Rename { id: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    Input {
+        purpose: InputPurpose,
+        buffer: String,
+    },
+    ConfirmDelete {
+        id: String,
+        title: String,
+    },
+}
+
+/// Something the event loop must do on the user's behalf.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Quit,
+    Add {
+        parent_id: Option<String>,
+        title: String,
+    },
+    SetStatus {
+        id: String,
+        status: Status,
+    },
+    Rename {
+        id: String,
+        title: String,
+    },
+    Delete {
+        id: String,
+    },
+}
+
+pub struct App {
+    /// `repo @ branch`, shown in the header.
+    pub title: String,
+    pub connection: Connection,
+    pub roots: Vec<TodoNode>,
+    pub activity: Vec<Activity>,
+    pub folded: HashSet<String>,
+    pub selected: usize,
+    pub mode: Mode,
+    /// Last error or notice, shown in the footer until the next key.
+    pub message: Option<String>,
+}
+
+/// Space cycles pending → in_progress → done → pending; blocked resumes.
+pub fn next_status(s: Status) -> Status {
+    match s {
+        Status::Pending | Status::Blocked => Status::InProgress,
+        Status::InProgress => Status::Done,
+        Status::Done => Status::Pending,
+    }
+}
+
+impl App {
+    pub fn new(key: &ListKey) -> App {
+        let title = match &key.branch {
+            Some(b) => format!("{} @ {b}", key.display_name()),
+            None => key.display_name(),
+        };
+        App {
+            title,
+            connection: Connection::Offline,
+            roots: Vec::new(),
+            activity: Vec::new(),
+            folded: HashSet::new(),
+            selected: 0,
+            mode: Mode::Normal,
+            message: None,
+        }
+    }
+
+    /// Replace the data, keeping the selection on the same todo if it still exists.
+    pub fn set_snapshot(&mut self, todos: Vec<Todo>, activity: Vec<Activity>) {
+        let keep = self.selected_node().map(|n| n.todo.id.clone());
+        let ids: HashSet<String> = todos.iter().map(|t| t.id.clone()).collect();
+        self.folded.retain(|id| ids.contains(id));
+        self.roots = build_tree(todos);
+        self.activity = activity;
+        let visible = self.visible();
+        self.selected = keep
+            .and_then(|id| visible.iter().position(|(_, n)| n.todo.id == id))
+            .unwrap_or(self.selected)
+            .min(visible.len().saturating_sub(1));
+    }
+
+    /// Rows currently shown: depth-first, children of folded nodes hidden.
+    pub fn visible(&self) -> Vec<(usize, &TodoNode)> {
+        flatten(&self.roots, &|id| self.folded.contains(id))
+    }
+
+    pub fn selected_node(&self) -> Option<&TodoNode> {
+        self.visible().get(self.selected).map(|(_, n)| *n)
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return Some(Action::Quit);
+        }
+        self.message = None;
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Normal => self.normal_key(key.code),
+            Mode::Input {
+                purpose,
+                mut buffer,
+            } => match key.code {
+                KeyCode::Esc => None,
+                KeyCode::Enter => {
+                    let text = buffer.trim().to_string();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    Some(match purpose {
+                        InputPurpose::Add { parent_id } => Action::Add {
+                            parent_id,
+                            title: text,
+                        },
+                        InputPurpose::Rename { id } => Action::Rename { id, title: text },
+                    })
+                }
+                code => {
+                    match code {
+                        KeyCode::Backspace => {
+                            buffer.pop();
+                        }
+                        KeyCode::Char(c) => buffer.push(c),
+                        _ => {}
+                    }
+                    self.mode = Mode::Input { purpose, buffer };
+                    None
+                }
+            },
+            Mode::ConfirmDelete { id, .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::Delete { id }),
+                _ => None,
+            },
+        }
+    }
+
+    fn normal_key(&mut self, code: KeyCode) -> Option<Action> {
+        let len = self.visible().len();
+        let sel = self.selected_node().map(|n| n.todo.clone());
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => return Some(Action::Quit),
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.selected = (self.selected + 1).min(len.saturating_sub(1))
+            }
+            KeyCode::Char('k') | KeyCode::Up => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Tab => {
+                if let Some(t) = sel
+                    && !self.folded.remove(&t.id)
+                {
+                    self.folded.insert(t.id);
+                }
+            }
+            KeyCode::Char(' ') => {
+                return sel.map(|t| Action::SetStatus {
+                    id: t.id,
+                    status: next_status(t.status),
+                });
+            }
+            KeyCode::Char('b') => {
+                return sel.map(|t| {
+                    let status = if t.status == Status::Blocked {
+                        Status::Pending
+                    } else {
+                        Status::Blocked
+                    };
+                    Action::SetStatus { id: t.id, status }
+                });
+            }
+            KeyCode::Char('a') => {
+                let parent_id = sel.and_then(|t| t.parent_id);
+                self.mode = Mode::Input {
+                    purpose: InputPurpose::Add { parent_id },
+                    buffer: String::new(),
+                };
+            }
+            KeyCode::Char('A') => {
+                let parent_id = sel.map(|t| t.id);
+                self.mode = Mode::Input {
+                    purpose: InputPurpose::Add { parent_id },
+                    buffer: String::new(),
+                };
+            }
+            KeyCode::Char('e') => {
+                if let Some(t) = sel {
+                    self.mode = Mode::Input {
+                        purpose: InputPurpose::Rename { id: t.id },
+                        buffer: t.title,
+                    };
+                }
+            }
+            KeyCode::Char('d') => {
+                if let Some(t) = sel {
+                    self.mode = Mode::ConfirmDelete {
+                        id: t.id,
+                        title: t.title,
+                    };
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use chrono::Utc;
+    use tuido_core::model::{Activity, ListKey, Status, Todo};
+
+    pub fn todo(id: &str, parent: Option<&str>, pos: i64, status: Status, title: &str) -> Todo {
+        Todo {
+            id: id.into(),
+            list_id: "l".into(),
+            parent_id: parent.map(Into::into),
+            title: title.into(),
+            note: None,
+            status,
+            position: pos,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            created_by: "u".into(),
+            updated_by: "u".into(),
+        }
+    }
+
+    pub fn key() -> ListKey {
+        ListKey {
+            project: "/home/u/projects/hatos/tuido/.git".into(),
+            branch: Some("feat/auth".into()),
+        }
+    }
+
+    /// The mockup from the design: a parent with three children, one nested deeper.
+    pub fn sample() -> (Vec<Todo>, Vec<Activity>) {
+        let todos = vec![
+            todo("p", None, 0, Status::InProgress, "Implement auth flow"),
+            todo("m", Some("p"), 0, Status::Done, "Add users table migration"),
+            todo("l", Some("p"), 1, Status::InProgress, "Login endpoint"),
+            todo("r", Some("l"), 0, Status::Pending, "Rate limiting"),
+            todo("o", Some("p"), 2, Status::Blocked, "OAuth callback"),
+            todo("d", None, 1, Status::Pending, "Write docs"),
+        ];
+        let activity = vec![Activity {
+            id: "a1".into(),
+            list_id: "l".into(),
+            todo_id: Some("m".into()),
+            actor: "agent:abc".into(),
+            action: "update".into(),
+            summary: "status → done: \"Add users table migration\"".into(),
+            at: Utc::now(),
+        }];
+        (todos, activity)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use tuido_core::model::Status;
+
+    fn press(app: &mut App, code: KeyCode) -> Option<Action> {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            assert!(press(app, KeyCode::Char(c)).is_none());
+        }
+    }
+
+    fn loaded() -> App {
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app
+    }
+
+    fn selected_id(app: &App) -> String {
+        app.selected_node().unwrap().todo.id.clone()
+    }
+
+    #[test]
+    fn title_and_initial_state() {
+        let app = App::new(&key());
+        assert_eq!(app.title, "hatos/tuido @ feat/auth");
+        assert_eq!(app.connection, Connection::Offline);
+        assert!(app.selected_node().is_none());
+    }
+
+    #[test]
+    fn navigation_is_clamped() {
+        let mut app = loaded();
+        assert_eq!(selected_id(&app), "p");
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(selected_id(&app), "p");
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Char('j'));
+        }
+        assert_eq!(selected_id(&app), "d");
+        press(&mut app, KeyCode::Up);
+        assert_eq!(selected_id(&app), "o");
+    }
+
+    #[test]
+    fn enter_folds_children() {
+        let mut app = loaded();
+        assert_eq!(app.visible().len(), 6);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.visible().len(), 2);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.visible().len(), 6);
+    }
+
+    #[test]
+    fn space_cycles_status_and_b_toggles_blocked() {
+        let mut app = loaded();
+        // p is in_progress → done
+        assert_eq!(
+            press(&mut app, KeyCode::Char(' ')),
+            Some(Action::SetStatus {
+                id: "p".into(),
+                status: Status::Done
+            })
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('b')),
+            Some(Action::SetStatus {
+                id: "p".into(),
+                status: Status::Blocked
+            })
+        );
+        assert_eq!(next_status(Status::Pending), Status::InProgress);
+        assert_eq!(next_status(Status::Done), Status::Pending);
+        assert_eq!(next_status(Status::Blocked), Status::InProgress);
+    }
+
+    #[test]
+    fn add_sibling_and_child() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('j')); // m, child of p
+        assert!(press(&mut app, KeyCode::Char('a')).is_none());
+        type_str(&mut app, "new");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Action::Add {
+                parent_id: Some("p".into()),
+                title: "new".into()
+            })
+        );
+        assert!(press(&mut app, KeyCode::Char('A')).is_none());
+        type_str(&mut app, "kid");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Action::Add {
+                parent_id: Some("m".into()),
+                title: "kid".into()
+            })
+        );
+    }
+
+    #[test]
+    fn add_on_empty_list_is_top_level() {
+        let mut app = App::new(&key());
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "first");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Action::Add {
+                parent_id: None,
+                title: "first".into()
+            })
+        );
+    }
+
+    #[test]
+    fn input_editing_and_cancel() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "ab");
+        press(&mut app, KeyCode::Backspace);
+        assert!(matches!(&app.mode, Mode::Input { buffer, .. } if buffer == "a"));
+        assert!(press(&mut app, KeyCode::Esc).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        // q inside input is text, not quit
+        press(&mut app, KeyCode::Char('a'));
+        assert!(press(&mut app, KeyCode::Char('q')).is_none());
+        // blank input submits nothing
+        press(&mut app, KeyCode::Backspace);
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn edit_prefills_title() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(&app.mode, Mode::Input { buffer, .. } if buffer == "Implement auth flow"));
+        type_str(&mut app, "!");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Action::Rename {
+                id: "p".into(),
+                title: "Implement auth flow!".into()
+            })
+        );
+    }
+
+    #[test]
+    fn delete_needs_confirmation() {
+        let mut app = loaded();
+        assert!(press(&mut app, KeyCode::Char('d')).is_none());
+        assert!(press(&mut app, KeyCode::Char('n')).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Some(Action::Delete { id: "p".into() })
+        );
+    }
+
+    #[test]
+    fn quit_keys() {
+        let mut app = loaded();
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Action::Quit));
+        assert_eq!(press(&mut app, KeyCode::Esc), Some(Action::Quit));
+        assert_eq!(
+            app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Some(Action::Quit)
+        );
+    }
+
+    #[test]
+    fn snapshot_keeps_selection_by_id() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Char('j')); // l
+        let (mut t, a) = sample();
+        t.retain(|x| x.id != "m"); // a row above disappears
+        app.set_snapshot(t, a);
+        assert_eq!(selected_id(&app), "l");
+        app.set_snapshot(vec![], vec![]);
+        assert!(app.selected_node().is_none());
+    }
+}

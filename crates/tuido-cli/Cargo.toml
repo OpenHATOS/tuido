@@ -12,3 +12,12 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+clap = { workspace = true, features = ["derive"] }
+ratatui = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+tuido-core = { workspace = true }
+
+[dev-dependencies]
+tempfile.workspace = true

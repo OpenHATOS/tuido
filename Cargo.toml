@@ -24,6 +24,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 anyhow = "1.0.105"
 rmcp = { version = "3.13.0", features = ["server", "transport-io", "macros"] }
 schemars = "1.2.3"
+ratatui = "0.30.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

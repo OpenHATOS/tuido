@@ -1,0 +1,206 @@
+//! Drawing. Layout follows docs/cli-and-tui.md.
+
+use chrono::Local;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use tuido_core::model::Status;
+use tuido_core::tree::TodoNode;
+
+use super::app::{App, Connection, InputPurpose, Mode};
+use crate::commands::status_glyph;
+
+/// Most important first: narrow panes truncate from the right.
+const KEYS: &str = "q quit  j/k move  space status  a add  A child  e edit  d del  b block  ⏎ fold";
+const ACTIVITY_ROWS: usize = 3;
+
+pub fn render(frame: &mut Frame, app: &App) {
+    let activity_rows = app.activity.len().min(ACTIVITY_ROWS) as u16;
+    let [header, sep1, body, sep2, activity, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(activity_rows),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    let (dot, color) = match app.connection {
+        Connection::Live => ("● live", Color::Green),
+        Connection::Offline => ("○ offline", Color::DarkGray),
+    };
+    let [left, right] = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length(dot.chars().count() as u16 + 1),
+    ])
+    .areas(header);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("tuido", Style::new().add_modifier(Modifier::BOLD)),
+            Span::raw(format!(" · {}", app.title)),
+        ])),
+        left,
+    );
+    frame.render_widget(
+        Paragraph::new(Span::styled(dot, Style::new().fg(color))).right_aligned(),
+        right,
+    );
+
+    let rule = "─".repeat(frame.area().width as usize);
+    let dim = Style::new().fg(Color::DarkGray);
+    frame.render_widget(Paragraph::new(Span::styled(rule.clone(), dim)), sep1);
+    frame.render_widget(Paragraph::new(Span::styled(rule, dim)), sep2);
+
+    let rows = app.visible();
+    if rows.is_empty() {
+        let hint = match app.connection {
+            Connection::Live => "No todos yet. Agents add them through tuido-mcp, or press a.",
+            Connection::Offline => "No todos yet. Waiting for tuido-service…",
+        };
+        frame.render_widget(Paragraph::new(Span::styled(hint, dim)), body);
+    } else {
+        let items: Vec<ListItem> = rows
+            .iter()
+            .map(|(depth, n)| ListItem::new(row(*depth, n, app.folded.contains(&n.todo.id))))
+            .collect();
+        let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        let mut state = ListState::default().with_selected(Some(app.selected));
+        frame.render_stateful_widget(list, body, &mut state);
+    }
+
+    let lines: Vec<Line> = app
+        .activity
+        .iter()
+        .take(ACTIVITY_ROWS)
+        .map(|a| {
+            Line::from(vec![
+                Span::styled(a.at.with_timezone(&Local).format("%H:%M ").to_string(), dim),
+                Span::styled(format!("{}  ", a.actor), Style::new().fg(Color::Cyan)),
+                Span::raw(a.summary.clone()),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), activity);
+
+    let foot = match (&app.mode, &app.message) {
+        (Mode::Input { purpose, buffer }, _) => {
+            let verb = match purpose {
+                InputPurpose::Add { .. } => "add",
+                InputPurpose::Rename { .. } => "edit",
+            };
+            Line::from(vec![
+                Span::styled(format!("{verb}: "), Style::new().fg(Color::Yellow)),
+                Span::raw(format!("{buffer}▏  (⏎ save, esc cancel)")),
+            ])
+        }
+        (Mode::ConfirmDelete { title, .. }, _) => Line::from(Span::styled(
+            format!("delete \"{title}\" and its children? y/n"),
+            Style::new().fg(Color::Red),
+        )),
+        (Mode::Normal, Some(msg)) => {
+            Line::from(Span::styled(msg.clone(), Style::new().fg(Color::Red)))
+        }
+        (Mode::Normal, None) => Line::from(Span::styled(KEYS, dim)),
+    };
+    frame.render_widget(Paragraph::new(foot), footer);
+}
+
+fn row(depth: usize, n: &TodoNode, folded: bool) -> Line<'static> {
+    let t = &n.todo;
+    let arrow = match (n.children.is_empty(), folded) {
+        (true, _) => "  ",
+        (false, false) => "▾ ",
+        (false, true) => "▸ ",
+    };
+    let style = match t.status {
+        Status::Done => Style::new().fg(Color::DarkGray),
+        Status::InProgress => Style::new().fg(Color::Yellow),
+        Status::Blocked => Style::new().fg(Color::Red),
+        Status::Pending => Style::new(),
+    };
+    let mut spans = vec![
+        Span::raw(format!("{}{arrow}", "  ".repeat(depth))),
+        Span::styled(format!("{} ", status_glyph(t.status)), style),
+        Span::styled(t.title.clone(), style),
+    ];
+    if folded {
+        spans.push(Span::styled(
+            format!(" ({})", descendants(n)),
+            Style::new().fg(Color::DarkGray),
+        ));
+    }
+    if let Some(note) = &t.note {
+        spans.push(Span::styled(
+            format!(" — {note}"),
+            Style::new().fg(Color::DarkGray),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn descendants(n: &TodoNode) -> usize {
+    n.children.iter().map(|c| 1 + descendants(c)).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::fixtures::{key, sample};
+    use crate::tui::app::{App, Connection};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    fn screen(app: &App, w: u16, h: u16) -> String {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| render(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mut s = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    #[test]
+    fn renders_mockup_layout() {
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.connection = Connection::Live;
+        let s = screen(&app, 64, 14);
+        assert!(s.contains("tuido · hatos/tuido @ feat/auth"), "{s}");
+        assert!(s.contains("● live"), "{s}");
+        assert!(s.contains("▾ [~] Implement auth flow"), "{s}");
+        assert!(s.contains("    [x] Add users table migration"), "{s}");
+        assert!(s.contains("      [ ] Rate limiting"), "{s}");
+        assert!(s.contains("[!] OAuth callback"), "{s}");
+        assert!(s.contains("agent:abc"), "{s}");
+        assert!(s.contains("q quit"), "{s}");
+    }
+
+    #[test]
+    fn offline_and_empty() {
+        let app = App::new(&key());
+        let s = screen(&app, 64, 10);
+        assert!(s.contains("○ offline"), "{s}");
+        assert!(s.contains("No todos yet"), "{s}");
+    }
+
+    #[test]
+    fn folded_parent_shows_count() {
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.on_key(ratatui::crossterm::event::KeyEvent::from(
+            ratatui::crossterm::event::KeyCode::Enter,
+        ));
+        let s = screen(&app, 64, 12);
+        assert!(s.contains("▸ [~] Implement auth flow (4)"), "{s}");
+    }
+}
