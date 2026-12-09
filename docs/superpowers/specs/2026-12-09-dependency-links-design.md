@@ -1,0 +1,212 @@
+# tuido — dependency links and tracker URLs
+
+Status: draft for approval.
+
+## Intent and why
+
+A list is a nested tree, but real work isn't a single ordered line. Several
+groups of tasks can run in parallel, each with its own dependencies before and
+after it. Today "blocked" is a status someone sets by hand with a note, and
+nothing records what a task is waiting on, so neither the user watching the
+pane nor the next agent can see what is ready to start.
+
+This change adds **"blocked by" links** between todos, separate from nesting,
+and makes them the only source of "blocked". The user's rule: an agent that
+gets stuck does not mark the task blocked. It creates a separate task that
+says what would unblock it and links the stuck task to it. Finishing that task
+unblocks the original.
+
+It also adds an optional **tracker URL** to each todo, so a todo that matches
+a GitHub issue (or a ticket elsewhere) can point at it.
+
+## Goals
+
+- A todo can wait on any number of other todos **in the same list**, and be
+  waited on by any number.
+- A todo is blocked exactly while it is not done and at least one todo it
+  waits on is not done. Nobody sets blocked by hand.
+- A blocked todo cannot be started or finished until it is unblocked.
+- Agents can create an unblocking task and link it in one call.
+- The TUI, CLI and MCP all show what a blocked todo is waiting on.
+- An optional http(s) URL on each todo, shown in the TUI and CLI and
+  returned to agents.
+
+## Non-goals
+
+- Links between lists (other branches or worktrees). The user chose
+  same-list only.
+- Linking two existing todos, or removing a link, from inside the TUI. That
+  needs a picker; agents and the CLI cover it for now (roadmap item).
+- Critical-path views, "what's ready next" ordering, or any graph library.
+- Fetching anything from the tracker (issue titles, state). The URL is a
+  plain reference.
+
+## Anti-goals
+
+- Two meanings of "blocked". A manual blocked state that disagrees with the
+  links would bring back the problem this solves.
+- A link that can point at a todo in another list, or at a deleted todo.
+- A dependency loop (A waits on B, B waits on A) that leaves both
+  permanently blocked.
+
+## Approaches
+
+1. **Links table (chosen by the user).** A `todo_links` table, one row per
+   "X waits on Y", with foreign keys that cascade on delete. The service
+   works out blocked state when it reads a list. One new migration; no change
+   to existing todo rows beyond the URL column.
+2. **A "blocked by" field on each todo.** No new table, but deleting a todo
+   leaves stale ids unless every delete path cleans up, finding what a todo
+   blocks means scanning the list, and the database can't enforce that ids
+   are real.
+3. **A graph crate (petgraph).** Adds a dependency for a loop check and an
+   ordering that a few lines cover at tens of todos per list, and the links
+   still need a table. Dropped.
+
+## Decisions made with the user
+
+- Links determine the status; there is no manual blocked status.
+- To block a task, create a separate task describing what would unblock it.
+- Links stay within one list.
+- Store links in their own table (approach 1).
+- Add an optional tracker URL field.
+
+## Design
+
+### Status
+
+- The **stored** status is one of `pending`, `in_progress`, `done`.
+- The **effective** status is `blocked` when the stored status is not `done`
+  and `waiting_on` (below) is non-empty; otherwise it is the stored status.
+- `Status` keeps its `Blocked` variant, now meaning only the effective state.
+  Requests that try to set it are refused with `invalid` and a message saying
+  to add a blocker instead.
+- Setting the stored status to `in_progress` or `done` on a todo whose
+  `waiting_on` is non-empty is refused with `invalid`; the message names the
+  blocking todos by title. Setting it to `pending` is always allowed.
+- A todo that is already `in_progress` and then gains an open blocker keeps
+  its stored status; it shows as blocked, and returns to in progress when
+  unblocked.
+- Reopening a blocker (done → pending or in progress) blocks its dependents
+  again.
+
+### Data model (migration `0002_links_and_url.sql`)
+
+- `ALTER TABLE todos ADD COLUMN url TEXT;`
+- `UPDATE todos SET status = 'pending' WHERE status = 'blocked';` Notes stay as
+  they are. (SQLite can't change the existing CHECK constraint in place; the
+  service refuses `blocked` instead.)
+- `todo_links(blocked_id TEXT NOT NULL REFERENCES todos(id) ON DELETE
+  CASCADE, blocker_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE,
+  created_at TEXT NOT NULL, created_by TEXT NOT NULL, PRIMARY KEY
+  (blocked_id, blocker_id))`, plus an index on `blocker_id`.
+- `Todo` gains:
+  - `url: Option<String>`
+  - `blocked_by: Vec<String>`: ids of every todo it waits on, done or not, in
+    the order the links were added. Lets agents and the CLI remove links.
+  - `waiting_on: Vec<String>`: the subset of `blocked_by` not yet done.
+  - `effective_status()` on `Todo` in `tuido-core`, from the rules above.
+- Both id lists are filled by the service on every read, including the todo
+  carried in `TodoChanged`. Both default to empty when absent from JSON, and
+  `url` to `None`.
+
+### Link rules (enforced by the service)
+
+- Both todos must exist and be in the request's list; otherwise `not_found`.
+- A todo cannot wait on itself or on anything that would close a loop
+  (checked by walking existing links from the blocker); each is refused with
+  `invalid`. Links ignore the tree: a todo may wait on its parent or child.
+  (My call: this keeps `MoveTodo` unchanged, since no move can break a link
+  rule.)
+- Adding a link that already exists succeeds and changes nothing.
+- Adding a blocker to a todo that is already `done` is refused with
+  `invalid` ("reopen it first").
+- Deleting a todo removes its links (cascade). If it was a blocker, its
+  dependents may become unblocked; that is intended.
+- Each add or remove writes an activity entry (`linked` / `unlinked`) on the
+  blocked todo, e.g. "OAuth callback now waits on Get OAuth client secret".
+
+### URL rules
+
+- Optional. When given, it must start with `http://` or `https://` and contain
+  no whitespace, and at most 2048 characters; otherwise `invalid`.
+- On update, an empty string clears it (as it does for `note`).
+
+### Protocol (`tuido-core::protocol`)
+
+- `AddTodo` gains `url: Option<String>` and `blocks: Option<String>`. With
+  `blocks`, the new todo is created and the named todo is linked to wait on
+  it, in one transaction. `blocks` follows the link rules; if the link is
+  refused, the todo is not created.
+- `UpdateTodo` gains `url: Option<String>`.
+- New `AddLink { key, id, blocker_id }` and `RemoveLink { key, id,
+  blocker_id }`, both answered with `Response::Todo` carrying the updated
+  blocked todo. Removing a link that doesn't exist is `not_found`.
+- Events: link changes emit `TodoChanged` for the blocked todo. When a todo's
+  status changes, its dependents' effective status may change too; clients
+  already refetch the whole list on any event, so no new event type is
+  needed.
+- All new fields use `#[serde(default)]` so older clients and newer servers
+  still parse each other's messages within this workspace.
+
+### MCP (`tuido-mcp`)
+
+- `add_todo` gains `url` and `blocks` (the id of the todo the new one
+  unblocks).
+- `update_todo` gains `url`; its `status` no longer accepts `blocked`.
+- New tools `add_blocker(id, blocker_id)` and `remove_blocker(id,
+  blocker_id)`.
+- `list_todos` compact output: `status` is the effective status, plus
+  `waiting_on` (ids) when non-empty, `blocked_by` (ids) when non-empty, and
+  `url` when set.
+- Instructions text: replace "mark it blocked with a note" with: "When you
+  can't proceed, add a todo describing what would unblock it with
+  `blocks` set to the stuck todo's id. Blocked status comes only from these
+  links. Don't start a todo whose status is blocked."
+- Tool count goes from 6 to 8; the stdio test's expected list changes with
+  it.
+
+### CLI (`tuido`)
+
+- `tuido add <title> [--parent ID] [--blocks ID] [--url URL]`.
+- `tuido block <id> <blocker-id>` and `tuido unblock <id> <blocker-id>`
+  (both ids resolved like today's short ids).
+- `tuido ls` shows the effective status glyph (`[!]` for blocked), a
+  `waiting on: <title>, <title>` suffix on blocked todos, and the URL at the
+  end of the line when set.
+
+### TUI
+
+- `[!]` and red now mean effectively blocked. A blocked row shows
+  `⧗ waiting on: <title>[, …]` after its title, dimmed, truncated to fit.
+- A todo with a URL shows a `↗` marker after its title.
+- `b` changes from "toggle blocked" to **add a blocker**: a prompt for the
+  title of a new todo that the selected todo will wait on. The new todo goes
+  at the end of the selected todo's siblings (same parent).
+- `u` edits the selected todo's URL (prompt prefilled with the current
+  value; empty clears).
+- `o` opens the URL with `xdg-open` (Linux) or `open` (macOS), detached, its
+  output discarded. Without a URL it shows a footer message.
+- `space` on a blocked todo: the service refuses it and the footer shows its
+  message (the existing error path).
+- Footer hints: add `b blocker` after `a add`. `u` and `o` appear only in
+  the key table in `docs/cli-and-tui.md`, not in the footer (my call: no
+  help screen in this change).
+
+### Docs
+
+Update `docs/data-model.md`, `docs/protocol.md`, `docs/mcp-tools.md`,
+`docs/cli-and-tui.md` and `AGENTS.md` ("Using tuido while you work") to the
+rules above. Add "TUI: link picker (link and unlink existing todos)" and "TUI:
+help screen listing every key" to the wiki roadmap
+(https://github.com/OpenHATOS/tuido/wiki/Roadmap): clone the wiki repo to a
+scratch dir, edit `Roadmap.md`, push. The user put the roadmap there, so this
+push is part of the change.
+
+## Left to the builder
+
+- How the loop check is written (a DFS over the list's links is enough).
+- Whether `blocked_by`/`waiting_on` are filled with one query per list or per
+  todo; lists are small.
+- Exact wording of error and activity messages, within the rules above.
+- Test layout, following the existing per-crate pattern.
