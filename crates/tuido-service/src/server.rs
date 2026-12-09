@@ -17,9 +17,10 @@ use tuido_core::protocol::{
 use crate::ServiceError;
 use crate::store::{NewTodo, Store, TodoChanges};
 
-/// Default and maximum number of activity entries returned by `GetActivity`.
+/// Default and maximum number of hits returned by `Search`.
 const SEARCH_DEFAULT: u32 = 20;
 const SEARCH_MAX: u32 = 100;
+/// Default and maximum number of activity entries returned by `GetActivity`.
 pub const ACTIVITY_DEFAULT: u32 = 20;
 pub const ACTIVITY_MAX: u32 = 500;
 
