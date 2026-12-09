@@ -313,7 +313,7 @@ fn link_activity_names_both_titles() {}
 **Interfaces:**
 - Consumes: Task 2 `todos_fts`, Task 3 `hydrate`.
 - Produces:
-  - `pub fn fts_query(input: &str) -> Option<String>` — split on Unicode whitespace; for each word, double every `"` and emit `"word"*`; join with ` AND `; `None` when there are no words.
+  - `pub fn fts_query(input: &str) -> Option<String>` — split on Unicode whitespace; skip words with no alphanumeric character (they produce no tokens, and an empty phrase is an FTS5 error); for each remaining word, double every `"` and emit `"word"*`; join with ` AND `; `None` when no words remain.
   - `Store::search(&self, key: &ListKey, query: &str, all_lists: bool, include_done: bool, limit: u32) -> Result<Vec<SearchHit>>` — `Invalid("search query is empty")` when `fts_query` is `None`. SQL shape: `todos_fts` joined to `todos` on `id` and `lists` on `list_id`; `WHERE todos_fts MATCH ?`; when not `all_lists`, `AND lists.project = ? AND lists.branch IS ?` (no list yet → empty result); when not `include_done`, `AND todos.status != 'done'`; `ORDER BY bm25(todos_fts, 0.0, 10.0, 2.0, 1.0, 1.0)`; `LIMIT ?`. Snippet: `snippet(todos_fts, -1, '[', ']', '…', 12)`. `status` in each hit is effective (hydrate the matched todos).
 
 - [ ] **Step 1: Write the failing tests**:
@@ -324,6 +324,7 @@ fn fts_query_quotes_and_prefixes() {
     assert_eq!(fts_query("oauth secr").as_deref(), Some(r#""oauth"* AND "secr"*"#));
     assert_eq!(fts_query(r#"say "hi""#).as_deref(), Some(r#""say"* AND """hi"""*"#));
     assert_eq!(fts_query("   "), None);
+    assert_eq!(fts_query("\" * -"), None);
 }
 
 #[test]
@@ -349,8 +350,11 @@ fn search_scope_and_done_filter() {
 #[test]
 fn search_treats_syntax_as_words() {
     for q in [r#"""#, "*", "-x", "a:b", "(x", "AND", "OR NOT", "NEAR(a b)", r#"title:"x"#] {
-        assert!(s.search(&k, q, false, false, 20).is_ok(), "{q}");
+        // Never a SQLite error: results, or Invalid when no words remain.
+        let r = s.search(&k, q, false, false, 20);
+        assert!(!matches!(r, Err(ServiceError::Sqlite(_))), "{q}: {r:?}");
     }
+    assert!(s.search(&k, "-x", false, false, 20).is_ok());
     assert!(matches!(s.search(&k, "  ", false, false, 20), Err(ServiceError::Invalid(_))));
 }
 
