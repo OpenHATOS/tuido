@@ -59,8 +59,8 @@ So this adds:
 - **Approach 1:** all of this lives in `tuido-service` (state in SQLite, an
   `hc` integration module that shells out to the `hc` CLI), not in a
   separate bridge process and not in each `tuido-mcp`.
-- Planner-only constraint for this round: existing todos are not modified;
-  new plans are appended.
+- (Process note, not a product rule: in the session that wrote this
+  design, the planner appended new plans and left existing todos alone.)
 
 ## Goals
 
@@ -71,7 +71,8 @@ So this adds:
 - A vanished agent's claims and holds are released within 5 minutes without
   `hc`, and within seconds with `hc`.
 - No two agents can both work a todo; the user can always override.
-- An agent waiting for a resource doesn't poll; it's told when it has it.
+- An agent waiting for a resource doesn't poll; in `hc` it's told when it
+  has it, otherwise it sees it in the footer of its next tool reply.
 - The user can capture ideas at any time without touching the busy agent,
   and get them turned into tasks with a fresh agent.
 - Everything degrades cleanly without `hc`: registry, claims, resources and
@@ -137,14 +138,20 @@ existing `proc_id` (`actor.rs::new_proc_id`). Its actor string is unchanged
 holds belong to `agent_id`, not the actor string, so two sessions with the
 same configured actor don't share locks.
 
+**One session is one worker (user's decision).** Built-in subagents of an
+agent session share its MCP process, so they share its `agent_id`, claims
+and holds; coordinating them is the session's job. Subagents started
+through `hc` have their own terminal and MCP process, so they are separate
+agents and lock against each other. No per-call worker identity.
+
 **Register.** On MCP `initialize`, `tuido-mcp` sends
-`RegisterAgent { agent_id, actor, key, pid, hc_terminal }`, where
+`RegisterAgent { agent_id, actor, key, pid, host_pid, hc_terminal }`, where
 `hc_terminal` is `$HC_TERMINAL_ID` if set (herdr sets it in every terminal,
 and the MCP process inherits it from the agent). The service stores the
 agent and, if it has a terminal and `hc` is enabled, looks it up with
 `hc get <t> --json` to fill `hc_space` (`labels."herdr.space"`), `hc_tab`
 (`labels."herdr.tab"`) and `hc_where` (`labels.where`). Re-registering the
-same `agent_id` updates it (the key changes when the agent switches branch).
+same `agent_id` updates it.
 
 **Heartbeat.** `tuido-mcp` runs a background task sending
 `Heartbeat { agent_id }` every 60 s for its whole life, independent of tool
@@ -158,11 +165,25 @@ calls. Every request from an agent also counts as a heartbeat.
 
 - it deregisters;
 - `last_seen` is older than **5 minutes** (a service timer checks every 30 s);
-- `hc` reports its terminal `state != "live"`, or the terminal's foreground
-  process is no longer the agent's (the foreground `pid` changes to a shell —
-  e.g. the user quit `claude` and the pane fell back to bash). My call: use
-  foreground-changed as well as terminal-finished, since panes usually
-  outlive their agent.
+- its **host process** has exited. `RegisterAgent` sends `host_pid`, the
+  parent pid of `tuido-mcp` (the agent program, e.g. `claude`); the service
+  checks it with `kill(pid, 0)` on each 30 s tick (and checks the pid's
+  start time from `/proc/<pid>/stat` so a reused pid isn't mistaken for the
+  agent). This works with or without `hc` and isn't fooled by the agent
+  opening an editor or shell escape (my call; replaces a "foreground
+  changed" rule, which would release live agents);
+- `hc` reports its terminal `state != "live"`.
+
+**Suspend and clock gaps (my call).** `last_seen` is wall-clock UTC. If a
+GC tick finds more than `timeout_secs` passed since the *previous tick*
+(the machine or service was suspended), it treats every agent as seen at
+that moment instead of releasing everyone, and checks again next tick.
+
+**Coming back (my call).** A heartbeat or request from a gone agent
+re-registers it silently. It does **not** get its claims or holds back;
+its next tool reply carries a footer notice: `tuido: you were timed out —
+released claim on "X", hold on "pi"`. If it still wants them it claims
+or acquires again like anyone else.
 
 On gone, in one transaction: release its claims (todo status back to
 `pending`, activity `"claim released: agent t1k gone"`), drop its resource
@@ -210,7 +231,10 @@ each response for that agent (`Response` envelope gets an optional
   `MoveTodo`, `DeleteTodo` on that todo. Allowed for others: adding children
   under it, adding/removing links on it, reading it. (My call: planners need
   to link and nest around claimed work.)
-- **User override:** actor `user` (CLI/TUI) is never refused. A user status
+- **User override:** requests from the CLI/TUI (no `agent_id` on the
+  request) are never refused. The override keys off the absence of an
+  `agent_id`, not the actor string, so an agent passing `actor: "user"`
+  doesn't bypass locks (my call). A user status
   change releases the claim. The TUI also gets an explicit *unclaim* action
   and the CLI `tuido unclaim <id>`.
 - The claiming agent going gone releases as above (status → `pending`).
@@ -246,7 +270,11 @@ strip in the header (`agents: t1k ● working · t1r ○ idle`).
 - **Holds live like claims:** as long as the agent is alive; GC rules
   above. Granted-but-unused holds are the agent's to release; tool
   instructions say "release as soon as you're done with it".
-- **User override:** force-release from TUI/CLI.
+- **User override:** force-release from TUI/CLI. The user can also
+  **acquire** a resource (e.g. the Pi for manual testing): holder `user`,
+  never garbage-collected, released only by the user; agents queue behind
+  it as usual (my call). Holders and queue entries are therefore
+  `agent_id` or the literal `user`.
 - MCP tools: `list_resources`, `define_resource`, `acquire_resource`,
   `release_resource`. CLI: `tuido resources [define|release|rm]`. TUI: a
   resources strip (`pi ■ t1k (2 waiting)`), force-release action.
@@ -299,11 +327,13 @@ of that as the Ideas draft** and changes its behaviour:
   `{file}` is substituted with the batch file path; `{batch}` with its id.
 - **Finish:** `finish_ideas` sets the batch `archived` with the summary,
   clears the draft (`notes.body = ''`), unlocks, emits `IdeasChanged`, and,
-  if the batch added or changed any todos, queues a nudge for **the first
-  idle non-helper agent on that list** (`tuido: 3 new tasks from your ideas
-  — see list_todos`). "First idle": the registered agent whose `hc` status
-  most recently became idle; if none is idle, the next one to become idle;
-  agents not in `hc` get it in their footer. Exactly one agent gets it.
+  if the batch added or changed any todos, queues **one list-level nudge**
+  (`tuido: 3 new tasks from your ideas — see list_todos`). It's delivered
+  to exactly one non-helper agent on the list and then consumed: whichever
+  comes first of an `hc` agent that is idle (now, or the next to go idle —
+  `hc send --if idle` must succeed) or any agent's next tool reply
+  (footer). If no agent is registered on the list, the nudge waits for the
+  next one to register (my call).
   The helper's terminal is left open (the user may want to read it); my
   call.
 - **Abandoned:** if the helper goes gone before `finish_ideas`, or the user
@@ -352,6 +382,9 @@ and autosave.
 
 ## Left to the builder
 
+- Branch switches: `tuido-mcp` keeps resolving its key once at startup, as
+  today; an agent that switches branch keeps its original list. Following
+  branch switches is out of scope (my call).
 - Exact `hc events` event types for status/state/foreground changes, and
   how `hc run` picks space and tab.
 - Migration numbering (after B and C).
