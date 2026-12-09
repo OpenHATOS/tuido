@@ -234,6 +234,9 @@ impl TuidoMcp {
             parent_id: a.parent_id,
             title: a.title,
             note: a.note,
+            url: None,
+            description: None,
+            blocks: None,
         };
         Ok(self.send(&actor, req).await)
     }
@@ -253,6 +256,8 @@ impl TuidoMcp {
             title: a.title,
             note: a.note,
             status: a.status.map(Into::into),
+            url: None,
+            description: None,
         };
         Ok(self.send(&actor, req).await)
     }
@@ -339,6 +344,10 @@ mod tests {
             updated_at: Utc::now(),
             created_by: "a".into(),
             updated_by: "b".into(),
+            url: None,
+            description: None,
+            blocked_by: Vec::new(),
+            waiting_on: Vec::new(),
         }
     }
 

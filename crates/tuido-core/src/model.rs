@@ -3,7 +3,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-/// Progress state of a todo.
+/// Progress state of a todo. Only `Pending`, `InProgress` and `Done` are
+/// stored; `Blocked` is derived (see [`Todo::effective_status`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -45,6 +46,39 @@ pub struct Todo {
     pub updated_at: DateTime<Utc>,
     pub created_by: String,
     pub updated_by: String,
+    /// Tracker link (an issue or ticket), http(s) only.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Long-form detail; `note` stays a one-line status.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Ids of every todo this one waits on, done or not, in link order.
+    /// Filled by the service.
+    #[serde(default)]
+    pub blocked_by: Vec<String>,
+    /// The subset of `blocked_by` that is not done yet. Filled by the service.
+    #[serde(default)]
+    pub waiting_on: Vec<String>,
+}
+
+impl Todo {
+    /// `Blocked` while not done and waiting on an open blocker; otherwise the
+    /// stored status. Nobody stores `Blocked`.
+    pub fn effective_status(&self) -> Status {
+        if self.status != Status::Done && !self.waiting_on.is_empty() {
+            Status::Blocked
+        } else {
+            self.status
+        }
+    }
+}
+
+/// Todos whose `blocked_by` contains `id`, in input order.
+pub fn dependents<'a>(todos: &'a [Todo], id: &str) -> Vec<&'a Todo> {
+    todos
+        .iter()
+        .filter(|t| t.blocked_by.iter().any(|b| b == id))
+        .collect()
 }
 
 /// An entry in a list's activity log: who changed what, and when.
@@ -62,4 +96,56 @@ pub struct Activity {
 /// A new time-sortable id (UUIDv7, hyphenated).
 pub fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OLD_TODO_JSON: &str = r#"{"id":"a","list_id":"l","parent_id":null,"title":"t","note":null,"status":"pending","position":0,"created_at":"2026-12-09T00:00:00Z","updated_at":"2026-12-09T00:00:00Z","created_by":"u","updated_by":"u"}"#;
+
+    fn sample_todo() -> Todo {
+        serde_json::from_str(OLD_TODO_JSON).unwrap()
+    }
+
+    fn with_blockers(id: &str, blocked_by: &[&str]) -> Todo {
+        Todo {
+            id: id.into(),
+            blocked_by: blocked_by.iter().map(|s| s.to_string()).collect(),
+            ..sample_todo()
+        }
+    }
+
+    #[test]
+    fn effective_status_follows_open_blockers() {
+        let mut t = sample_todo();
+        assert_eq!(t.effective_status(), Status::Pending);
+        t.waiting_on = vec!["b".into()];
+        assert_eq!(t.effective_status(), Status::Blocked);
+        t.status = Status::InProgress;
+        assert_eq!(t.effective_status(), Status::Blocked);
+        t.status = Status::Done;
+        assert_eq!(t.effective_status(), Status::Done);
+    }
+
+    #[test]
+    fn dependents_lists_todos_waiting_on_id() {
+        let todos = [
+            with_blockers("a", &["x"]),
+            with_blockers("b", &[]),
+            with_blockers("c", &["y", "x"]),
+        ];
+        let ids: Vec<&str> = dependents(&todos, "x")
+            .iter()
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(ids, ["a", "c"]);
+    }
+
+    #[test]
+    fn old_todo_json_parses_with_defaults() {
+        let t: Todo = serde_json::from_str(OLD_TODO_JSON).unwrap();
+        assert!(t.url.is_none() && t.description.is_none());
+        assert!(t.blocked_by.is_empty() && t.waiting_on.is_empty());
+    }
 }

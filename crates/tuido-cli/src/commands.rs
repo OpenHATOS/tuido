@@ -32,6 +32,9 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
                 parent_id,
                 title,
                 note: None,
+                url: None,
+                description: None,
+                blocks: None,
             };
             if let Response::Todo { todo } = c.call(USER, req).await? {
                 println!("added {}  {}", short_id(&todo.id), todo.title);
@@ -45,6 +48,8 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
                 title: None,
                 note: None,
                 status: Some(Status::Done),
+                url: None,
+                description: None,
             };
             if let Response::Todo { todo } = c.call(USER, req).await? {
                 println!("done {}  {}", short_id(&todo.id), todo.title);
@@ -166,6 +171,10 @@ mod tests {
             updated_at: Utc::now(),
             created_by: "u".into(),
             updated_by: "u".into(),
+            url: None,
+            description: None,
+            blocked_by: Vec::new(),
+            waiting_on: Vec::new(),
         }
     }
 

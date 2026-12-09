@@ -160,6 +160,9 @@ async fn perform(
             parent_id,
             title,
             note: None,
+            url: None,
+            description: None,
+            blocks: None,
         },
         Action::SetStatus { id, status } => Request::UpdateTodo {
             key,
@@ -167,6 +170,8 @@ async fn perform(
             title: None,
             note: None,
             status: Some(status),
+            url: None,
+            description: None,
         },
         Action::Rename { id, title } => Request::UpdateTodo {
             key,
@@ -174,6 +179,8 @@ async fn perform(
             title: Some(title),
             note: None,
             status: None,
+            url: None,
+            description: None,
         },
         Action::Delete { id } => Request::DeleteTodo { key, id },
     };

@@ -85,6 +85,10 @@ mod tests {
             updated_at: Utc::now(),
             created_by: "u".into(),
             updated_by: "u".into(),
+            url: None,
+            description: None,
+            blocked_by: Vec::new(),
+            waiting_on: Vec::new(),
         }
     }
 

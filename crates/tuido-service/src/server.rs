@@ -207,6 +207,7 @@ fn execute(
             parent_id,
             title,
             note,
+            ..
         } => {
             let todo =
                 store.add_todo(&key, parent_id.as_deref(), &title, note.as_deref(), actor)?;
@@ -218,6 +219,7 @@ fn execute(
             title,
             note,
             status,
+            ..
         } => {
             let todo =
                 store.update_todo(&key, &id, title.as_deref(), note.as_deref(), status, actor)?;
@@ -251,6 +253,9 @@ fn execute(
         Request::MoveList { from, to } => {
             store.move_list(&from, &to, actor)?;
             (Response::ListMoved, Some(Event::ListMoved { from, to }))
+        }
+        Request::AddLink { .. } | Request::RemoveLink { .. } | Request::Search { .. } => {
+            return Err(ServiceError::Invalid("not yet supported".into()));
         }
         Request::Subscribe { .. } => {
             return Err(ServiceError::Invalid(

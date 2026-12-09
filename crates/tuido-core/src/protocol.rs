@@ -29,6 +29,13 @@ pub enum Request {
         parent_id: Option<String>,
         title: String,
         note: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        /// Id of an existing todo that will wait on the new one.
+        #[serde(default)]
+        blocks: Option<String>,
     },
     UpdateTodo {
         key: ListKey,
@@ -36,6 +43,12 @@ pub enum Request {
         title: Option<String>,
         note: Option<String>,
         status: Option<Status>,
+        /// Empty string clears it.
+        #[serde(default)]
+        url: Option<String>,
+        /// Empty string clears it.
+        #[serde(default)]
+        description: Option<String>,
     },
     MoveTodo {
         key: ListKey,
@@ -57,6 +70,28 @@ pub enum Request {
     },
     Subscribe {
         key: ListKey,
+    },
+    /// Make `id` wait on `blocker_id` (same list).
+    AddLink {
+        key: ListKey,
+        id: String,
+        blocker_id: String,
+    },
+    RemoveLink {
+        key: ListKey,
+        id: String,
+        blocker_id: String,
+    },
+    /// Full-text search over title, note, description and url.
+    Search {
+        key: ListKey,
+        query: String,
+        #[serde(default)]
+        all_lists: bool,
+        #[serde(default)]
+        include_done: bool,
+        #[serde(default)]
+        limit: Option<u32>,
     },
 }
 
@@ -80,6 +115,19 @@ pub enum Response {
     },
     ListMoved,
     Subscribed,
+    SearchResults {
+        hits: Vec<SearchHit>,
+    },
+}
+
+/// One search result. `status` is the effective status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub key: ListKey,
+    pub id: String,
+    pub title: String,
+    pub status: Status,
+    pub snippet: String,
 }
 
 /// The answer to one [`Envelope`], matched by `id`.
@@ -90,6 +138,10 @@ pub struct Reply {
     pub body: ReplyBody,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived wire messages; boxing would only add noise at every match"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ReplyBody {
     #[serde(rename = "ok")]
@@ -120,6 +172,10 @@ pub struct EventFrame {
     pub event: Event,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived wire messages; boxing would only add noise at every match"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Event {
@@ -174,5 +230,50 @@ mod tests {
             serde_json::to_string(&Status::InProgress).unwrap(),
             r#""in_progress""#
         );
+    }
+
+    fn key() -> ListKey {
+        ListKey {
+            project: "p".into(),
+            branch: Some("main".into()),
+        }
+    }
+
+    #[test]
+    fn search_and_link_wire() {
+        let e: Envelope = serde_json::from_str(
+            r#"{"id":1,"actor":"u","req":{"type":"Search","key":{"project":"p","branch":"main"},"query":"oauth"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            e.req,
+            Request::Search {
+                all_lists: false,
+                include_done: false,
+                limit: None,
+                ..
+            }
+        ));
+        let add_link = Request::AddLink {
+            key: key(),
+            id: "a".into(),
+            blocker_id: "b".into(),
+        };
+        let json = serde_json::to_value(&add_link).unwrap();
+        assert_eq!(json["type"], "AddLink");
+        assert_eq!(json["blocker_id"], "b");
+        let old: Request = serde_json::from_str(
+            r#"{"type":"AddTodo","key":{"project":"p","branch":null},"parent_id":null,"title":"t","note":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old,
+            Request::AddTodo {
+                blocks: None,
+                url: None,
+                description: None,
+                ..
+            }
+        ));
     }
 }

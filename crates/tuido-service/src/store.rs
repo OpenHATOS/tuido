@@ -89,6 +89,10 @@ impl Store {
             updated_at: now,
             created_by: actor.to_string(),
             updated_by: actor.to_string(),
+            url: None,
+            description: None,
+            blocked_by: Vec::new(),
+            waiting_on: Vec::new(),
         };
         tx.execute(
             &format!("INSERT INTO todos ({TODO_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
@@ -398,6 +402,10 @@ fn todo_from_row(r: &Row<'_>) -> rusqlite::Result<Todo> {
         updated_at: r.get(8)?,
         created_by: r.get(9)?,
         updated_by: r.get(10)?,
+        url: None,
+        description: None,
+        blocked_by: Vec::new(),
+        waiting_on: Vec::new(),
     })
 }
 

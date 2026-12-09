@@ -88,6 +88,9 @@ async fn crud_over_client() {
                 parent_id: None,
                 title: "a".into(),
                 note: None,
+                url: None,
+                description: None,
+                blocks: None,
             },
         )
         .await
@@ -152,6 +155,9 @@ async fn subscribers_get_only_their_list() {
         parent_id: None,
         title: t.into(),
         note: None,
+        url: None,
+        description: None,
+        blocks: None,
     };
     c.call("u", add("other", "elsewhere")).await.unwrap();
     c.call("u", add("main", "mine")).await.unwrap();
