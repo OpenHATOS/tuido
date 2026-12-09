@@ -1,4 +1,4 @@
-# tuido — dependency links, tracker URLs, descriptions and search
+# tuido — dependency links, descriptions, search, and a mouse-driven TUI with notes
 
 Status: draft for approval.
 
@@ -27,6 +27,16 @@ Two more additions from the user:
   the user and agents can find work by what it says, not only by browsing
   the tree.
 
+And three for the TUI:
+
+- **Mouse support**: click to select, double-click a todo to open a full
+  detail view, with a back button (and Esc) to return.
+- A **search view** you can click or reach by keyboard, that searches the
+  open (pending, in progress, blocked) todos by default.
+- A **Notes tab**: a scratchpad with vim-style editing that saves itself 2
+  seconds after the user stops typing, so an idea for later reaches the next
+  agent on the branch.
+
 ## Goals
 
 - A todo can wait on any number of other todos **in the same list**, and be
@@ -42,6 +52,9 @@ Two more additions from the user:
   fetchable by agents without bloating `list_todos`.
 - Full-text search over title, note, description and URL, in the current
   list or across all lists, from the TUI, CLI and MCP.
+- The TUI works with the mouse as well as the keyboard.
+- One notes document per list (repo + branch), edited in the TUI, readable
+  by agents.
 
 ## Non-goals
 
@@ -55,7 +68,11 @@ Two more additions from the user:
 - Editing the description inside the TUI's own input line. The TUI hands it
   to `$EDITOR` instead.
 - Searching the activity log, or by status or actor. Search covers todo text
-  only.
+  only; notes are not searched.
+- Agents writing notes. Notes are the user's; agents read them and turn
+  ideas into todos.
+- A full vim: no `:` commands, macros, registers beyond what the editor
+  crate gives, or config.
 
 ## Anti-goals
 
@@ -88,6 +105,11 @@ Two more additions from the user:
 - Add an optional tracker URL field.
 - Add a description field that the user and agents can view.
 - Add full-text search in the database over all task fields.
+- Mouse: double-click opens a todo's detail; back button and Esc return.
+- A clickable / keyboard search over open todos.
+- A Notes tab, vim-like, autosaving after 2 seconds idle, shared with agents.
+- Notes are **per branch** (same key as the todo list), not per repo.
+- Delivery as two plans, data first (my proposal, below; not yet confirmed).
 
 ## Design
 
@@ -177,9 +199,10 @@ Two more additions from the user:
   description 1, URL 1).
 - Scope: the request's list by default; `all_lists: true` searches every
   list on the machine.
+- Status: done todos are left out unless `include_done: true`.
 - Each hit carries the list key, todo id, title, effective status, and a
   short snippet with the matched words marked (FTS5 `snippet()`, about 12
-  words, from whichever field matched). Done todos are included.
+  words, from whichever field matched).
 - Limit: default 20, at most 100.
 
 ### Protocol (`tuido-core::protocol`)
@@ -192,7 +215,8 @@ Two more additions from the user:
 - `UpdateTodo` gains `url: Option<String>`.
 - `GetList` todos include `description` (lists are small; the TUI needs it
   for the detail pane). The MCP trims it, below.
-- New `Search { key, query, all_lists: bool, limit: Option<u32> }`, answered
+- New `Search { key, query, all_lists: bool, include_done: bool, limit:
+  Option<u32> }` (both bools default false), answered
   with `Response::SearchResults { hits: Vec<SearchHit> }`, where `SearchHit {
   key, id, title, status, snippet }`.
 - New `AddLink { key, id, blocker_id }` and `RemoveLink { key, id,
@@ -213,7 +237,8 @@ Two more additions from the user:
 - `add_todo` and `update_todo` gain `description`.
 - New tool `get_todo(id)`: the full todo, including description, note, URL,
   and the titles (not just ids) of what it waits on and what waits on it.
-- New tool `search_todos(query, all_lists?, limit?)`: the hits above. Hits
+- New tool `search_todos(query, all_lists?, include_done?, limit?)`: the
+  hits above. Hits
   from other lists show their list's display name and branch.
 - New tools `add_blocker(id, blocker_id)` and `remove_blocker(id,
   blocker_id)`.
@@ -243,8 +268,8 @@ Two more additions from the user:
 - `tuido describe <id> [TEXT]`: set the description; with no TEXT, read it
   from stdin when stdin isn't a terminal, otherwise open `$EDITOR` (falling
   back to `vi`) on the current text. An empty result clears it.
-- `tuido search <words…> [--all]`: one hit per line with glyph, title,
-  short id, snippet, and the list's name when `--all`.
+- `tuido search <words…> [--all] [--done]`: one hit per line with glyph,
+  title, short id, snippet, and the list's name when `--all`.
 - `tuido block <id> <blocker-id>` and `tuido unblock <id> <blocker-id>`
   (both ids resolved like today's short ids).
 - `tuido ls` shows the effective status glyph (`[!]` for blocked), a
@@ -257,17 +282,9 @@ Two more additions from the user:
   `⧗ waiting on: <title>[, …]` after its title, dimmed, truncated to fit.
 - A todo with a URL shows a `↗` marker after its title; one with a
   description shows `≡`.
-- `v` toggles a **detail pane** under the tree that follows the selection:
-  title, effective status, URL, waits on / blocks (titles), note, then the
-  description, wrapped. `PgUp`/`PgDn` scroll it. The activity strip hides
-  while it's open.
 - `E` edits the description in `$EDITOR` (falling back to `vi`): the TUI
   suspends, the editor opens on a temp file holding the current text, and on
   exit the TUI resumes and saves the result if it changed.
-- `/` **searches** the current list: type words, Enter runs the service's
-  search, and the tree shows only the hits and their ancestors (ancestors
-  dimmed). The footer shows `search: <words> · n hits · esc clears`. Esc
-  clears; live updates keep coming and re-run the search.
 - `b` changes from "toggle blocked" to **add a blocker**: a prompt for the
   title of a new todo that the selected todo will wait on. The new todo goes
   at the end of the selected todo's siblings (same parent).
@@ -277,10 +294,96 @@ Two more additions from the user:
   output discarded. Without a URL it shows a footer message.
 - `space` on a blocked todo: the service refuses it and the footer shows its
   message (the existing error path).
-- Footer hints: add `b blocker` after `a add`, and `/ search`, `v detail`
+- Footer hints: add `b blocker` after `a add`, and `/ search`, `v open`
   after that. `u`, `o` and `E` appear only in the key table in
   `docs/cli-and-tui.md`, not in the footer (my call: no help screen in this
   change).
+
+#### Views and mouse (plan B)
+
+```
+ tuido · hatos/tuido @ main   [Todos] Notes        [/ search]   ● live
+ ▾ [~] Auth flow
+     [!] OAuth callback  ≡ ↗  ⧗ waiting on: Get OAuth client secret
+     [ ] Get OAuth client secret
+ ── activity ──
+ q quit  a add  b blocker  / search  v open  space status …
+```
+
+- The TUI has a stack of views: the **main view** (tabs Todos and Notes),
+  and on top of it the **detail view** or the **search view**. Esc or the
+  `← back` button pops back one level. `q` quits only from the main view.
+- Mouse capture is on (crossterm). Selecting terminal text then needs Shift
+  held while dragging in most terminals; say so in `docs/cli-and-tui.md`.
+- Every clickable thing is a hit area recorded during render (tabs,
+  `[/ search]`, `← back`, rows, fold arrows), so click handling never
+  recomputes layout.
+- **Tree:** click selects a row; click on `▾`/`▸` folds; a double-click (two
+  left clicks on the same row within 400 ms) opens the detail view; the wheel
+  moves the selection.
+- **Detail view** (full screen, `v` or double-click): `← back`, title,
+  effective status, URL (click opens it, as `o`), waits on and blocks (each
+  a title you can click or select with arrows + Enter to open that todo's
+  detail), note, then the description, wrapped. Wheel and `PgUp`/`PgDn`
+  scroll. `E`, `u`, `e` and `space` work here on the shown todo. It stays
+  live: if the todo changes it re-renders; if it's deleted the view shows
+  "deleted" and Esc goes back.
+- **Search view** (`/` or click `[/ search]`): a query line at the top,
+  focused when opened; Enter runs the search. Below it, the hits (glyph,
+  title, snippet, and the list's name and branch when searching all lists),
+  navigated with arrows or the mouse; Enter or double-click opens a hit's
+  detail view. `Tab` toggles this list / all lists; `ctrl-d` toggles
+  including done. Both toggles are also clickable labels next to the query
+  (`[this list]`, `[open only]`). Default: this list, open only. Typing
+  again goes back to the query line. A hit from another list opens its
+  detail read-only (my call: edits to other branches' lists stay explicit,
+  via `-b`).
+- **Notes tab** (`2`, `1` back to Todos, or click the tab): see Notes.
+
+#### Notes (plan B)
+
+- Storage: `notes(list_id TEXT PRIMARY KEY REFERENCES lists(id) ON DELETE
+  CASCADE, body TEXT NOT NULL, updated_at TEXT NOT NULL, updated_by TEXT NOT
+  NULL)` in migration `0003_notes.sql`. One document per list, so notes are
+  per branch and move with `move-list`. At most 256 KiB.
+- Protocol: `GetNotes { key }` and `SetNotes { key, body }`, both answered
+  with `Response::Notes { body, updated_at, updated_by }` (empty body and no
+  timestamp when none exist yet). `SetNotes` emits `Event::NotesChanged {
+  key }`. Writing notes creates the list if needed, as adding a todo does.
+  Activity records "notes updated" at most once per 5 minutes per actor, so
+  autosave doesn't flood it.
+- Editor: the `edtui` crate (vim-style modes, motions, `dd`, `yy`/`p`,
+  undo), with default features off and `mouse-support` on. It's the only
+  maintained vim-style editor on ratatui 0.30; `tui-textarea` is still on
+  0.29. `edtui` stays in `tuido-cli` only.
+- Autosave: 2 seconds after the last keystroke that changed the text, send
+  `SetNotes`. Also save on switching tabs and on quit. The tab shows
+  `Notes •` while unsaved and `saved 22:14` after.
+- While the Notes tab is in insert mode, the app's own keys (`q`, `1`/`2`,
+  `/`) go to the editor; Esc returns to normal mode, and in normal mode they
+  work as usual (`q` saves then quits).
+- A `NotesChanged` from another client replaces the text if there are no
+  unsaved local edits; otherwise local edits win and are saved over it (my
+  call: only TUIs write notes, so this only happens with two panes on the
+  same branch).
+- MCP: `get_notes()` returns the body with its `updated_at`. Instructions:
+  "Read get_notes when you start; the user leaves ideas there. Turn one into
+  a todo when you act on it; don't expect to edit notes." Tool count becomes
+  11.
+- CLI: `tuido notes` prints them; `tuido notes edit` opens `$EDITOR`.
+
+### Delivery
+
+Two implementation plans from this one design (my proposal):
+
+- **Plan A, data:** links and blocked status, URL, description, full-text
+  search; service, protocol, MCP tools and CLI; the TUI only as far as it
+  must change for these (status glyphs, waiting-on suffix, `≡`/`↗` markers,
+  `b`, `u`, `o`, `E`).
+- **Plan B, TUI:** view stack, mouse, detail view, search view, Notes tab
+  with `edtui`, notes storage/protocol/MCP/CLI.
+
+B builds on A's protocol, so A goes first.
 
 ### Docs
 
@@ -297,6 +400,7 @@ push is part of the change.
 - How the loop check is written (a DFS over the list's links is enough).
 - Whether `blocked_by`/`waiting_on` are filled with one query per list or per
   todo; lists are small.
-- Detail pane height and layout, within "under the tree".
+- Exact layout of the detail and search views, within the above.
+- How the view stack is modeled in `App`.
 - Exact wording of error and activity messages, within the rules above.
 - Test layout, following the existing per-crate pattern.
