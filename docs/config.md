@@ -36,6 +36,8 @@ version = 1
 # Binary used to auto-start the service.
 # Default: tuido-service next to the running executable, then PATH.
 # path = "/usr/local/bin/tuido-service"
+# Seconds between checks for a newly installed tuido-service binary; 0 turns it off.
+# upgrade_check_secs = 15
 
 [mcp]
 # Name of an env var whose value identifies the agent in the activity log.
@@ -52,6 +54,7 @@ version = 1
 |---|---|---|
 | `version` | — | config format version (1) |
 | `service.path` | `tuido`, `tuido-mcp` | service binary to auto-start |
+| `service.upgrade_check_secs` | `tuido-service` | seconds between checks for a newly installed service binary (default 15; 0 turns it off) |
 | `mcp.actor_env` | `tuido-mcp` | env var naming the agent in the activity log |
 | `log.level` | `tuido-service`, `tuido-mcp` | tracing filter (`info` / `warn` defaults); `TUIDO_LOG` env overrides |
 | `tui.theme` | — | reserved |

@@ -191,15 +191,36 @@ pub struct EventFrame {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Event {
-    TodoChanged { key: ListKey, todo: Todo },
-    TodoDeleted { key: ListKey, id: String },
-    ListMoved { from: ListKey, to: ListKey },
+    TodoChanged {
+        key: ListKey,
+        todo: Todo,
+    },
+    TodoDeleted {
+        key: ListKey,
+        id: String,
+    },
+    ListMoved {
+        from: ListKey,
+        to: ListKey,
+    },
+    /// A new service binary was installed; the service is about to restart.
+    Restarting,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::Status;
+
+    #[test]
+    fn restarting_event_wire() {
+        let f = EventFrame {
+            event: Event::Restarting,
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert_eq!(s, r#"{"event":{"type":"Restarting"}}"#);
+        assert_eq!(serde_json::from_str::<EventFrame>(&s).unwrap(), f);
+    }
 
     #[test]
     fn ping_envelope_wire() {

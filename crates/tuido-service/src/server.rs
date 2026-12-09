@@ -165,6 +165,7 @@ fn concerns(ev: &Event, key: &ListKey) -> bool {
     match ev {
         Event::TodoChanged { key: k, .. } | Event::TodoDeleted { key: k, .. } => k == key,
         Event::ListMoved { from, to } => from == key || to == key,
+        Event::Restarting => true,
     }
 }
 

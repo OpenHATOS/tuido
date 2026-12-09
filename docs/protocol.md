@@ -66,11 +66,16 @@ ignored, and closing the connection ends the subscription.
 {"event":{"type":"TodoChanged","key":{…},"todo":{…}}}
 {"event":{"type":"TodoDeleted","key":{…},"id":"…"}}
 {"event":{"type":"ListMoved","from":{…},"to":{…}}}
+{"event":{"type":"Restarting"}}
 ```
 
 Link changes emit `TodoChanged` for the todo that waits. A status change can
 change other todos' effective status too; since clients refetch on any
 event, no separate event is sent for them.
+
+`Restarting` means a new service binary was installed and the service is about
+to restart. Every subscriber receives it. Clients reconnect, and the TUI
+re-execs itself.
 
 A subscriber receives events whose `key` equals its own (for `ListMoved`:
 `from` or `to`). A slow subscriber can miss events. Clients therefore treat

@@ -14,6 +14,8 @@ version = 1
 # Binary used to auto-start the service.
 # Default: tuido-service next to the running executable, then PATH.
 # path = "/usr/local/bin/tuido-service"
+# Seconds between checks for a newly installed tuido-service binary; 0 turns it off.
+# upgrade_check_secs = 15
 
 [mcp]
 # Name of an env var whose value identifies the agent in the activity log.
@@ -43,6 +45,20 @@ pub struct Config {
 pub struct ServiceConfig {
     /// Binary to spawn for auto-start. See `client::locate_service_binary`.
     pub path: Option<PathBuf>,
+    /// Seconds between checks for a newly installed service binary; 0 turns
+    /// the check off. Unset means 15.
+    pub upgrade_check_secs: Option<u64>,
+}
+
+impl ServiceConfig {
+    /// Interval between upgrade checks, or `None` when disabled.
+    pub fn upgrade_check(&self) -> Option<std::time::Duration> {
+        match self.upgrade_check_secs {
+            None => Some(std::time::Duration::from_secs(15)),
+            Some(0) => None,
+            Some(n) => Some(std::time::Duration::from_secs(n)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -79,6 +95,19 @@ pub fn load(path: &Path) -> Result<Config> {
 mod tests {
     use super::*;
     use crate::Error;
+
+    #[test]
+    fn upgrade_check_defaults_and_disables() {
+        use std::time::Duration;
+        assert_eq!(
+            Config::default().service.upgrade_check(),
+            Some(Duration::from_secs(15))
+        );
+        let c: Config = toml::from_str("[service]\nupgrade_check_secs = 0\n").unwrap();
+        assert_eq!(c.service.upgrade_check(), None);
+        let c: Config = toml::from_str("[service]\nupgrade_check_secs = 1\n").unwrap();
+        assert_eq!(c.service.upgrade_check(), Some(Duration::from_secs(1)));
+    }
 
     #[test]
     fn load_missing_is_default() {
