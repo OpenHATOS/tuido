@@ -15,7 +15,7 @@ use tuido_core::protocol::{
 };
 
 use crate::ServiceError;
-use crate::store::Store;
+use crate::store::{NewTodo, Store, TodoChanges};
 
 /// Default and maximum number of activity entries returned by `GetActivity`.
 pub const ACTIVITY_DEFAULT: u32 = 20;
@@ -207,10 +207,19 @@ fn execute(
             parent_id,
             title,
             note,
-            ..
+            url,
+            description,
+            blocks,
         } => {
-            let todo =
-                store.add_todo(&key, parent_id.as_deref(), &title, note.as_deref(), actor)?;
+            let new = NewTodo {
+                parent_id: parent_id.as_deref(),
+                title: &title,
+                note: note.as_deref(),
+                url: url.as_deref(),
+                description: description.as_deref(),
+                blocks: blocks.as_deref(),
+            };
+            let todo = store.add_todo(&key, new, actor)?;
             changed(key, todo)
         }
         Request::UpdateTodo {
@@ -219,10 +228,17 @@ fn execute(
             title,
             note,
             status,
-            ..
+            url,
+            description,
         } => {
-            let todo =
-                store.update_todo(&key, &id, title.as_deref(), note.as_deref(), status, actor)?;
+            let ch = TodoChanges {
+                title: title.as_deref(),
+                note: note.as_deref(),
+                status,
+                url: url.as_deref(),
+                description: description.as_deref(),
+            };
+            let todo = store.update_todo(&key, &id, ch, actor)?;
             changed(key, todo)
         }
         Request::MoveTodo {
