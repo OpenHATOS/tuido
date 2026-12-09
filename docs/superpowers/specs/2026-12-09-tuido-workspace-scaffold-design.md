@@ -1,7 +1,7 @@
 # tuido — workspace scaffold design
 
 Date: 2026-12-09
-Status: approved 2026-12-09
+Status: approved 2026-12-09. Scope later raised by the user to a working MVP: the "stubs" below were implemented for real; see docs/ for current behaviour.
 
 ## Intent and why
 
