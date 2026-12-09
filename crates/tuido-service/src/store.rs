@@ -5,6 +5,7 @@ use std::path::Path;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use tuido_core::model::{Activity, ListKey, Status, Todo, TodoList, new_id};
+use tuido_core::protocol::SearchHit;
 
 use crate::ServiceError;
 
@@ -399,6 +400,66 @@ impl Store {
         Ok(todo)
     }
 
+    /// Full-text search over title, note, description and url, best first.
+    /// Scope is `key`'s list unless `all_lists`; done todos only with
+    /// `include_done`. Input words are literal prefixes, all required.
+    pub fn search(
+        &self,
+        key: &ListKey,
+        query: &str,
+        all_lists: bool,
+        include_done: bool,
+        limit: u32,
+    ) -> Result<Vec<SearchHit>> {
+        let Some(fts) = fts_query(query) else {
+            return Err(ServiceError::Invalid("search query is empty".into()));
+        };
+        let cols = TODO_COLS
+            .split(", ")
+            .map(|c| format!("t.{}", c.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut sql = format!(
+            "SELECT {cols}, l.project, l.branch, snippet(todos_fts, -1, '[', ']', '…', 12) \
+             FROM todos_fts JOIN todos t ON t.id = todos_fts.id JOIN lists l ON l.id = t.list_id \
+             WHERE todos_fts MATCH ?"
+        );
+        let mut args: Vec<rusqlite::types::Value> = vec![fts.into()];
+        if !all_lists {
+            sql.push_str(" AND l.project = ? AND l.branch IS ?");
+            args.push(key.project.clone().into());
+            args.push(key.branch.clone().into());
+        }
+        if !include_done {
+            sql.push_str(" AND t.status != 'done'");
+        }
+        sql.push_str(" ORDER BY bm25(todos_fts, 0.0, 10.0, 2.0, 1.0, 1.0) LIMIT ?");
+        args.push(i64::from(limit).into());
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| {
+                let todo = todo_from_row(r)?;
+                let key = ListKey {
+                    project: r.get(13)?,
+                    branch: r.get(14)?,
+                };
+                Ok((todo, key, r.get::<_, String>(15)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut hits = Vec::with_capacity(rows.len());
+        for (mut todo, key, snippet) in rows {
+            hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
+            hits.push(SearchHit {
+                key,
+                status: todo.effective_status(),
+                id: todo.id,
+                title: todo.title,
+                snippet,
+            });
+        }
+        Ok(hits)
+    }
+
     /// Re-key a list, e.g. after a branch rename. The target must not exist.
     pub fn move_list(&mut self, from: &ListKey, to: &ListKey, actor: &str) -> Result<()> {
         let list = require_list(&self.conn, from)?;
@@ -489,6 +550,18 @@ fn log(
         params![new_id(), list_id, todo_id, actor, action, summary, Utc::now()],
     )?;
     Ok(())
+}
+
+/// Turn user input into an FTS5 query that can't be a syntax error: each
+/// word becomes a quoted prefix term, all required. Words without letters
+/// or digits are dropped (they'd be empty phrases). `None` if nothing is left.
+pub fn fts_query(input: &str) -> Option<String> {
+    let terms: Vec<String> = input
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" AND "))
 }
 
 /// Fill `blocked_by` (link order) and `waiting_on` (blockers not done).
@@ -1573,6 +1646,202 @@ mod tests {
         assert_eq!(
             latest.summary,
             "\"OAuth callback\" now waits on \"Get OAuth client secret\""
+        );
+    }
+
+    fn mk_full(
+        s: &mut Store,
+        b: &str,
+        title: &str,
+        note: Option<&str>,
+        desc: Option<&str>,
+        url: Option<&str>,
+    ) -> Todo {
+        s.add_todo(
+            &key(b),
+            NewTodo {
+                title,
+                note,
+                description: desc,
+                url,
+                ..NewTodo::default()
+            },
+            "u",
+        )
+        .unwrap()
+    }
+
+    fn hit_ids(s: &Store, q: &str) -> Vec<String> {
+        s.search(&key("main"), q, false, false, 20)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect()
+    }
+
+    #[test]
+    fn fts_query_quotes_and_prefixes() {
+        assert_eq!(
+            fts_query("oauth secr").as_deref(),
+            Some(r#""oauth"* AND "secr"*"#)
+        );
+        assert_eq!(
+            fts_query(r#"say "hi""#).as_deref(),
+            Some(r#""say"* AND """hi"""*"#)
+        );
+        assert_eq!(fts_query("   "), None);
+        assert_eq!(fts_query("\" * -"), None);
+    }
+
+    #[test]
+    fn search_matches_every_field_by_prefix() {
+        let (_t, mut s) = store();
+        let a = mk_full(&mut s, "main", "OAuth callback", None, None, None);
+        let b = mk_full(&mut s, "main", "b", Some("needs secret"), None, None);
+        let c = mk_full(&mut s, "main", "c", None, Some("rotate tokens"), None);
+        let d = mk_full(
+            &mut s,
+            "main",
+            "d",
+            None,
+            None,
+            Some("https://github.com/o/r/issues/42"),
+        );
+        assert_eq!(hit_ids(&s, "oauth"), [a.id]);
+        assert_eq!(hit_ids(&s, "secr"), [b.id]);
+        assert_eq!(hit_ids(&s, "rotat"), [c.id]);
+        assert_eq!(hit_ids(&s, "issues 42"), [d.id]);
+    }
+
+    #[test]
+    fn search_ranks_title_over_description() {
+        let (_t, mut s) = store();
+        let b = mk_full(&mut s, "main", "other", None, Some("deploy"), None);
+        let a = mk_full(&mut s, "main", "deploy pipeline", None, None, None);
+        assert_eq!(hit_ids(&s, "deploy"), [a.id, b.id]);
+    }
+
+    #[test]
+    fn search_scope_and_done_filter() {
+        let (_t, mut s) = store();
+        let one = mk_full(&mut s, "main", "alpha one", None, None, None);
+        let two = mk_full(&mut s, "main", "alpha two", None, None, None);
+        set_status(&mut s, &two.id, Status::Done).unwrap();
+        let three = mk_full(&mut s, "feat", "alpha three", None, None, None);
+        assert_eq!(hit_ids(&s, "alpha"), std::slice::from_ref(&one.id));
+        let mut with_done: Vec<_> = s
+            .search(&key("main"), "alpha", false, true, 20)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        with_done.sort();
+        let mut want = vec![one.id.clone(), two.id.clone()];
+        want.sort();
+        assert_eq!(with_done, want);
+        let all = s.search(&key("main"), "alpha", true, false, 20).unwrap();
+        assert_eq!(all.len(), 2);
+        for h in &all {
+            let b = if h.id == one.id { "main" } else { "feat" };
+            assert_eq!(h.key, key(b));
+        }
+        assert!(all.iter().any(|h| h.id == three.id));
+        assert!(
+            s.search(&key("nolist"), "alpha", false, false, 20)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn search_treats_syntax_as_words() {
+        let (_t, mut s) = store();
+        mk_full(&mut s, "main", "x title", None, None, None);
+        for q in [
+            r#"""#,
+            "*",
+            "-x",
+            "a:b",
+            "(x",
+            "AND",
+            "OR NOT",
+            "NEAR(a b)",
+            r#"title:"x"#,
+        ] {
+            let r = s.search(&key("main"), q, false, false, 20);
+            assert!(!matches!(r, Err(ServiceError::Sqlite(_))), "{q}: {r:?}");
+        }
+        assert!(s.search(&key("main"), "-x", false, false, 20).is_ok());
+        assert!(matches!(
+            s.search(&key("main"), "  ", false, false, 20),
+            Err(ServiceError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn search_folds_diacritics() {
+        let (_t, mut s) = store();
+        let a = mk_full(&mut s, "main", "Café menu", None, None, None);
+        let b = mk_full(&mut s, "main", "naive plan", None, None, None);
+        assert_eq!(hit_ids(&s, "cafe"), [a.id]);
+        assert_eq!(hit_ids(&s, "naïve"), [b.id]);
+    }
+
+    #[test]
+    fn search_forgets_deleted_and_updated() {
+        let (_t, mut s) = store();
+        let a = mk_full(&mut s, "main", "alpha", None, None, None);
+        s.update_todo(
+            &key("main"),
+            &a.id,
+            TodoChanges {
+                title: Some("beta"),
+                ..Default::default()
+            },
+            "u",
+        )
+        .unwrap();
+        assert!(hit_ids(&s, "alpha").is_empty());
+        assert_eq!(hit_ids(&s, "beta"), [a.id]);
+        let p = mk_full(&mut s, "main", "gamma", None, None, None);
+        add_with(
+            &mut s,
+            NewTodo {
+                title: "gamma child",
+                parent_id: Some(&p.id),
+                ..NewTodo::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(hit_ids(&s, "gamma").len(), 2);
+        s.delete_todo(&key("main"), &p.id, "u").unwrap();
+        assert!(hit_ids(&s, "gamma").is_empty());
+    }
+
+    #[test]
+    fn search_hit_shows_snippet_and_effective_status() {
+        let (_t, mut s) = store();
+        let a = mk(&mut s, "OAuth callback");
+        let b = mk(&mut s, "B");
+        s.add_link(&key("main"), &a.id, &b.id, "x").unwrap();
+        let hits = s.search(&key("main"), "oauth", false, false, 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].status, Status::Blocked);
+        assert_eq!(hits[0].title, "OAuth callback");
+        assert!(hits[0].snippet.contains("[OAuth]"), "{}", hits[0].snippet);
+    }
+
+    #[test]
+    fn search_respects_limit() {
+        let (_t, mut s) = store();
+        for i in 0..5 {
+            mk(&mut s, &format!("item {i}"));
+        }
+        assert_eq!(
+            s.search(&key("main"), "item", false, false, 3)
+                .unwrap()
+                .len(),
+            3
         );
     }
 }
