@@ -57,4 +57,4 @@ Writes are attributed to the first non-blank of:
 Each Claude Code session starts its own `tuido-mcp`, so option 3 already tells
 sessions apart. It does not link the id to a Claude Code session id.
 Whether Claude Code exposes one to MCP servers is still an open question
-([roadmap](roadmap.md)).
+([roadmap](https://github.com/OpenHATOS/tuido/wiki/Roadmap)).

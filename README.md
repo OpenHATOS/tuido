@@ -24,7 +24,7 @@ depend on someone writing a summary.
 ```
 
 **Status: MVP.** Lists, nesting, live updates, the CLI, the TUI and the MCP
-tools work. See [docs/roadmap.md](docs/roadmap.md) for what's next.
+tools work. See the [roadmap](https://github.com/OpenHATOS/tuido/wiki/Roadmap) for what's next.
 
 ## How it fits together
 
@@ -91,7 +91,7 @@ tuido -b other-branch ls             # another branch's list
 - [docs/mcp-tools.md](docs/mcp-tools.md): tools agents get, and how to use them
 - [docs/cli-and-tui.md](docs/cli-and-tui.md): commands and keybindings
 - [docs/config.md](docs/config.md): `~/.tuido`, `TUIDO_HOME`, `config.toml`
-- [docs/roadmap.md](docs/roadmap.md): what's next
+- [Roadmap](https://github.com/OpenHATOS/tuido/wiki/Roadmap) (wiki): what's next
 - [AGENTS.md](AGENTS.md): for agents (and people) working on this repo
 
 ## Development
