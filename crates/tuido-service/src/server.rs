@@ -201,6 +201,12 @@ fn execute(
         .map_err(|_| ServiceError::Invalid("store lock poisoned".into()))?;
     Ok(match req {
         Request::Ping => (Response::Pong, None),
+        Request::Version => (
+            Response::Version {
+                protocol: tuido_core::protocol::PROTOCOL_VERSION,
+            },
+            None,
+        ),
         Request::GetList { key } => {
             let (list, todos) = store.get_list(&key)?;
             (Response::List { list, todos }, None)

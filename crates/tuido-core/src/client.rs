@@ -12,7 +12,9 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use crate::config::Config;
 use crate::model::ListKey;
 use crate::paths::Paths;
-use crate::protocol::{Envelope, Event, EventFrame, Reply, ReplyBody, Request, Response};
+use crate::protocol::{
+    Envelope, Event, EventFrame, PROTOCOL_VERSION, Reply, ReplyBody, Request, Response,
+};
 use crate::{Error, Result};
 
 /// Name of the service executable looked up for auto-start.
@@ -103,13 +105,31 @@ impl EventStream {
     }
 }
 
+/// Refuse a service older than this client: it would silently drop fields it
+/// doesn't know. Upgrading the binaries doesn't restart a running service.
+async fn checked(mut c: ServiceClient, paths: &Paths) -> Result<ServiceClient> {
+    let protocol = match c.call("client", Request::Version).await {
+        Ok(Response::Version { protocol }) => protocol,
+        Ok(_) | Err(Error::Service(_)) => 1,
+        Err(e) => return Err(e),
+    };
+    if protocol < PROTOCOL_VERSION {
+        return Err(Error::ServiceUnavailable(format!(
+            "the running {SERVICE_BIN} is older (protocol {protocol}, need {PROTOCOL_VERSION}); \
+             restart it: kill $(cat {})",
+            paths.lock.display()
+        )));
+    }
+    Ok(c)
+}
+
 /// Connect to the service, starting it first if nothing is listening.
 ///
 /// Spawns `<service binary> --daemon` with `TUIDO_HOME` set to `paths.home`,
 /// then retries connecting with exponential backoff (about 3s in total).
 pub async fn ensure_running(paths: &Paths, config: &Config) -> Result<ServiceClient> {
     if let Ok(c) = ServiceClient::connect(paths).await {
-        return Ok(c);
+        return checked(c, paths).await;
     }
     let exe = std::env::current_exe().ok();
     let path_env = std::env::var_os("PATH");
@@ -135,7 +155,7 @@ pub async fn ensure_running(paths: &Paths, config: &Config) -> Result<ServiceCli
     let mut waited = Duration::ZERO;
     loop {
         if let Ok(c) = ServiceClient::connect(paths).await {
-            return Ok(c);
+            return checked(c, paths).await;
         }
         if waited >= Duration::from_secs(3) {
             return Err(Error::ServiceUnavailable(format!(
@@ -243,6 +263,12 @@ mod tests {
     /// A one-connection fake service: answers Ping with Pong, Subscribe with
     /// Subscribed followed by one event, anything else with NotFound.
     async fn fake_service(paths: &Paths) -> tokio::task::JoinHandle<()> {
+        fake_service_with(paths, true).await
+    }
+
+    /// `knows_version: false` behaves like a service from before `Version`
+    /// existed: it answers the request with an error.
+    async fn fake_service_with(paths: &Paths, knows_version: bool) -> tokio::task::JoinHandle<()> {
         let listener = UnixListener::bind(&paths.socket).unwrap();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -252,6 +278,12 @@ mod tests {
                 let env: Envelope = serde_json::from_str(&line).unwrap();
                 let (body, then) = match env.req {
                     Request::Ping => (ReplyBody::Ok(Response::Pong), None),
+                    Request::Version if knows_version => (
+                        ReplyBody::Ok(Response::Version {
+                            protocol: PROTOCOL_VERSION,
+                        }),
+                        None,
+                    ),
                     Request::Subscribe { key } => (
                         ReplyBody::Ok(Response::Subscribed),
                         Some(EventFrame {
@@ -349,5 +381,19 @@ mod tests {
         let _srv = fake_service(&paths).await;
         let mut c = ensure_running(&paths, &Config::default()).await.unwrap();
         assert_eq!(c.call("t", Request::Ping).await.unwrap(), Response::Pong);
+    }
+
+    #[tokio::test]
+    async fn ensure_running_refuses_older_service() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(t.path().into());
+        let _srv = fake_service_with(&paths, false).await;
+        match ensure_running(&paths, &Config::default()).await {
+            Err(Error::ServiceUnavailable(msg)) => {
+                assert!(msg.contains("older"), "{msg}");
+                assert!(msg.contains("serve.lock"), "{msg}");
+            }
+            other => panic!("expected ServiceUnavailable, got {:?}", other.err()),
+        }
     }
 }

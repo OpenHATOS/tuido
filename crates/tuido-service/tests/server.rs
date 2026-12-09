@@ -333,3 +333,15 @@ async fn search_limit_is_capped() {
     assert_eq!(search(&mut c, "item", Some(1000)).await, 100);
     assert_eq!(search(&mut c, "item", None).await, 20);
 }
+
+#[tokio::test]
+async fn version_reports_protocol() {
+    let r = start().await;
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    assert_eq!(
+        c.call("u", Request::Version).await.unwrap(),
+        Response::Version {
+            protocol: tuido_core::protocol::PROTOCOL_VERSION
+        }
+    );
+}

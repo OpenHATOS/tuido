@@ -85,6 +85,16 @@ tuido done 3ff22948
 tuido -b other-branch ls             # another branch's list
 ```
 
+### Upgrading
+
+Installing new binaries doesn't restart a service that's already running.
+If clients report "the running tuido-service is older", restart it; the next
+client starts the new one:
+
+```sh
+kill $(cat ~/.tuido/serve.lock)
+```
+
 ## Documentation
 
 - [docs/architecture.md](docs/architecture.md): processes, auto-start, single writer

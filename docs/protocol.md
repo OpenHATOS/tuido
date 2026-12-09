@@ -31,6 +31,7 @@ Every request except `Ping` carries a `ListKey`
 | `type` | Fields | `ok` response |
 |---|---|---|
 | `Ping` | — | `Pong` |
+| `Version` | — | `Version { protocol }` (currently 2). Services before protocol 2 answer with an error; `ensure_running` then refuses the service, because an older service silently drops fields it doesn't know |
 | `GetList` | `key` | `List { list: TodoList\|null, todos: [Todo] }`: flat, ordered by parent then position |
 | `AddTodo` | `key, parent_id?, title, note?, url?, description?, blocks?` | `Todo { todo }`; with `blocks`, that existing todo now waits on the new one (one transaction: if the link is refused, nothing is created) |
 | `UpdateTodo` | `key, id, title?, note?, status?, url?, description?` | `Todo { todo }`; `""` clears `note`, `url`, `description`; `status: blocked` is refused |

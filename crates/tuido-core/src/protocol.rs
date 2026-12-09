@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{Activity, ListKey, Status, Todo, TodoList};
 
+/// Bumped whenever a request gains a field or variant a client relies on.
+/// A service older than this drops new fields silently (serde ignores
+/// unknown fields), so clients refuse it; see `client::ensure_running`.
+/// 1: the MVP (no `Version` request). 2: links, url, description, search.
+pub const PROTOCOL_VERSION: u32 = 2;
+
 /// A client request with its correlation id and the acting identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
@@ -21,6 +27,9 @@ pub struct Envelope {
 #[serde(tag = "type")]
 pub enum Request {
     Ping,
+    /// Answered with `Response::Version`. Services before protocol 2 reply
+    /// with an error instead.
+    Version,
     GetList {
         key: ListKey,
     },
@@ -99,6 +108,9 @@ pub enum Request {
 #[serde(tag = "type")]
 pub enum Response {
     Pong,
+    Version {
+        protocol: u32,
+    },
     /// `list` is `None` when nothing has been written to the key yet.
     List {
         list: Option<TodoList>,

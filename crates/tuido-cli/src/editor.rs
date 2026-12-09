@@ -15,7 +15,8 @@ pub fn edit(initial: &str) -> Result<Option<String>> {
 
 /// Run `editor` (split on whitespace, the file path appended) on a temp
 /// file holding `initial`. Fails if it exits non-zero. Returns the new text
-/// with one trailing newline trimmed, or `None` if unchanged.
+/// with one trailing newline trimmed, or `None` if that equals `initial`
+/// (also trimmed).
 pub fn edit_with(editor: &str, initial: &str) -> Result<Option<String>> {
     let file = tempfile::Builder::new()
         .prefix("tuido-")
@@ -36,10 +37,14 @@ pub fn edit_with(editor: &str, initial: &str) -> Result<Option<String>> {
         bail!("editor {program:?} exited with {status}");
     }
     let text = std::fs::read_to_string(file.path())?;
-    if text == initial {
+    // Editors like vi add a final newline on save; trim it before comparing,
+    // so opening and saving without changes isn't reported as an edit.
+    let new = text.strip_suffix('\n').unwrap_or(&text);
+    let old = initial.strip_suffix('\n').unwrap_or(initial);
+    if new == old {
         return Ok(None);
     }
-    Ok(Some(text.strip_suffix('\n').unwrap_or(&text).to_string()))
+    Ok(Some(new.to_string()))
 }
 
 #[cfg(test)]
@@ -56,5 +61,21 @@ mod tests {
         );
         assert_eq!(edit_with("true", "same").unwrap(), None);
         assert!(edit_with("false", "x").is_err());
+    }
+
+    /// vi and vim add a final newline on save; opening a description and
+    /// quitting with `:wq` is not an edit.
+    #[test]
+    fn saving_unchanged_text_with_final_newline_is_no_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("add-newline");
+        std::fs::write(&script, "#!/bin/sh\necho >> \"$1\"\n").unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+        assert_eq!(
+            edit_with(script.to_str().unwrap(), "Cover the CLI.").unwrap(),
+            None
+        );
     }
 }
