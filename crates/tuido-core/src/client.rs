@@ -110,7 +110,9 @@ impl EventStream {
 async fn checked(mut c: ServiceClient, paths: &Paths) -> Result<ServiceClient> {
     let protocol = match c.call("client", Request::Version).await {
         Ok(Response::Version { protocol }) => protocol,
-        Ok(_) | Err(Error::Service(_)) => 1,
+        // A pre-protocol-2 service can't parse `Version`; it answers like a
+        // malformed line (id 0), which `call` reports as a protocol error.
+        Ok(_) | Err(Error::Service(_) | Error::Protocol(_)) => 1,
         Err(e) => return Err(e),
     };
     if protocol < PROTOCOL_VERSION {
@@ -276,6 +278,7 @@ mod tests {
             let mut lines = BufReader::new(r).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 let env: Envelope = serde_json::from_str(&line).unwrap();
+                let old_version_call = matches!(env.req, Request::Version) && !knows_version;
                 let (body, then) = match env.req {
                     Request::Ping => (ReplyBody::Ok(Response::Pong), None),
                     Request::Version if knows_version => (
@@ -301,7 +304,10 @@ mod tests {
                         None,
                     ),
                 };
-                let mut out = serde_json::to_string(&Reply { id: env.id, body }).unwrap();
+                // A real pre-protocol-2 service can't parse `Version` at all and
+                // answers like any malformed line: id 0, `invalid`.
+                let id = if old_version_call { 0 } else { env.id };
+                let mut out = serde_json::to_string(&Reply { id, body }).unwrap();
                 out.push('\n');
                 w.write_all(out.as_bytes()).await.unwrap();
                 if let Some(ev) = then {
