@@ -1,5 +1,6 @@
 //! tuido-service: the single writer of `tuido.db`, serving clients over a Unix socket.
 
+pub mod agents;
 pub mod error;
 pub mod metrics;
 pub mod server;

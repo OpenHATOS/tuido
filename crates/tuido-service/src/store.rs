@@ -12,10 +12,11 @@ use crate::ServiceError;
 type Result<T> = std::result::Result<T, ServiceError>;
 
 /// Migrations in order; index + 1 is the resulting `PRAGMA user_version`.
-const MIGRATIONS: &[&str] = &[
+pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_links_url_description_search.sql"),
     include_str!("../migrations/0003_notes.sql"),
+    include_str!("../migrations/0004_agents_claims.sql"),
 ];
 
 const URL_MAX: usize = 2048;
@@ -572,7 +573,7 @@ impl Store {
     }
 }
 
-fn find_list(conn: &Connection, key: &ListKey) -> Result<Option<TodoList>> {
+pub(crate) fn find_list(conn: &Connection, key: &ListKey) -> Result<Option<TodoList>> {
     Ok(conn
         .query_row(
             "SELECT id, project, branch, created_at FROM lists WHERE project = ? AND branch IS ?",
@@ -622,7 +623,7 @@ fn get_todo(conn: &Connection, list_id: &str, id: &str) -> Result<Todo> {
     .ok_or_else(|| ServiceError::NotFound(format!("todo {id}")))
 }
 
-fn log(
+pub(crate) fn log(
     conn: &Connection,
     list_id: &str,
     todo_id: Option<&str>,
@@ -633,7 +634,7 @@ fn log(
     log_at(conn, list_id, todo_id, actor, action, summary, Utc::now())
 }
 
-fn log_at(
+pub(crate) fn log_at(
     conn: &Connection,
     list_id: &str,
     todo_id: Option<&str>,
@@ -865,7 +866,7 @@ mod tests {
     #[test]
     fn open_creates_schema() {
         let (_t, s) = store();
-        assert_eq!(s.schema_version().unwrap(), 3);
+        assert_eq!(s.schema_version().unwrap(), 4);
         for table in ["lists", "todos", "activity"] {
             let n: i64 = s
                 .conn
@@ -889,7 +890,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("tuido.db");
         drop(Store::open(&p).unwrap());
-        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 3);
+        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 4);
     }
 
     #[test]
@@ -1351,7 +1352,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 3);
+        assert_eq!(s.schema_version().unwrap(), 4);
         let (_, todos) = s.get_list(&key("main")).unwrap();
         assert_eq!(todos[0].status, Status::Pending);
         assert_eq!(todos[0].note.as_deref(), Some("need secret"));
