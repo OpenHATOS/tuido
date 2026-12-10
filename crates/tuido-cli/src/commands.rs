@@ -13,7 +13,8 @@ use tuido_core::paths::{self, Paths};
 use tuido_core::protocol::{Request, Response, SearchHit};
 use tuido_core::tree::{build_tree, flatten};
 
-use crate::cli::{Command, NotesCommand, ResourcesCommand};
+use crate::cli::{Command, IdeasCommand, ResourcesCommand};
+use crate::tui::app::{batch_where, helper_name};
 
 /// Actor recorded for changes made from the CLI and TUI.
 pub const USER: &str = "user";
@@ -34,7 +35,7 @@ pub fn command_name(c: &Command) -> &'static str {
         Command::MoveList { .. } => "move-list",
         Command::Agents { .. } => "agents",
         Command::Unclaim { .. } => "unclaim",
-        Command::Notes { .. } => "notes",
+        Command::Ideas { .. } => "ideas",
         Command::Resources { .. } => "resources",
     }
 }
@@ -210,26 +211,7 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
                 println!("not claimed: {}", short_id(&id));
             }
         }
-        Command::Notes { action } => {
-            let body = match c.call(USER, Request::GetNotes { key: key.clone() }).await? {
-                Response::Notes { body, .. } => body,
-                other => bail!("unexpected reply: {other:?}"),
-            };
-            match action {
-                None => {
-                    print!("{body}");
-                    if !body.is_empty() && !body.ends_with('\n') {
-                        println!();
-                    }
-                }
-                Some(NotesCommand::Edit) => {
-                    if let Some(new) = crate::editor::edit(&body)? {
-                        c.call(USER, Request::SetNotes { key, body: new }).await?;
-                        println!("notes saved");
-                    }
-                }
-            }
-        }
+        Command::Ideas { action } => ideas(&mut c, key, action).await?,
         Command::Resources { action } => resources(&mut c, action).await?,
         Command::MoveList { from, to } => {
             let from = ListKey {
@@ -242,6 +224,106 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
             };
             c.call(USER, Request::MoveList { from, to }).await?;
             println!("moved");
+        }
+    }
+    Ok(())
+}
+
+/// `tuido ideas [edit|send|cancel|history]`.
+async fn ideas(c: &mut ServiceClient, key: ListKey, action: Option<IdeasCommand>) -> Result<()> {
+    let batches = |reply: Response| match reply {
+        Response::Ideas {
+            active, history, ..
+        } => Ok((active, history)),
+        other => Err(anyhow::anyhow!("unexpected reply: {other:?}")),
+    };
+    match action {
+        None => {
+            let body = match c.call(USER, Request::GetNotes { key: key.clone() }).await? {
+                Response::Notes { body, .. } => body,
+                other => bail!("unexpected reply: {other:?}"),
+            };
+            print!("{body}");
+            if !body.is_empty() && !body.ends_with('\n') {
+                println!();
+            }
+            let reply = c
+                .call(
+                    USER,
+                    Request::GetIdeas {
+                        key,
+                        history: Some(0),
+                    },
+                )
+                .await?;
+            if let (Some(b), _) = batches(reply)? {
+                println!("brainstorming in {}", batch_where(&b));
+            }
+        }
+        Some(IdeasCommand::Edit) => {
+            let body = match c.call(USER, Request::GetNotes { key: key.clone() }).await? {
+                Response::Notes { body, .. } => body,
+                other => bail!("unexpected reply: {other:?}"),
+            };
+            if let Some(new) = crate::editor::edit(&body)? {
+                c.call(USER, Request::SetNotes { key, body: new }).await?;
+                println!("notes saved");
+            }
+        }
+        Some(IdeasCommand::Send) => {
+            let cwd = std::env::current_dir()?;
+            let hc_terminal = std::env::var("HC_TERMINAL_ID")
+                .ok()
+                .filter(|t| !t.is_empty());
+            let reply = c
+                .call(
+                    USER,
+                    Request::SendIdeas {
+                        key,
+                        cwd,
+                        hc_terminal,
+                    },
+                )
+                .await?;
+            match batches(reply)?.0 {
+                Some(b) => println!(
+                    "sent to a brainstorming agent in {}; hc attach {}",
+                    batch_where(&b),
+                    helper_name(&b.id)
+                ),
+                None => println!("sent"),
+            }
+        }
+        Some(IdeasCommand::Cancel) => {
+            c.call(USER, Request::CancelIdeas { key }).await?;
+            println!("brainstorm cancelled; draft unlocked");
+        }
+        Some(IdeasCommand::History { n }) => {
+            let reply = c
+                .call(
+                    USER,
+                    Request::GetIdeas {
+                        key,
+                        history: Some(n),
+                    },
+                )
+                .await?;
+            let (_, history) = batches(reply)?;
+            if history.is_empty() {
+                println!("no past ideas");
+            }
+            for b in history.iter().take(n as usize) {
+                let tasks = b.todos.len();
+                println!(
+                    "{}  {}  {}  ({tasks} task{})",
+                    b.started_at
+                        .with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M"),
+                    b.status.as_str(),
+                    b.summary.as_deref().unwrap_or(""),
+                    if tasks == 1 { "" } else { "s" }
+                );
+            }
         }
     }
     Ok(())

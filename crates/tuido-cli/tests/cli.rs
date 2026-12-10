@@ -408,3 +408,32 @@ fn resources_define_acquire_release() {
     assert_eq!(h.ok(&["resources", "rm", "pi"], None).trim(), "deleted pi");
     assert_eq!(h.ok(&["resources"], None).trim(), "no resources");
 }
+
+#[test]
+fn ideas_send_without_hc_errors() {
+    let h = Home::new();
+    let script = h.tmp.path().join("editor.sh");
+    tuido_core::test_util::write_executable(&script, b"#!/bin/sh\nprintf 'idea one\\n' > \"$1\"\n");
+    let out = h.run_env(&["ideas", "edit"], None, &[("EDITOR", &script)]);
+    assert!(out.status.success());
+    let out = h.run(&["ideas", "send"], None);
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("tuido:"), "{err}");
+    assert!(err.contains("sending ideas needs hc"), "{err}");
+    // The draft is untouched, and `notes` is an alias.
+    assert_eq!(h.ok(&["ideas"], None), "idea one\n");
+    assert_eq!(h.ok(&["notes"], None), "idea one\n");
+}
+
+#[test]
+fn ideas_history_empty() {
+    let h = Home::new();
+    assert_eq!(h.ok(&["ideas", "history"], None).trim(), "no past ideas");
+    assert_eq!(
+        h.ok(&["ideas", "history", "-n", "3"], None).trim(),
+        "no past ideas"
+    );
+    let out = h.run(&["ideas", "cancel"], None);
+    assert_eq!(out.status.code(), Some(1));
+}

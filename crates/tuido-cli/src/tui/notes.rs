@@ -72,6 +72,11 @@ impl Notes {
         }
     }
 
+    /// Back to normal mode (visual, insert and search modes end).
+    pub fn leave_modes(&mut self) {
+        self.editor.mode = EditorMode::Normal;
+    }
+
     /// Feed a mouse event to edtui (cursor and selection only).
     pub fn mouse(&mut self, ev: MouseEvent) {
         self.handler.on_mouse_event(ev, &mut self.editor);

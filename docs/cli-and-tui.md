@@ -21,7 +21,11 @@ position) picks another branch of the same repository.
 | `tuido move-list <from> <to>` | re-key a list from one branch name to another in this repo, e.g. after `git branch -m` |
 | `tuido agents [--all]` | one line per agent working in this list: `<label>  <actor>  <state or ->  <branch>  seen 12s ago` (`no agents` when none); `--all` includes agents that are gone |
 | `tuido unclaim <id>` | release an agent's claim on a todo (the status stays); prints `unclaimed <short id>  <title>` |
-| `tuido notes [edit]` | print this branch's notes; `edit` opens them in `$EDITOR` and prints `notes saved` if changed |
+| `tuido ideas` (alias `notes`) | print this branch's ideas draft (the notes document); while a brainstorm is running, a last line `brainstorming in <where>` |
+| `tuido ideas edit` | open the draft in `$EDITOR`; prints `notes saved` if changed (refused with `conflict` while a brainstorm runs) |
+| `tuido ideas send` | send the draft to a new brainstorming agent started in the current directory (needs hc); prints `sent to a brainstorming agent in <where>; hc attach <name>`. Fails with `tuido: … sending ideas needs hc` without hc, `nothing to send` for a blank draft |
+| `tuido ideas cancel` | abandon the running brainstorm; the draft is unlocked unchanged (`brainstorm cancelled; draft unlocked`) |
+| `tuido ideas history [-n N]` | past brainstorms, newest first (default 10): `<time>  <archived\|abandoned>  <summary>  (N tasks)`, or `no past ideas` |
 | `tuido resources` | shared resources (global, not per list), one line each: `<name>  <held>/<slots>  <holders>  [N queued]`, holders as `<label>: <purpose> (<age>)` or `free` (`no resources` when none) |
 | `tuido resources define <name> [--slots N] [--description <text>]` | create a resource or change it; prints `defined <name> (N slots)` |
 | `tuido resources acquire <name> [--purpose <text>]` | hold it yourself (as `user`, never garbage-collected): `acquired <name>`, or `queued for <name> (position N, held by …)` |
@@ -38,7 +42,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 ## TUI
 
 ```
- tuido · hatos/tuido @ feat/auth  [Todos] Notes        [/ search] ● live
+ tuido · hatos/tuido @ feat/auth  [Todos] Ideas        [/ search] ● live
  pi ■ tuido / 3 (+2) · phones □□
  ─────────────────────────────────────────────────────────
  ▾ [~] Implement auth flow
@@ -54,7 +58,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 ```
 
 - Header: repository (last two path parts) and branch, then the tabs
-  (`[Todos] Notes`, the active one bracketed); `[/ search]` and `● live` while
+  (`[Todos] Ideas`, the active one bracketed); `[/ search]` and `● live` while
   subscribed to the service, `○ offline` otherwise (it retries every second,
   starting the service if needed).
   With agents registered it adds `agents: <label> ●|○ …` after the tabs: `●`
@@ -90,31 +94,33 @@ Errors print `tuido: <message>` to stderr and exit 1.
 | `R` | open the resources picker: one row per holder (`pi  ■ tuido / 3: <purpose>`) and per resource with a free slot; `↑`/`↓` move, `⏎` on a holder asks `Force-release pi from tuido / 3? y/n` (on your own hold, `Release your hold on pi? y/n`) (`y` releases it, the next in line gets it; any other key cancels), `Esc` closes |
 | `v` | open the detail view of the selected todo |
 | `/` | open the search view |
-| `2` | switch to the Notes tab |
+| `2` | switch to the Ideas tab |
 | `q` / `Ctrl-C` | quit (`q` only from the main view; `Esc` no longer quits, it cancels input or goes back one view) |
 
-### Notes tab
+### Ideas tab
 
-`2` shows this branch's notes (the same document as `tuido notes`) in a
+`2` shows this branch's ideas draft (the notes document, as `tuido ideas`; agents read it with `get_notes`) in a
 vim-style editor ([edtui](https://crates.io/crates/edtui)); `1` goes back to
 the todos. The activity pane is hidden on this tab. Until the first answer
 from the service arrives the body says `loading…` and only `q`, `1` and `/`
 work, so text typed offline can't overwrite saved notes.
 
-The tab label is `Notes •` while there are unsaved changes, and
-`Notes · saved HH:MM` (local time) after this pane's own save succeeds.
+The tab label is `Ideas •` while there are unsaved changes, and
+`Ideas · saved HH:MM` (local time) after this pane's own save succeeds.
 
 | Key | Action |
 |---|---|
 | `i`, `a`, `o`, `v`, … | edtui's vim keys: insert, append, open line, visual, motions, `u` undo |
-| `Esc` | back to normal mode |
+| `Esc` | in insert, visual or search mode: back to normal mode (never sends) |
+| `Esc` (normal mode, non-blank draft) | ask `Send to a new brainstorming agent? y/n`; `y` sends the draft, any other key cancels. Without hc: `sending ideas needs hc` |
+| `p` (normal mode) | toggle the `past (N)` list |
 | `1` (normal mode) | back to the todos; saves unsaved changes first |
 | `/` (normal mode) | open the search view |
 | `q` (normal mode) / `Ctrl-C` | quit |
 
 In insert, visual or search mode every key except `Ctrl-C` goes to the
 editor, so `q`, `1`, `2` and `/` are text. The footer shows the mode:
-`NORMAL  i insert  1 todos  / search  q quit`, or `INSERT  esc normal`.
+`NORMAL  i insert  esc send  p past  1 todos  / search  q quit`, or `INSERT  esc normal`.
 
 Autosave: 2 s after the last keystroke that changed the text, the notes are
 written to the service (cursor motion doesn't count). A failed save shows
@@ -122,6 +128,34 @@ written to the service (cursor motion doesn't count). A failed save shows
 elsewhere (`tuido notes edit`, another pane) and this pane has no unsaved
 changes, the editor shows the new text, keeping the cursor row; with unsaved
 changes, the local text wins and is saved.
+
+**Sending.** The bottom row of the tab has `[ Send ▸ ]` (a click sends
+without the confirmation) and `past (N)`. Without hc the button is dim and
+reads `[ Send ▸ ] needs hc`; the draft still autosaves and agents can still
+read it. Sending first waits for the save of any unsaved text, so the batch
+holds what you typed. The service starts the helper (`hc run`, using its
+default placement; tuido doesn't pick a space or tab) in the TUI's working
+directory; the TUI passes its own `$HC_TERMINAL_ID` along.
+
+**Locked.** While a batch is being brainstormed the draft is read-only, a
+banner on top says `brainstorming in <where> — [open] [cancel]` and the
+footer hints `o open  c cancel`. `[open]` (or `o`) puts `hc attach <name>`
+in the status line (tuido doesn't focus herdr panes itself). `[cancel]` (or
+`c`) asks `Cancel the brainstorm? y/n` and abandons the batch; the draft is
+unlocked with its text unchanged. When the helper finishes, the draft is
+cleared. If the helper went away without finishing, the status line says
+`brainstorm ended without finishing — draft unlocked` (or `brainstorm
+cancelled — draft unlocked` after a cancel). While locked, autosave is
+suspended; text typed but not yet saved when the lock appeared is saved once,
+after the batch ends. Both confirmations count as typing for a deferred
+restart.
+
+**Past.** `p` or a click on `past (N)` lists archived and abandoned batches,
+newest first: `<time>  <status>  <summary>  (N tasks)` (an abandoned batch's
+summary is the reason, e.g. `cancelled`, `helper gone`). `j`/`k` move, `⏎`
+(or a double-click) opens one read-only: its text, then its tasks as
+`added`/`updated` with the title, `(deleted)` for a task since removed.
+`Esc` goes back one level; `p` closes the list.
 
 Quitting saves unsaved notes first. If that fails, the pane stays open with
 `notes not saved: <error> — q again quits anyway`. Any other key cancels
@@ -176,7 +210,7 @@ confirmation is open.
 
 | Click | Action |
 |---|---|
-| `Todos` / `Notes` label | switch tab, as `1` / `2` |
+| `Todos` / `Ideas` label | switch tab, as `1` / `2` |
 | `[/ search]` | open the search view |
 | `← back` | back one view |
 | a todo row | select it; a second click on it within 400 ms opens its detail |
@@ -186,7 +220,10 @@ confirmation is open.
 | a hit (search) | select it; a second click within 400 ms opens it, as `⏎` |
 | `[this list]` / `[all lists]`, `[open only]` / `[with done]` | toggle, as `Tab` / `Ctrl-D` |
 | the query line | focus the query |
-| the notes editor | move the cursor; dragging selects text (once the notes have loaded) |
+| the ideas editor | move the cursor; dragging selects text (once the notes have loaded; read-only while locked) |
+| `[ Send ▸ ]` | send the draft to a brainstorming agent, no confirmation |
+| `[open]` / `[cancel]` (banner) | show `hc attach <name>` / ask to cancel the brainstorm |
+| `past (N)` / a past row | toggle the list / select it (a second click opens it) |
 
 The wheel moves the selection one row per notch in the list and in the search
 hits, and scrolls the detail view's note and description.
@@ -197,9 +234,9 @@ and the view updates from the resulting event.
 When a new version is installed, the service restarts itself and tells the
 pane, which re-execs its own (new) binary in place: same pid, same pane,
 same selected todo; folds and scroll reset, and the footer says
-`restarted: new version` once. If a prompt has text in it, an unclaim or force-release confirmation or the
+`restarted: new version` once. If a prompt has text in it, an unclaim, force-release, send or cancel-brainstorm confirmation or the
 resources picker is open (or `$EDITOR` is open), the footer says `new version installed — restarting after this edit`
-and the restart runs as soon as you finish. The same holds while the Notes
+and the restart runs as soon as you finish. The same holds while the Ideas
 editor is out of normal mode, or while a search query is being typed.
 Unsaved notes are saved before the re-exec; if that save fails, the footer
 shows `notes not saved: <error>` and the restart waits for your next key. If the exec fails, the pane keeps

@@ -57,6 +57,7 @@ version = 1
 # split like a shell would (quotes, backslashes); {file} is the draft's path
 # under <home>/ideas and {batch} the batch id.
 [ideas]
+# Default (shown here):
 # helper_command = "claude \"/superpowers:brainstorming Brainstorm the ideas in {file} into tuido tasks for this branch. You are a planner: add and update todos, don't start them. Call finish_ideas when the user is happy.\""
 
 [log]

@@ -8,13 +8,14 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use tuido_core::model::Status;
+use tuido_core::model::{IdeaBatch, Status};
 use tuido_core::tree::TodoNode;
 
 use edtui::{EditorTheme, EditorView};
 
 use super::app::{
-    App, Connection, Detail, HitMap, InputPurpose, LinkKind, Mode, SearchView, Tab, Target, View,
+    App, Connection, Detail, HitMap, InputPurpose, LinkKind, Mode, Past, SearchView, Tab, Target,
+    View, batch_where,
 };
 use crate::commands::{status_glyph, status_name};
 
@@ -24,7 +25,10 @@ const PICKER_KEYS: &str = "resources: ↑/↓ move  ⏎ force-release  esc close
 const SEARCH_KEYS: &str = "esc back  ⏎ search/open  ↑/↓ hits  tab this list/all  ctrl-d done";
 const DETAIL_KEYS: &str =
     "esc back  ↑/↓ link  ⏎ open  space status  e edit  u url  E describe  o open url";
-const NOTES_KEYS: &str = "NORMAL  i insert  1 todos  / search  q quit";
+const NOTES_KEYS: &str = "NORMAL  i insert  esc send  p past  1 todos  / search  q quit";
+const LOCKED_KEYS: &str = "brainstorming  o open  c cancel  p past  1 todos  / search  q quit";
+const PAST_KEYS: &str = "past: j/k move  ⏎ open  esc/p back";
+const PAST_OPEN_KEYS: &str = "past: esc back";
 const ACTIVITY_ROWS: usize = 3;
 
 /// Footer notice while a restart waits for the open prompt.
@@ -55,7 +59,7 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
     }
     let activity_rows = match app.tab {
         Tab::Todos => app.activity.len().min(ACTIVITY_ROWS) as u16,
-        Tab::Notes => 0,
+        Tab::Ideas => 0,
     };
     let strip = app.resources_line();
     let [header, resources, sep1, body, sep2, activity, footer] = Layout::vertical([
@@ -82,7 +86,7 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
     ];
     let mut x = left.x + title.iter().map(|s| width(&s.content)).sum::<u16>();
     let tab_spans = tabs(app);
-    for (span, tab) in tab_spans.iter().step_by(2).zip([Tab::Todos, Tab::Notes]) {
+    for (span, tab) in tab_spans.iter().step_by(2).zip([Tab::Todos, Tab::Ideas]) {
         let w = width(&span.content);
         hits.push(cells(x, left.y, w, left), Target::Tab(tab));
         x += w + 1;
@@ -116,7 +120,7 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
     frame.render_widget(Paragraph::new(Span::styled(rule.clone(), dim)), sep1);
     frame.render_widget(Paragraph::new(Span::styled(rule, dim)), sep2);
 
-    if app.tab == Tab::Notes {
+    if app.tab == Tab::Ideas {
         return render_notes(frame, app, body, footer, hits);
     }
 
@@ -217,15 +221,15 @@ fn agents_strip(app: &App) -> Vec<Span<'static>> {
     spans
 }
 
-/// `[Todos] Notes` or `Todos [Notes]`; the Notes label carries `•` when
+/// `[Todos] Ideas` or `Todos [Ideas]`; the Ideas label carries `•` when
 /// dirty, or `· saved HH:MM` after this pane's own save.
 fn tabs(app: &App) -> Vec<Span<'static>> {
     let notes = if app.notes.dirty() {
-        "Notes •".to_string()
+        "Ideas •".to_string()
     } else if let Some(at) = app.notes.saved_at {
-        format!("Notes · saved {}", at.with_timezone(&Local).format("%H:%M"))
+        format!("Ideas · saved {}", at.with_timezone(&Local).format("%H:%M"))
     } else {
-        "Notes".to_string()
+        "Ideas".to_string()
     };
     let label = |name: String, on: bool| {
         if on {
@@ -240,24 +244,93 @@ fn tabs(app: &App) -> Vec<Span<'static>> {
     vec![
         label("Todos".into(), app.tab == Tab::Todos),
         Span::raw(" "),
-        label(notes, app.tab == Tab::Notes),
+        label(notes, app.tab == Tab::Ideas),
     ]
 }
 
 fn render_notes(frame: &mut Frame, app: &mut App, body: Rect, footer: Rect, hits: &mut HitMap) {
-    if app.notes.loaded {
-        hits.push(body, Target::Editor);
+    let dim = Style::new().fg(Color::DarkGray);
+    if !app.notes.loaded {
+        frame.render_widget(Paragraph::new(Span::styled("loading…", dim)), body);
+        frame.render_widget(Paragraph::new(footer_line(app, NOTES_KEYS)), footer);
+        return;
+    }
+    let locked = app.ideas.is_some();
+    let [banner, content, bar] = Layout::vertical([
+        Constraint::Length(u16::from(locked)),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(body);
+    if let Some(b) = &app.ideas {
+        let lead = format!("brainstorming in {} — ", batch_where(b));
+        let (open, cancel) = ("[open]", "[cancel]");
+        let x = banner.x + width(&lead);
+        hits.push(cells(x, banner.y, width(open), banner), Target::IdeasOpen);
+        let cx = x + width(open) + 1;
+        hits.push(
+            cells(cx, banner.y, width(cancel), banner),
+            Target::IdeasCancel,
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(lead, Style::new().fg(Color::Yellow)),
+                Span::styled(open, Style::new().add_modifier(Modifier::BOLD)),
+                Span::raw(" "),
+                Span::styled(cancel, Style::new().add_modifier(Modifier::BOLD)),
+            ])),
+            banner,
+        );
+    }
+
+    // The action bar: Send (unless locked) and the past toggle.
+    let past_label = format!("past ({})", app.history.len());
+    let mut x = bar.x;
+    let mut spans = Vec::new();
+    if !locked {
+        let send = "[ Send ▸ ]";
+        hits.push(cells(x, bar.y, width(send), bar), Target::IdeasSend);
+        x += width(send);
+        if app.hc_available {
+            spans.push(Span::styled(
+                send,
+                Style::new().add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            let note = " needs hc";
+            spans.push(Span::styled(format!("{send}{note}"), dim));
+            x += width(note);
+        }
+        spans.push(Span::raw("  "));
+        x += 2;
+    }
+    hits.push(cells(x, bar.y, width(&past_label), bar), Target::PastToggle);
+    let toggle = if app.past.is_some() {
+        Style::new().add_modifier(Modifier::BOLD)
+    } else {
+        dim
+    };
+    spans.push(Span::styled(past_label, toggle));
+    frame.render_widget(Paragraph::new(Line::from(spans)), bar);
+
+    if let Some(p) = app.past.clone() {
+        render_past(frame, app, &p, content, hits);
+    } else {
+        hits.push(content, Target::Editor);
         frame.render_widget(
             EditorView::new(&mut app.notes.editor)
                 .theme(EditorTheme::default().hide_status_line())
                 .wrap(true),
-            body,
+            content,
         );
-    } else {
-        let dim = Style::new().fg(Color::DarkGray);
-        frame.render_widget(Paragraph::new(Span::styled("loading…", dim)), body);
     }
-    let hint = if app.notes.editing() {
+    let hint = if app.past.as_ref().is_some_and(|p| p.open) {
+        PAST_OPEN_KEYS.to_string()
+    } else if app.past.is_some() {
+        PAST_KEYS.to_string()
+    } else if locked {
+        LOCKED_KEYS.to_string()
+    } else if app.notes.editing() {
         format!(
             "{}  esc normal",
             app.notes.editor.mode.name().to_uppercase()
@@ -266,6 +339,64 @@ fn render_notes(frame: &mut Frame, app: &mut App, body: Rect, footer: Rect, hits
         NOTES_KEYS.to_string()
     };
     frame.render_widget(Paragraph::new(footer_line(app, &hint)), footer);
+}
+
+/// `2026-12-09 14:03  archived  summary  (3 tasks)`
+fn past_line(b: &IdeaBatch) -> String {
+    let n = b.todos.len();
+    format!(
+        "{}  {}  {}  ({n} task{})",
+        b.started_at.with_timezone(&Local).format("%Y-%m-%d %H:%M"),
+        b.status.as_str(),
+        b.summary.as_deref().unwrap_or(""),
+        if n == 1 { "" } else { "s" }
+    )
+}
+
+/// The `past (N)` list, or one batch read-only with its tasks.
+fn render_past(frame: &mut Frame, app: &App, p: &Past, area: Rect, hits: &mut HitMap) {
+    let dim = Style::new().fg(Color::DarkGray);
+    if app.history.is_empty() {
+        frame.render_widget(Paragraph::new(Span::styled("no past ideas", dim)), area);
+        return;
+    }
+    if p.open {
+        let Some(b) = app.history.get(p.selected) else {
+            return;
+        };
+        let mut lines = vec![
+            Line::from(Span::styled(
+                past_line(b),
+                Style::new().add_modifier(Modifier::BOLD),
+            )),
+            Line::raw(""),
+        ];
+        lines.extend(b.body.lines().map(|l| Line::raw(l.to_string())));
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled("tasks:", dim)));
+        for t in &b.todos {
+            lines.push(Line::raw(format!(
+                "  {:<8} {}",
+                t.change,
+                t.title.as_deref().unwrap_or("(deleted)")
+            )));
+        }
+        if b.todos.is_empty() {
+            lines.push(Line::from(Span::styled("  none", dim)));
+        }
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+        return;
+    }
+    for (i, b) in app.history.iter().enumerate().take(area.height as usize) {
+        let row = Rect::new(area.x, area.y + i as u16, area.width, 1);
+        hits.push(row, Target::PastRow(i));
+        let style = if i == p.selected {
+            Style::new().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::new()
+        };
+        frame.render_widget(Paragraph::new(Span::styled(past_line(b), style)), row);
+    }
 }
 
 /// The footer every view shares: the open prompt, the delete confirmation, the
@@ -312,6 +443,14 @@ pub fn footer_line<'a>(app: &App, hint: &'a str) -> Line<'a> {
             } else {
                 format!("Force-release {name} from {label}? y/n")
             },
+            Style::new().fg(Color::Red),
+        )),
+        (Mode::ConfirmSend, _) => Line::from(Span::styled(
+            "Send to a new brainstorming agent? y/n",
+            Style::new().fg(Color::Red),
+        )),
+        (Mode::ConfirmCancelIdeas, _) => Line::from(Span::styled(
+            "Cancel the brainstorm? y/n",
             Style::new().fg(Color::Red),
         )),
         (Mode::PickResource { .. }, _) => {
@@ -868,22 +1007,22 @@ mod tests {
         app.set_snapshot(t, a);
         app.set_notes(String::new(), None);
         let s = screen(&mut app, 90, 12);
-        assert!(s.contains("[Todos] Notes"), "{s}");
+        assert!(s.contains("[Todos] Ideas"), "{s}");
         for c in ['2', 'i', 'x'] {
             app.on_key(KeyEvent::from(KeyCode::Char(c)));
         }
         let s = screen(&mut app, 90, 12);
-        assert!(s.contains("Todos [Notes •]"), "{s}");
+        assert!(s.contains("Todos [Ideas •]"), "{s}");
         assert!(
             !s.contains("agent:abc"),
-            "no activity on the Notes tab\n{s}"
+            "no activity on the Ideas tab\n{s}"
         );
         assert!(s.contains("INSERT  esc normal"), "{s}");
         let at = chrono::Utc::now();
         app.notes_saved("x".into(), Some(at));
         let s = screen(&mut app, 90, 12);
         let hm = at.with_timezone(&Local).format("%H:%M").to_string();
-        assert!(s.contains(&format!("[Notes · saved {hm}]")), "{s}");
+        assert!(s.contains(&format!("[Ideas · saved {hm}]")), "{s}");
     }
 
     #[test]
@@ -898,7 +1037,7 @@ mod tests {
         assert!(s.contains("first idea"), "{s}");
         let footer = s.lines().last().unwrap();
         assert!(
-            footer.starts_with("NORMAL  i insert  1 todos  / search  q quit"),
+            footer.starts_with("NORMAL  i insert  esc send  p past  1 todos  / search  q quit"),
             "{s}"
         );
     }
@@ -938,8 +1077,8 @@ mod tests {
         let (x, y) = find(&s, "[/ search]");
         assert_eq!(app.hits.at(x, y), Some(&Target::SearchButton));
         assert_eq!(app.hits.at(x + 9, y), Some(&Target::SearchButton));
-        let (x, y) = find(&s, "Notes");
-        assert_eq!(app.hits.at(x, y), Some(&Target::Tab(Tab::Notes)));
+        let (x, y) = find(&s, "Ideas");
+        assert_eq!(app.hits.at(x, y), Some(&Target::Tab(Tab::Ideas)));
         let (x, y) = find(&s, "[Todos]");
         assert_eq!(app.hits.at(x, y), Some(&Target::Tab(Tab::Todos)));
         let (_, row) = find(&s, "Implement auth flow");
@@ -1013,5 +1152,121 @@ mod tests {
         let (x, y) = find(&s, "[open only]");
         assert_eq!(app.hits.at(x, y), Some(&Target::DoneToggle));
         assert_eq!(app.hits.at(1, y), Some(&Target::Query));
+    }
+
+    // --- Ideas tab (plan F) ---
+
+    use tuido_core::model::{BatchStatus, BatchTodo, IdeaBatch};
+
+    fn ideas_batch(status: BatchStatus, summary: Option<&str>) -> IdeaBatch {
+        IdeaBatch {
+            id: "01HXYZABCDEF".into(),
+            key: key(),
+            body: "the old draft".into(),
+            status,
+            helper_where: Some("tuido / 6".into()),
+            summary: summary.map(Into::into),
+            started_at: chrono::Utc::now(),
+            finished_at: None,
+            todos: vec![
+                BatchTodo {
+                    todo_id: "t1".into(),
+                    title: Some("Write the parser".into()),
+                    change: "added".into(),
+                },
+                BatchTodo {
+                    todo_id: "t2".into(),
+                    title: None,
+                    change: "updated".into(),
+                },
+            ],
+        }
+    }
+
+    fn on_ideas_tab(hc: bool) -> App {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(&key());
+        app.set_notes("first idea".into(), None);
+        app.set_ideas(None, vec![], hc);
+        app.on_key(KeyEvent::from(KeyCode::Char('2')));
+        app
+    }
+
+    #[test]
+    fn send_button_and_past_toggle_render() {
+        let mut app = on_ideas_tab(true);
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("[ Send ▸ ]"), "{s}");
+        assert!(!s.contains("needs hc"), "{s}");
+        assert!(s.contains("past (0)"), "{s}");
+    }
+
+    #[test]
+    fn send_disabled_without_hc() {
+        use crate::tui::app::Target;
+        let mut app = on_ideas_tab(false);
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("[ Send ▸ ] needs hc"), "{s}");
+        let (x, y) = find(&s, "[ Send");
+        assert_eq!(app.hits.at(x, y), Some(&Target::IdeasSend));
+    }
+
+    #[test]
+    fn locked_banner_and_read_only() {
+        use crate::tui::app::Target;
+        let mut app = on_ideas_tab(true);
+        app.set_ideas(
+            Some(ideas_batch(BatchStatus::Brainstorming, None)),
+            vec![],
+            true,
+        );
+        let s = screen(&mut app, 90, 12);
+        assert!(
+            s.contains("brainstorming in tuido / 6 — [open] [cancel]"),
+            "{s}"
+        );
+        assert!(s.contains("first idea"), "{s}");
+        assert!(!s.contains("[ Send ▸ ]"), "{s}");
+        let (x, y) = find(&s, "[open]");
+        assert_eq!(app.hits.at(x, y), Some(&Target::IdeasOpen));
+        let (x, y) = find(&s, "[cancel]");
+        assert_eq!(app.hits.at(x, y), Some(&Target::IdeasCancel));
+    }
+
+    #[test]
+    fn confirm_prompts_render() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = on_ideas_tab(true);
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("Send to a new brainstorming agent? y/n"), "{s}");
+    }
+
+    #[test]
+    fn history_lists_batches() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = on_ideas_tab(true);
+        app.set_ideas(
+            None,
+            vec![
+                ideas_batch(BatchStatus::Archived, Some("did a thing")),
+                ideas_batch(BatchStatus::Abandoned, Some("cancelled")),
+            ],
+            true,
+        );
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("past (2)"), "{s}");
+        app.on_key(KeyEvent::from(KeyCode::Char('p')));
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("archived"), "{s}");
+        assert!(s.contains("did a thing"), "{s}");
+        assert!(s.contains("2 tasks"), "{s}");
+        assert!(s.contains("abandoned"), "{s}");
+        assert!(!s.contains("first idea"), "{s}");
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        let s = screen(&mut app, 90, 14);
+        assert!(s.contains("the old draft"), "{s}");
+        assert!(s.contains("Write the parser"), "{s}");
+        assert!(s.contains("(deleted)"), "{s}");
     }
 }

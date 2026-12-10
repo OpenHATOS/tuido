@@ -39,6 +39,9 @@ use app::{Action, App, Connection};
 /// How many activity entries the pane fetches.
 const ACTIVITY_FETCH: u32 = 20;
 
+/// How many past idea batches the pane fetches.
+const IDEAS_HISTORY: u32 = 50;
+
 enum Msg {
     Key(KeyEvent),
     Mouse(MouseEvent),
@@ -63,6 +66,12 @@ enum Msg {
     Agents(Vec<tuido_core::model::Agent>),
     /// Every shared resource, from `ListResources`.
     Resources(Vec<tuido_core::model::Resource>),
+    /// The list's idea batches, from `GetIdeas`.
+    Ideas {
+        active: Option<tuido_core::model::IdeaBatch>,
+        history: Vec<tuido_core::model::IdeaBatch>,
+        hc: bool,
+    },
     NotesSaved {
         body: String,
         updated_at: Option<DateTime<Utc>>,
@@ -249,6 +258,15 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                 }
             }
             Msg::NotesSaveFailed(err) => app.notes_save_failed(err, Instant::now()),
+            Msg::Ideas {
+                active,
+                history,
+                hc,
+            } => {
+                if let Some(action) = app.set_ideas(active, history, hc) {
+                    spawn_action(&paths, &config, &key, &tx, &saves, action);
+                }
+            }
             Msg::Restart => {
                 if let Some(Action::Restart) = app.restart_requested() {
                     let save = save_before_restart(&saves, &app).await;
@@ -633,6 +651,27 @@ async fn send_snapshot(
         ));
     };
     let _ = tx.send(Msg::Notes(body, updated_at));
+    // An error reply (an old service) leaves the draft unlocked.
+    if let Ok(Response::Ideas {
+        active,
+        history,
+        hc,
+    }) = client
+        .call(
+            USER,
+            Request::GetIdeas {
+                key: key.clone(),
+                history: Some(IDEAS_HISTORY),
+            },
+        )
+        .await
+    {
+        let _ = tx.send(Msg::Ideas {
+            active,
+            history,
+            hc,
+        });
+    }
     // An error reply (an old service) leaves the strip empty.
     let agents = match client
         .call(
@@ -742,6 +781,19 @@ async fn perform_inner(
             url: Some(url),
             description: None,
         },
+        Action::SendIdeas => {
+            let cwd = std::env::current_dir()?;
+            // The TUI's own terminal, if it runs under herdr.
+            let hc_terminal = std::env::var("HC_TERMINAL_ID")
+                .ok()
+                .filter(|t| !t.is_empty());
+            Request::SendIdeas {
+                key,
+                cwd,
+                hc_terminal,
+            }
+        }
+        Action::CancelIdeas => Request::CancelIdeas { key },
         // Handled in the event loop: they need the terminal or the process.
         Action::OpenUrl { .. } | Action::EditDescription { .. } | Action::Restart => {
             return Ok(None);
@@ -806,7 +858,21 @@ async fn perform_inner(
             }));
         }
     };
-    ensure_running(paths, config).await?.call(USER, req).await?;
+    let is_ideas = matches!(req, Request::SendIdeas { .. } | Request::CancelIdeas { .. });
+    let reply = ensure_running(paths, config).await?.call(USER, req).await?;
+    if is_ideas
+        && let Response::Ideas {
+            active,
+            history,
+            hc,
+        } = reply
+    {
+        return Ok(Some(Msg::Ideas {
+            active,
+            history,
+            hc,
+        }));
+    }
     Ok(None)
 }
 

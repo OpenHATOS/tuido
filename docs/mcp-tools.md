@@ -111,6 +111,11 @@ terminal. Add and update todos; don't start or finish any, and don't change
 todos another agent has claimed. Call finish_ideas with a one-line summary
 when the user is satisfied."
 
+Sub-agents the helper starts inherit `TUIDO_IDEA_BATCH`, so their `tuido-mcp`
+lists `finish_ideas` and shows the helper preamble too. The service refuses
+their calls (`invalid`): they are unbound, with no batch tied to their own agent,
+so `finish_ideas` and the planner restrictions apply to the helper alone.
+
 ## Attribution
 
 Writes are attributed to the first non-blank of:

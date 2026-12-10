@@ -76,10 +76,12 @@ pub enum Command {
     },
     /// Release an agent's claim on a todo.
     Unclaim { id: String },
-    /// Print this branch's notes, or edit them with `notes edit`.
-    Notes {
+    /// Print this branch's ideas draft (and any brainstorm in progress);
+    /// `edit`, `send`, `cancel` and `history` act on it. Also spelled `notes`.
+    #[command(alias = "notes")]
+    Ideas {
         #[command(subcommand)]
-        action: Option<NotesCommand>,
+        action: Option<IdeasCommand>,
     },
     /// Shared resources (global): list them, or define, acquire, release, rm, log.
     Resources {
@@ -121,9 +123,20 @@ pub enum ResourcesCommand {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum NotesCommand {
-    /// Edit the notes in $EDITOR.
+pub enum IdeasCommand {
+    /// Edit the draft in $EDITOR.
     Edit,
+    /// Send the draft to a new brainstorming agent started in the current
+    /// directory (needs hc).
+    Send,
+    /// Abandon the brainstorm in progress; the draft is unlocked unchanged.
+    Cancel,
+    /// Past brainstorms, newest first.
+    History {
+        /// How many to show.
+        #[arg(short = 'n', long, default_value_t = 10)]
+        n: u32,
+    },
 }
 
 #[cfg(test)]
@@ -274,16 +287,28 @@ mod tests {
     }
 
     #[test]
-    fn parses_notes() {
-        let c = Cli::try_parse_from(["tuido", "notes"]).unwrap();
-        assert!(matches!(c.command, Some(Command::Notes { action: None })));
+    fn parses_ideas_and_the_notes_alias() {
+        for name in ["ideas", "notes"] {
+            let c = Cli::try_parse_from(["tuido", name]).unwrap();
+            assert!(matches!(c.command, Some(Command::Ideas { action: None })));
+        }
         let c = Cli::try_parse_from(["tuido", "notes", "edit"]).unwrap();
         assert!(matches!(
             c.command,
-            Some(Command::Notes {
-                action: Some(NotesCommand::Edit)
+            Some(Command::Ideas {
+                action: Some(IdeasCommand::Edit)
             })
         ));
+        let c = Cli::try_parse_from(["tuido", "ideas", "history", "-n", "3"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::Ideas {
+                action: Some(IdeasCommand::History { n: 3 })
+            })
+        ));
+        for sub in ["send", "cancel"] {
+            assert!(Cli::try_parse_from(["tuido", "ideas", sub]).is_ok());
+        }
     }
 
     #[test]

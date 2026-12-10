@@ -9,7 +9,8 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use tuido_core::model::{
-    Activity, Agent, ListKey, Resource, ResourceHolder, Status, Todo, dependents,
+    Activity, Agent, BatchStatus, IdeaBatch, ListKey, Resource, ResourceHolder, Status, Todo,
+    dependents,
 };
 use tuido_core::protocol::SearchHit;
 use tuido_core::tree::{TodoNode, build_tree, flatten};
@@ -26,7 +27,7 @@ pub enum Connection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Todos,
-    Notes,
+    Ideas,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +64,10 @@ pub enum Mode {
         id: String,
         label: String,
     },
+    /// `Send to a new brainstorming agent? y/n`
+    ConfirmSend,
+    /// `Cancel the brainstorm? y/n`
+    ConfirmCancelIdeas,
     /// The `R` picker: one row per holder, plus one per resource with a
     /// free slot (see `App::resource_rows`).
     PickResource {
@@ -130,6 +135,10 @@ pub enum Action {
     SaveNotes {
         body: String,
     },
+    /// Send the (saved) draft to a new brainstorming agent.
+    SendIdeas,
+    /// Abandon the active brainstorm.
+    CancelIdeas,
     /// Release the claim on this todo.
     Unclaim(String),
     /// Release `holder`'s hold on resource `name` (the user override).
@@ -156,6 +165,8 @@ impl Action {
             Action::Search { .. } => "search",
             Action::OpenOther { .. } => "open_other",
             Action::SaveNotes { .. } => "save_notes",
+            Action::SendIdeas => "send_ideas",
+            Action::CancelIdeas => "cancel_ideas",
             Action::Unclaim(_) => "unclaim",
             Action::ForceRelease { .. } => "force_release",
         }
@@ -181,6 +192,16 @@ pub enum Target {
     DoneToggle,
     Query,
     Editor,
+    /// The `[ Send ▸ ]` button.
+    IdeasSend,
+    /// The banner's `[open]`.
+    IdeasOpen,
+    /// The banner's `[cancel]`.
+    IdeasCancel,
+    /// The `past (N)` toggle.
+    PastToggle,
+    /// Index into the history.
+    PastRow(usize),
 }
 
 /// The clickable areas of the last frame.
@@ -213,6 +234,14 @@ pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// PgUp/PgDn step in the detail view.
 pub const PAGE: u16 = 10;
+
+/// The Ideas tab's `past (N)` view.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Past {
+    pub selected: usize,
+    /// The selected batch is open (read-only, with its tasks).
+    pub open: bool,
+}
 
 /// A todo's full-screen detail.
 #[derive(Debug, Clone, PartialEq)]
@@ -298,6 +327,16 @@ pub struct App {
     /// The main view's tab.
     pub tab: Tab,
     pub notes: Notes,
+    /// The batch being brainstormed: while Some, the draft is locked.
+    pub ideas: Option<IdeaBatch>,
+    /// Archived and abandoned batches, newest first.
+    pub history: Vec<IdeaBatch>,
+    /// The service has hc, so Send can work.
+    pub hc_available: bool,
+    /// The `past (N)` view, when open.
+    pub past: Option<Past>,
+    /// Send was confirmed; it goes out when the pending notes save lands.
+    send_wait: bool,
     /// Live agents of this list, for the header strip.
     pub agents: Vec<Agent>,
     /// Every shared resource, for the resources strip and the `R` picker.
@@ -307,6 +346,21 @@ pub struct App {
     /// Clickable areas, refilled by `ui::render` every frame.
     pub hits: HitMap,
     last_click: Option<(Target, Instant)>,
+}
+
+/// The name `hc run` gave the helper: `tuido-ideas-<last 6 of the batch id>`.
+pub fn helper_name(batch_id: &str) -> String {
+    let n = batch_id.chars().count();
+    let tail: String = batch_id.chars().skip(n.saturating_sub(6)).collect();
+    format!("tuido-ideas-{}", tail.to_lowercase())
+}
+
+/// Where a batch's helper runs: its herdr place, else its terminal's name.
+pub fn batch_where(b: &IdeaBatch) -> String {
+    match b.helper_where.as_deref() {
+        Some(w) if !w.is_empty() => w.to_string(),
+        _ => helper_name(&b.id),
+    }
 }
 
 /// Space cycles pending → in_progress → done → pending; blocked resumes.
@@ -343,6 +397,11 @@ impl App {
             search_seq: 0,
             tab: Tab::Todos,
             notes: Notes::new(),
+            ideas: None,
+            history: Vec::new(),
+            hc_available: false,
+            past: None,
+            send_wait: false,
             agents: Vec::new(),
             resources: Vec::new(),
             quit_anyway: false,
@@ -356,6 +415,8 @@ impl App {
         matches!(
             self.mode,
             Mode::ConfirmUnclaim { .. }
+                | Mode::ConfirmSend
+                | Mode::ConfirmCancelIdeas
                 | Mode::PickResource { .. }
                 | Mode::ConfirmForceRelease { .. }
         )
@@ -562,7 +623,7 @@ impl App {
         }
         self.message = None;
         self.restart_held = false;
-        if self.stack.is_empty() && self.tab == Tab::Notes && self.mode == Mode::Normal {
+        if self.stack.is_empty() && self.tab == Tab::Ideas && self.mode == Mode::Normal {
             return self.notes_key(key, now);
         }
         if matches!(self.stack.last(), Some(View::Search(_))) && self.mode == Mode::Normal {
@@ -617,6 +678,14 @@ impl App {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::Unclaim(id)),
                 _ => None,
             },
+            Mode::ConfirmSend => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.begin_send(),
+                _ => None,
+            },
+            Mode::ConfirmCancelIdeas => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::CancelIdeas),
+                _ => None,
+            },
             Mode::PickResource { selected } => self.pick_resource_key(selected, key.code),
             Mode::ConfirmForceRelease { name, holder, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -627,10 +696,11 @@ impl App {
         }
     }
 
-    /// The main view's Notes tab. Until loaded only `q`, `1` and `/` work;
-    /// while editing, every key goes to the editor.
+    /// The main view's Ideas tab. Until loaded only `q`, `1` and `/` work;
+    /// while editing, every key goes to the editor; while a batch is being
+    /// brainstormed the draft is read-only.
     fn notes_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
-        if self.notes.loaded && self.notes.editing() {
+        if self.notes.loaded && self.notes.editing() && self.ideas.is_none() {
             self.notes.key(key, now);
             return None;
         }
@@ -642,15 +712,131 @@ impl App {
             }
             KeyCode::Char('/') => self.open_search(),
             KeyCode::Char('2') => {}
-            _ if self.notes.loaded => self.notes.key(key, now),
+            _ if self.past.is_some() => self.past_key(key.code),
+            KeyCode::Char('p') => self.toggle_past(),
+            KeyCode::Char('o') if self.ideas.is_some() => self.show_attach(),
+            KeyCode::Char('c') if self.ideas.is_some() => self.mode = Mode::ConfirmCancelIdeas,
+            KeyCode::Esc if self.ideas.is_none() && self.notes.loaded => self.ask_send(),
+            _ if self.notes.loaded && self.ideas.is_none() => self.notes.key(key, now),
             _ => {}
         }
         None
     }
 
+    fn toggle_past(&mut self) {
+        self.past = match self.past {
+            Some(_) => None,
+            None => Some(Past::default()),
+        };
+    }
+
+    fn past_key(&mut self, code: KeyCode) {
+        let last = self.history.len().saturating_sub(1);
+        let Some(p) = self.past.as_mut() else {
+            return;
+        };
+        match code {
+            KeyCode::Char('p') => self.past = None,
+            KeyCode::Esc if p.open => p.open = false,
+            KeyCode::Esc => self.past = None,
+            KeyCode::Char('j') | KeyCode::Down if !p.open => {
+                p.selected = (p.selected + 1).min(last)
+            }
+            KeyCode::Char('k') | KeyCode::Up if !p.open => {
+                p.selected = p.selected.saturating_sub(1)
+            }
+            KeyCode::Enter if !self.history.is_empty() => p.open = true,
+            _ => {}
+        }
+    }
+
+    /// Esc in normal mode: confirm sending the draft.
+    fn ask_send(&mut self) {
+        if self.notes.text().trim().is_empty() {
+            return;
+        }
+        if !self.hc_available {
+            self.message = Some("sending ideas needs hc".into());
+            return;
+        }
+        self.mode = Mode::ConfirmSend;
+    }
+
+    /// Send the draft: after the notes save in flight (or needed) lands, so
+    /// the batch snapshots what was typed.
+    fn begin_send(&mut self) -> Option<Action> {
+        if self.notes.dirty() || self.notes.saving.is_some() {
+            self.send_wait = true;
+            return self.take_save();
+        }
+        Some(Action::SendIdeas)
+    }
+
+    /// `[open]`: tuido doesn't focus herdr panes; say how.
+    fn show_attach(&mut self) {
+        if let Some(b) = &self.ideas {
+            self.message = Some(format!("hc attach {}", helper_name(&b.id)));
+        }
+    }
+
+    /// Batches from the service. Locking drops any editor mode left over;
+    /// unlocking saves the edits held back while locked, once, and says so
+    /// if the helper went away without finishing.
+    pub fn set_ideas(
+        &mut self,
+        active: Option<IdeaBatch>,
+        history: Vec<IdeaBatch>,
+        hc: bool,
+    ) -> Option<Action> {
+        let was = self.ideas.take();
+        let was_locked = was.is_some();
+        self.ideas = active;
+        self.hc_available = hc;
+        self.history = history;
+        if let Some(p) = self.past.as_mut() {
+            p.selected = p.selected.min(self.history.len().saturating_sub(1));
+            p.open &= !self.history.is_empty();
+        }
+        if self.ideas.is_some() {
+            self.notes.leave_modes();
+            return None;
+        }
+        if let Some(was) = was
+            && let Some(b) = self.history.iter().find(|b| b.id == was.id)
+            && b.status == BatchStatus::Abandoned
+        {
+            self.message = Some(if b.summary.as_deref() == Some("cancelled") {
+                "brainstorm cancelled — draft unlocked".into()
+            } else {
+                "brainstorm ended without finishing — draft unlocked".into()
+            });
+        }
+        // Edits held back by the lock (their timer was dropped): save once.
+        if was_locked || self.notes.last_edit.is_none() {
+            return self.take_save();
+        }
+        None
+    }
+
+    /// The `[ Send ▸ ]` button: no confirm.
+    fn click_send(&mut self) -> Option<Action> {
+        if self.ideas.is_some() || self.notes.text().trim().is_empty() {
+            return None;
+        }
+        if !self.hc_available {
+            self.message = Some("sending ideas needs hc".into());
+            return None;
+        }
+        self.begin_send()
+    }
+
     /// A save of the unsaved notes, if any; it consumes the autosave timer.
     /// Single-flight: while a save runs this only marks `resave`.
     fn take_save(&mut self) -> Option<Action> {
+        // Suspended while the batch locks the draft: the service would refuse.
+        if self.ideas.is_some() {
+            return None;
+        }
         let body = self.unsaved_notes()?;
         self.notes.last_edit = None;
         if self.notes.saving.is_some() {
@@ -686,8 +872,14 @@ impl App {
         self.notes.saved = body;
         self.notes.saved_at = at;
         self.notes.version = self.notes.version.max(at);
-        if std::mem::take(&mut self.notes.resave) {
-            return self.take_save();
+        if std::mem::take(&mut self.notes.resave)
+            && let Some(save) = self.take_save()
+        {
+            return Some(save);
+        }
+        if self.send_wait && !self.notes.dirty() {
+            self.send_wait = false;
+            return Some(Action::SendIdeas);
         }
         None
     }
@@ -696,13 +888,19 @@ impl App {
     pub fn notes_save_failed(&mut self, err: String, now: Instant) {
         self.notes.saving = None;
         self.notes.resave = false;
+        self.send_wait = false;
+        // A locked draft is saved once it unlocks, not retried on a timer.
+        self.notes.last_edit = if err.contains("being brainstormed") {
+            None
+        } else {
+            Some(now)
+        };
         self.message = Some(format!("notes not saved: {err}"));
-        self.notes.last_edit = Some(now);
     }
 
     /// When the pending autosave is due, if the notes are dirty.
     pub fn save_deadline(&self) -> Option<Instant> {
-        if !self.notes.dirty() {
+        if !self.notes.dirty() || self.ideas.is_some() {
             return None;
         }
         self.notes.last_edit.map(|t| t + AUTOSAVE)
@@ -719,7 +917,8 @@ impl App {
 
     /// The editor's text when it differs from what the service has.
     pub fn unsaved_notes(&self) -> Option<String> {
-        self.notes.dirty().then(|| self.notes.text())
+        // Held back while locked: the service refuses it.
+        (self.ideas.is_none() && self.notes.dirty()).then(|| self.notes.text())
     }
 
     /// Push the detail view of a todo in this list.
@@ -918,7 +1117,7 @@ impl App {
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
             KeyCode::Char('/') => self.open_search(),
-            KeyCode::Char('2') => self.tab = Tab::Notes,
+            KeyCode::Char('2') => self.tab = Tab::Ideas,
             KeyCode::Char('v') => {
                 if let Some(t) = sel {
                     self.open_detail(t.id);
@@ -1065,7 +1264,9 @@ impl App {
                 let double = matches!(&self.last_click, Some((t, at))
                     if *t == target && now.saturating_duration_since(*at) <= DOUBLE_CLICK);
                 self.last_click = match target {
-                    Target::Row(_) | Target::Hit(_) if !double => Some((target.clone(), now)),
+                    Target::Row(_) | Target::Hit(_) | Target::PastRow(_) if !double => {
+                        Some((target.clone(), now))
+                    }
                     _ => None,
                 };
                 self.click(target, double, ev)
@@ -1073,7 +1274,7 @@ impl App {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = ev.kind == MouseEventKind::ScrollDown;
                 if target == Some(Target::Editor) {
-                    if self.notes.loaded {
+                    if self.notes.loaded && self.ideas.is_none() {
                         self.notes.mouse(ev);
                     }
                     return None;
@@ -1082,7 +1283,7 @@ impl App {
                 None
             }
             _ => {
-                if target == Some(Target::Editor) && self.notes.loaded {
+                if target == Some(Target::Editor) && self.notes.loaded && self.ideas.is_none() {
                     self.notes.mouse(ev);
                 }
                 None
@@ -1127,7 +1328,23 @@ impl App {
                 self.tab = Tab::Todos;
                 return self.take_save();
             }
-            Target::Tab(Tab::Notes) => self.tab = Tab::Notes,
+            Target::Tab(Tab::Ideas) => self.tab = Tab::Ideas,
+            Target::IdeasSend => return self.click_send(),
+            Target::IdeasOpen => self.show_attach(),
+            Target::IdeasCancel => {
+                if self.ideas.is_some() {
+                    self.mode = Mode::ConfirmCancelIdeas;
+                }
+            }
+            Target::PastToggle => self.toggle_past(),
+            Target::PastRow(i) => {
+                if let Some(p) = self.past.as_mut() {
+                    p.selected = i;
+                    if double {
+                        p.open = true;
+                    }
+                }
+            }
             Target::SearchButton => self.open_search(),
             Target::Back => self.back(),
             Target::Row(i) => {
@@ -1171,7 +1388,7 @@ impl App {
                 }
             }
             Target::Editor => {
-                if self.notes.loaded {
+                if self.notes.loaded && self.ideas.is_none() {
                     self.notes.mouse(ev);
                 }
             }
@@ -2187,7 +2404,7 @@ mod tests {
         let mut app = loaded();
         assert_eq!(app.set_notes(body.into(), None), None);
         press(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.tab, Tab::Notes);
+        assert_eq!(app.tab, Tab::Ideas);
         app
     }
 
@@ -2200,7 +2417,7 @@ mod tests {
         let mut app = loaded();
         assert_eq!(app.tab, Tab::Todos);
         press(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.tab, Tab::Notes);
+        assert_eq!(app.tab, Tab::Ideas);
         app.set_notes(String::new(), None);
         assert_eq!(press(&mut app, KeyCode::Char('1')), None);
         assert_eq!(app.tab, Tab::Todos);
@@ -2226,7 +2443,7 @@ mod tests {
         at(&mut app, KeyCode::Char('i'), t0);
         type_at(&mut app, "q1/2", t0);
         assert_eq!(app.notes.text(), "q1/2");
-        assert_eq!(app.tab, Tab::Notes);
+        assert_eq!(app.tab, Tab::Ideas);
         assert!(app.stack.is_empty());
     }
 
@@ -2243,7 +2460,7 @@ mod tests {
         assert!(matches!(app.stack.last(), Some(View::Search(_))));
         press(&mut app, KeyCode::Esc);
         assert!(app.stack.is_empty());
-        assert_eq!(app.tab, Tab::Notes);
+        assert_eq!(app.tab, Tab::Ideas);
     }
 
     #[test]
@@ -2636,9 +2853,9 @@ mod tests {
     #[test]
     fn tab_labels_switch_tabs() {
         let mut app = loaded();
-        area(&mut app, 0, Target::Tab(Tab::Notes));
+        area(&mut app, 0, Target::Tab(Tab::Ideas));
         click(&mut app, 1, 0, Instant::now());
-        assert_eq!(app.tab, Tab::Notes);
+        assert_eq!(app.tab, Tab::Ideas);
         app.hits.clear();
         area(&mut app, 0, Target::Tab(Tab::Todos));
         click(&mut app, 1, 0, Instant::now());
@@ -2666,7 +2883,7 @@ mod tests {
         area(&mut app, 1, Target::SearchButton);
         click(&mut app, 1, 0, Instant::now());
         click(&mut app, 1, 1, Instant::now());
-        assert_eq!(app.tab, Tab::Notes);
+        assert_eq!(app.tab, Tab::Ideas);
         assert!(app.stack.is_empty());
     }
 
@@ -2685,7 +2902,7 @@ mod tests {
         assert_ne!(app.notes.editor.cursor, edtui::Index2::new(0, 0));
 
         let mut app = loaded();
-        app.tab = Tab::Notes;
+        app.tab = Tab::Ideas;
         app.notes.editor.cursor = edtui::Index2::new(0, 0);
         click_editor(&mut app);
         assert_eq!(app.notes.editor.cursor, edtui::Index2::new(0, 0));
@@ -2725,5 +2942,261 @@ mod tests {
         let todos = vec![todo("x", None, 0, Status::Pending, "Elsewhere")];
         app.show_other(other_key(), "x".into(), todos);
         assert!(app.stack.is_empty());
+    }
+
+    // --- Ideas tab (plan F) ---
+
+    use tuido_core::model::{BatchStatus, BatchTodo, IdeaBatch};
+
+    fn batch(id: &str, status: BatchStatus, summary: Option<&str>) -> IdeaBatch {
+        IdeaBatch {
+            id: id.into(),
+            key: key(),
+            body: format!("body of {id}"),
+            status,
+            helper_where: Some("tuido / 6".into()),
+            summary: summary.map(Into::into),
+            started_at: chrono::Utc::now(),
+            finished_at: None,
+            todos: vec![
+                BatchTodo {
+                    todo_id: "t1".into(),
+                    title: Some("Write the parser".into()),
+                    change: "added".into(),
+                },
+                BatchTodo {
+                    todo_id: "t2".into(),
+                    title: None,
+                    change: "updated".into(),
+                },
+            ],
+        }
+    }
+
+    /// Ideas tab with `body` loaded and hc available.
+    fn on_ideas(body: &str) -> App {
+        let mut app = on_notes(body);
+        assert_eq!(app.set_ideas(None, vec![], true), None);
+        app
+    }
+
+    fn lock(app: &mut App) {
+        let b = batch("01HXYZABCDEF", BatchStatus::Brainstorming, None);
+        assert_eq!(app.set_ideas(Some(b), vec![], true), None);
+    }
+
+    #[test]
+    fn esc_in_normal_mode_confirms_send() {
+        let mut app = on_ideas("an idea");
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.mode, Mode::ConfirmSend);
+        // The prompt counts as typing: a restart waits for it.
+        assert_eq!(app.restart_requested(), None);
+        assert!(!app.take_due_restart());
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Some(Action::SendIdeas));
+        assert_eq!(app.mode, Mode::Normal);
+        // Any other key declines.
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(press(&mut app, KeyCode::Char('n')), None);
+        assert_eq!(app.mode, Mode::Normal);
+        // An empty draft has nothing to send.
+        let mut empty = on_ideas("  \n");
+        assert_eq!(press(&mut empty, KeyCode::Esc), None);
+        assert_eq!(empty.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn esc_in_insert_mode_only_leaves_insert() {
+        let mut app = on_ideas("an idea");
+        press(&mut app, KeyCode::Char('i'));
+        assert!(app.notes.editing());
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert!(!app.notes.editing());
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn send_disabled_without_hc() {
+        let mut app = on_notes("an idea");
+        assert_eq!(app.set_ideas(None, vec![], false), None);
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.message.as_deref(), Some("sending ideas needs hc"));
+        app.hits.clear();
+        area(&mut app, 3, Target::IdeasSend);
+        assert_eq!(click(&mut app, 1, 3, Instant::now()), None);
+        assert!(!app.hc_available);
+    }
+
+    #[test]
+    fn send_button_sends_without_confirm() {
+        let mut app = on_ideas("an idea");
+        area(&mut app, 3, Target::IdeasSend);
+        assert_eq!(
+            click(&mut app, 1, 3, Instant::now()),
+            Some(Action::SendIdeas)
+        );
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn send_first_awaits_the_pending_save() {
+        let mut app = on_ideas("");
+        let t0 = Instant::now();
+        type_at(&mut app, "i", t0);
+        type_at(&mut app, "x", t0);
+        at(&mut app, KeyCode::Esc, t0);
+        // Autosave in flight when Esc, y arrive.
+        assert_eq!(app.autosave_due(t0 + Duration::from_secs(3)), save("x"));
+        assert_eq!(at(&mut app, KeyCode::Esc, t0), None);
+        assert_eq!(app.mode, Mode::ConfirmSend);
+        assert_eq!(at(&mut app, KeyCode::Char('y'), t0), None, "waits");
+        assert_eq!(
+            app.notes_saved("x".into(), Some(chrono::Utc::now())),
+            Some(Action::SendIdeas)
+        );
+        // Dirty and nothing in flight: saves first, sends on the reply.
+        let mut app = on_ideas("");
+        type_at(&mut app, "ix", t0);
+        at(&mut app, KeyCode::Esc, t0);
+        at(&mut app, KeyCode::Esc, t0);
+        assert_eq!(at(&mut app, KeyCode::Char('y'), t0), save("x"));
+        assert_eq!(
+            app.notes_saved("x".into(), Some(chrono::Utc::now())),
+            Some(Action::SendIdeas)
+        );
+        // A failed save cancels the send.
+        let mut app = on_ideas("");
+        type_at(&mut app, "ix", t0);
+        at(&mut app, KeyCode::Esc, t0);
+        at(&mut app, KeyCode::Esc, t0);
+        at(&mut app, KeyCode::Char('y'), t0);
+        app.notes_save_failed("offline".into(), t0);
+        assert_eq!(app.notes_saved("x".into(), None), None);
+    }
+
+    #[test]
+    fn locked_banner_and_read_only() {
+        let mut app = on_ideas("an idea");
+        lock(&mut app);
+        assert!(app.ideas.is_some());
+        press(&mut app, KeyCode::Char('i'));
+        type_str(&mut app, "zzz");
+        assert_eq!(app.notes.text(), "an idea");
+        assert!(!app.notes.editing());
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(app.mode, Mode::Normal, "no send while locked");
+        // [open] shows the attach command in the status line.
+        assert_eq!(press(&mut app, KeyCode::Char('o')), None);
+        assert_eq!(app.message.as_deref(), Some("hc attach tuido-ideas-abcdef"));
+        // An insert mode left over from before the lock is dropped.
+        let mut app = on_ideas("a");
+        press(&mut app, KeyCode::Char('i'));
+        lock(&mut app);
+        assert!(!app.notes.editing());
+    }
+
+    #[test]
+    fn cancel_confirms() {
+        let mut app = on_ideas("an idea");
+        lock(&mut app);
+        assert_eq!(press(&mut app, KeyCode::Char('c')), None);
+        assert_eq!(app.mode, Mode::ConfirmCancelIdeas);
+        assert_eq!(app.restart_requested(), None, "prompt counts as typing");
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Some(Action::CancelIdeas)
+        );
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(press(&mut app, KeyCode::Char('n')), None);
+        assert_eq!(app.mode, Mode::Normal);
+        // The banner's [cancel] asks first too.
+        app.hits.clear();
+        area(&mut app, 3, Target::IdeasCancel);
+        assert_eq!(click(&mut app, 1, 3, Instant::now()), None);
+        assert_eq!(app.mode, Mode::ConfirmCancelIdeas);
+    }
+
+    #[test]
+    fn locked_draft_rejects_local_save_and_retries_after_unlock() {
+        let mut app = on_ideas("");
+        let t0 = Instant::now();
+        type_at(&mut app, "ia", t0);
+        at(&mut app, KeyCode::Esc, t0);
+        assert!(app.notes.dirty());
+        lock(&mut app);
+        // Autosave is suspended while locked: no deadline, no save.
+        assert_eq!(app.save_deadline(), None);
+        assert_eq!(app.autosave_due(t0 + Duration::from_secs(60)), None);
+        assert_eq!(app.unsaved_notes(), None);
+        // Unlocked: the unsaved edit is saved once.
+        let gone = batch("01HXYZABCDEF", BatchStatus::Abandoned, Some("helper gone"));
+        assert_eq!(app.set_ideas(None, vec![gone.clone()], true), save("a"));
+        assert_eq!(app.set_ideas(None, vec![gone], true), None, "once");
+    }
+
+    #[test]
+    fn conflict_reply_does_not_retry_forever() {
+        let mut app = on_ideas("");
+        let t0 = Instant::now();
+        type_at(&mut app, "ia", t0);
+        at(&mut app, KeyCode::Esc, t0);
+        assert_eq!(app.autosave_due(t0 + Duration::from_secs(3)), save("a"));
+        // The batch was started elsewhere; this pane hasn't heard yet.
+        app.notes_save_failed(
+            "conflict: ideas are being brainstormed in tuido / 6".into(),
+            t0,
+        );
+        assert_eq!(app.save_deadline(), None);
+        lock(&mut app);
+        assert_eq!(app.save_deadline(), None);
+        let done = batch("01HXYZABCDEF", BatchStatus::Archived, Some("done"));
+        // Archived: the draft was cleared by the service; nothing local wins.
+        assert_eq!(app.set_ideas(None, vec![done], true), save("a"));
+    }
+
+    #[test]
+    fn abandoned_message_shown() {
+        let mut app = on_ideas("an idea");
+        lock(&mut app);
+        let gone = batch("01HXYZABCDEF", BatchStatus::Abandoned, Some("helper gone"));
+        app.set_ideas(None, vec![gone], true);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("brainstorm ended without finishing — draft unlocked")
+        );
+        assert!(app.ideas.is_none());
+        // An archive is no such thing.
+        let mut app = on_ideas("an idea");
+        lock(&mut app);
+        let done = batch("01HXYZABCDEF", BatchStatus::Archived, Some("done"));
+        app.set_ideas(None, vec![done], true);
+        assert_eq!(app.message, None);
+    }
+
+    #[test]
+    fn history_lists_batches() {
+        let mut app = on_ideas("an idea");
+        let a = batch("01HAAAAAAAAA", BatchStatus::Archived, Some("did a thing"));
+        let b = batch("01HBBBBBBBBB", BatchStatus::Abandoned, Some("cancelled"));
+        app.set_ideas(None, vec![a, b], true);
+        assert!(app.past.is_none());
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.past.is_some());
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.past.as_ref().unwrap().selected, 1);
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.past.as_ref().unwrap().open);
+        // Esc closes the batch, then the list; the draft is untouched.
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.past.as_ref().unwrap().open);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.past.is_none());
+        press(&mut app, KeyCode::Char('p'));
+        press(&mut app, KeyCode::Char('p'));
+        assert!(app.past.is_none());
+        assert_eq!(app.notes.text(), "an idea");
+        assert_eq!(app.mode, Mode::Normal);
     }
 }

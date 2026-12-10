@@ -3,8 +3,8 @@
 Types: `crates/tuido-core/src/model.rs`. Schema:
 `crates/tuido-service/migrations/` (`0001_init.sql`, then
 `0002_links_url_description_search.sql`, `0003_notes.sql`,
-`0004_agents_claims.sql`, `0005_resources.sql`; the database is at schema
-version 5).
+`0004_agents_claims.sql`, `0005_resources.sql`, `0006_idea_batches.sql`; the
+database is at schema version 6).
 
 ## List keys
 
@@ -103,6 +103,19 @@ row has empty notes. `SetNotes` replaces the whole body and creates the list
 if needed; `MoveList` keeps the notes with the list. Agents don't write
 notes. Edits log action `notes`, summary `notes updated`, but only once per
 five minutes per actor per list, so autosave doesn't flood the log.
+
+## Idea batches
+
+Added in schema version 6 (`0006_idea_batches.sql`). Sending the notes draft
+to a brainstorming helper snapshots it as a batch.
+
+| Table | Columns | Notes |
+|---|---|---|
+| `idea_batches` | `id`, `list_id`, `body`, `status`, `helper_agent_id?`, `helper_terminal?`, `helper_where?`, `summary?`, `started_by`, `started_at`, `finished_at?` | `status` is `brainstorming`, `archived` or `abandoned`; a partial unique index allows one `brainstorming` batch per list. `body` is the draft as sent; `summary` is the helper's summary, or the reason when abandoned (`cancelled`, `helper gone`, `spawn failed`); removed with the list |
+| `idea_batch_todos` | `batch_id`, `todo_id`, `change` | `added` or `updated`, one row per todo; `todo_id` is deliberately not a foreign key, so history survives deleting the todo (clients show `(deleted)`) |
+
+While a batch is `brainstorming`, `SetNotes` on its list is `conflict`.
+Archiving clears the draft; abandoning leaves it unchanged.
 
 ## Agents, claims and nudges
 
