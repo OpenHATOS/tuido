@@ -107,7 +107,9 @@ fn run(args: Args) -> Result<(), ServiceError> {
             serve(listener, store, stop).await
         });
         let _ = std::fs::remove_file(&paths.socket);
-        // Let in-flight requests finish and the store drop before exec.
+        // Drop the store and every connection before exec. Async tasks are
+        // cancelled at their next yield; only blocking work is waited on, up
+        // to 2 s. Clients see the connection close and reconnect.
         rt.shutdown_timeout(Duration::from_secs(2));
         match result {
             Ok(Stop::Upgrade(fp)) => {

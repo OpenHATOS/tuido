@@ -140,7 +140,14 @@ async fn restarts_in_place_on_new_binary() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(protocol, PROTOCOL_VERSION);
-    assert!(svc.log().contains("upgrading: exec"), "{}", svc.log());
+    let log = svc.log();
+    assert!(log.contains("upgrading: exec"), "{log}");
+    // A failed exec falls back to serving too; prove it did not happen.
+    assert!(!log.contains("upgrade failed"), "{log}");
+    assert_eq!(log.matches("tuido-service listening").count(), 2, "{log}");
+    // The running image is the new file, not the replaced (deleted) inode.
+    let image = fs::read_link(format!("/proc/{}/exe", svc.child.id())).unwrap();
+    assert_eq!(image, svc.bin, "process still runs the old image");
     assert_eq!(svc.lock_pid(), svc.child.id());
     assert!(
         svc.child.try_wait().unwrap().is_none(),
