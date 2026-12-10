@@ -330,7 +330,16 @@ impl App {
     }
 
     /// `on_key`, with the time a text change in the Notes editor is stamped with.
+    /// Any key but a quit clears `quit_anyway`: the next quit tries the save again.
     pub fn on_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
+        let action = self.dispatch_key(key, now);
+        if action != Some(Action::Quit) {
+            self.quit_anyway = false;
+        }
+        action
+    }
+
+    fn dispatch_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Action::Quit);
         }
@@ -412,30 +421,50 @@ impl App {
     }
 
     /// A save of the unsaved notes, if any; it consumes the autosave timer.
+    /// Single-flight: while a save runs this only marks `resave`.
     fn take_save(&mut self) -> Option<Action> {
         let body = self.unsaved_notes()?;
         self.notes.last_edit = None;
+        if self.notes.saving.is_some() {
+            self.notes.resave = true;
+            return None;
+        }
+        self.notes.saving = Some(body.clone());
         Some(Action::SaveNotes { body })
     }
 
-    /// Notes from the service. Clean (or first load): show them. Dirty: keep
-    /// the local text and save it — local edits win.
-    pub fn set_notes(&mut self, body: String) -> Option<Action> {
+    /// Notes from the service, as of `updated_at`. Ignored while a save is in
+    /// flight or when older than the text last confirmed (a stale read).
+    /// Clean (or first load): show them. Dirty: keep the local text and save
+    /// it — local edits win.
+    pub fn set_notes(&mut self, body: String, updated_at: Option<DateTime<Utc>>) -> Option<Action> {
+        if self.notes.saving.is_some() || (self.notes.loaded && updated_at < self.notes.version) {
+            return None;
+        }
         if self.notes.dirty() {
             return self.take_save();
         }
         self.notes.replace(&body);
+        self.notes.version = updated_at;
         None
     }
 
-    /// A save of `body` succeeded.
-    pub fn notes_saved(&mut self, body: String, at: Option<DateTime<Utc>>) {
+    /// The save of `body` succeeded at `at`; returns the coalesced next save, if any.
+    pub fn notes_saved(&mut self, body: String, at: Option<DateTime<Utc>>) -> Option<Action> {
+        self.notes.saving = None;
         self.notes.saved = body;
         self.notes.saved_at = at;
+        self.notes.version = self.notes.version.max(at);
+        if std::mem::take(&mut self.notes.resave) {
+            return self.take_save();
+        }
+        None
     }
 
     /// A save failed: say so and retry after another `AUTOSAVE`.
     pub fn notes_save_failed(&mut self, err: String, now: Instant) {
+        self.notes.saving = None;
+        self.notes.resave = false;
         self.message = Some(format!("notes not saved: {err}"));
         self.notes.last_edit = Some(now);
     }
@@ -1584,7 +1613,7 @@ mod tests {
     /// Notes loaded with `body`, on the Notes tab.
     fn on_notes(body: &str) -> App {
         let mut app = loaded();
-        assert_eq!(app.set_notes(body.into()), None);
+        assert_eq!(app.set_notes(body.into(), None), None);
         press(&mut app, KeyCode::Char('2'));
         assert_eq!(app.tab, Tab::Notes);
         app
@@ -1600,7 +1629,7 @@ mod tests {
         assert_eq!(app.tab, Tab::Todos);
         press(&mut app, KeyCode::Char('2'));
         assert_eq!(app.tab, Tab::Notes);
-        app.set_notes(String::new());
+        app.set_notes(String::new(), None);
         assert_eq!(press(&mut app, KeyCode::Char('1')), None);
         assert_eq!(app.tab, Tab::Todos);
     }
@@ -1613,7 +1642,7 @@ mod tests {
         press(&mut app, KeyCode::Char('x'));
         assert_eq!(app.notes.text(), "");
         assert!(!app.notes.editing());
-        assert_eq!(app.set_notes("old".into()), None);
+        assert_eq!(app.set_notes("old".into(), None), None);
         assert_eq!(app.notes.text(), "old");
         assert!(!app.notes.dirty());
     }
@@ -1681,7 +1710,7 @@ mod tests {
     #[test]
     fn remote_change_replaces_clean_notes() {
         let mut app = on_notes("x");
-        assert_eq!(app.set_notes("y".into()), None);
+        assert_eq!(app.set_notes("y".into(), None), None);
         assert_eq!(app.notes.text(), "y");
         assert!(!app.notes.dirty());
     }
@@ -1690,10 +1719,10 @@ mod tests {
     fn remote_change_keeps_cursor_row_or_clamps() {
         let mut app = on_notes("a\nb\nc");
         press(&mut app, KeyCode::Char('j'));
-        app.set_notes("1\n2\n3".into());
+        app.set_notes("1\n2\n3".into(), None);
         assert_eq!(app.notes.editor.cursor.row, 1);
         press(&mut app, KeyCode::Char('j'));
-        app.set_notes("only".into());
+        app.set_notes("only".into(), None);
         assert_eq!(app.notes.editor.cursor.row, 0);
     }
 
@@ -1703,7 +1732,7 @@ mod tests {
         press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::Char('z'));
         assert_eq!(app.notes.text(), "xz");
-        assert_eq!(app.set_notes("y".into()), save("xz"));
+        assert_eq!(app.set_notes("y".into(), None), save("xz"));
         assert_eq!(app.notes.text(), "xz");
     }
 
@@ -1771,5 +1800,83 @@ mod tests {
         assert!(!app.take_due_restart());
         press(&mut app, KeyCode::Enter);
         assert!(app.take_due_restart());
+    }
+
+    // --- R-B4: single-flight saves, stale refetches ---
+
+    fn ts(secs: i64) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0)
+    }
+
+    /// Notes loaded "" on the Notes tab, "a" typed at t0, its autosave in flight.
+    fn saving_a(t0: Instant) -> App {
+        let mut app = on_notes("");
+        at(&mut app, KeyCode::Char('i'), t0);
+        at(&mut app, KeyCode::Char('a'), t0);
+        assert_eq!(app.autosave_due(t0 + Duration::from_secs(2)), save("a"));
+        app
+    }
+
+    #[test]
+    fn second_save_waits_for_first_reply_then_sends_latest() {
+        let t0 = Instant::now();
+        let mut app = saving_a(t0);
+        type_at(&mut app, "bc", t0 + Duration::from_secs(2));
+        assert_eq!(app.autosave_due(t0 + Duration::from_secs(5)), None);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(press(&mut app, KeyCode::Char('1')), None, "coalesced");
+        assert_eq!(app.notes_saved("a".into(), ts(1)), save("abc"));
+        assert_eq!(app.notes_saved("abc".into(), ts(2)), None);
+        assert!(!app.notes.dirty());
+    }
+
+    #[test]
+    fn set_notes_ignored_while_saving() {
+        let t0 = Instant::now();
+        let mut app = saving_a(t0);
+        assert_eq!(app.set_notes("remote".into(), ts(5)), None);
+        assert_eq!(app.notes.text(), "a");
+        assert_eq!(app.notes.saved, "");
+    }
+
+    #[test]
+    fn stale_refetch_after_saved_does_not_revert() {
+        let t0 = Instant::now();
+        let mut app = saving_a(t0);
+        assert_eq!(app.notes_saved("a".into(), ts(10)), None);
+        assert_eq!(app.set_notes(String::new(), None), None);
+        assert_eq!(app.set_notes(String::new(), ts(9)), None);
+        assert_eq!(app.notes.text(), "a");
+        assert!(!app.notes.dirty());
+        assert_eq!(app.set_notes("remote".into(), ts(11)), None);
+        assert_eq!(app.notes.text(), "remote");
+    }
+
+    #[test]
+    fn failed_in_flight_save_rearms_and_allows_next() {
+        let t0 = Instant::now();
+        let mut app = saving_a(t0);
+        let t1 = t0 + Duration::from_secs(3);
+        app.notes_save_failed("offline".into(), t1);
+        assert_eq!(app.autosave_due(t1 + Duration::from_secs(2)), save("a"));
+    }
+
+    #[test]
+    fn remote_replace_resets_undo() {
+        let mut app = on_notes("x");
+        assert_eq!(app.set_notes("y".into(), ts(1)), None);
+        press(&mut app, KeyCode::Char('u'));
+        assert_eq!(app.notes.text(), "y");
+    }
+
+    #[test]
+    fn non_quit_key_clears_quit_anyway() {
+        let mut app = on_notes("");
+        app.quit_anyway = true;
+        press(&mut app, KeyCode::Char('j'));
+        assert!(!app.quit_anyway);
+        app.quit_anyway = true;
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Action::Quit));
+        assert!(app.quit_anyway);
     }
 }

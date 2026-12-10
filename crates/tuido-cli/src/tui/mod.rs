@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{self, Event as TermEvent, KeyEvent, KeyEventKind};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::oneshot;
 use tuido_core::client::{ServiceClient, ensure_running};
 use tuido_core::config::Config;
 use tuido_core::exec::check_exec_format;
@@ -50,8 +51,8 @@ enum Msg {
         id: String,
         todos: Vec<Todo>,
     },
-    /// The list's notes, from `GetNotes`.
-    Notes(String),
+    /// The list's notes and their `updated_at`, from `GetNotes`.
+    Notes(String, Option<DateTime<Utc>>),
     NotesSaved {
         body: String,
         updated_at: Option<DateTime<Utc>>,
@@ -84,8 +85,24 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
         restore.restarted,
     ));
 
+    let (saves, save_rx) = unbounded_channel();
+    {
+        let (paths, config, key) = (paths.clone(), config.clone(), key.clone());
+        tokio::spawn(save_worker(save_rx, tx.clone(), move |body| {
+            let (paths, config, key) = (paths.clone(), config.clone(), key.clone());
+            async move {
+                match perform(&paths, &config, key, Action::SaveNotes { body }).await {
+                    Ok(Some(msg)) => msg,
+                    Ok(None) => Msg::NotesSaveFailed("no reply to SetNotes".into()),
+                    Err(e) => Msg::NotesSaveFailed(e.to_string()),
+                }
+            }
+        }));
+    }
+
     let mut terminal = ratatui::init();
     let mut app = App::new(&key);
+    let mut quit_done = false;
     if restore.restarted {
         app.message = Some(RESTARTED.into());
     }
@@ -106,7 +123,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                 }
             } => {
                 if let Some(action) = app.autosave_due(Instant::now()) {
-                    spawn_action(&paths, &config, &key, &tx, action);
+                    spawn_action(&paths, &config, &key, &tx, &saves, action);
                 }
                 continue;
             }
@@ -117,20 +134,22 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
         match msg {
             Msg::Key(k) => match app.on_key(k) {
                 Some(Action::Quit) => {
-                    let save = match app.unsaved_notes() {
-                        Some(body) if !app.quit_anyway => {
-                            save_notes(&paths, &config, &key, body).await
-                        }
-                        _ => Ok(()),
+                    let save = match quit_save(&app) {
+                        Some(body) => save_notes(&saves, body).await,
+                        None => Ok(()),
                     };
                     if quit_now(&mut app, save) {
+                        quit_done = true;
                         break Ok(());
                     }
                 }
                 // The prompt that held a restart back just closed: send its
                 // edit first (awaited, so it lands before the exec), then go.
                 action if app.take_due_restart() => {
-                    if let Some(action) = action {
+                    if let Some(save @ Action::SaveNotes { .. }) = action {
+                        // Through the worker, so the awaited save below lands after it.
+                        spawn_action(&paths, &config, &key, &tx, &saves, save);
+                    } else if let Some(action) = action {
                         match perform(&paths, &config, key.clone(), action).await {
                             Ok(Some(msg)) => {
                                 let _ = tx.send(msg);
@@ -145,7 +164,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                             }
                         }
                     }
-                    let save = save_unsaved(&paths, &config, &key, &app).await;
+                    let save = save_unsaved(&saves, &app).await;
                     if !restart_after_save(&mut app, save) {
                         continue;
                     }
@@ -198,7 +217,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                         Err(e) => app.message = Some(e.to_string()),
                     }
                 }
-                Some(action) => spawn_action(&paths, &config, &key, &tx, action),
+                Some(action) => spawn_action(&paths, &config, &key, &tx, &saves, action),
                 None => {}
             },
             Msg::Redraw => {}
@@ -207,16 +226,20 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
             Msg::Error(e) => app.message = Some(e),
             Msg::SearchResults { seq, hits } => app.set_hits(seq, hits),
             Msg::Other { key, id, todos } => app.show_other(key, id, todos),
-            Msg::Notes(body) => {
-                if let Some(action) = app.set_notes(body) {
-                    spawn_action(&paths, &config, &key, &tx, action);
+            Msg::Notes(body, updated_at) => {
+                if let Some(action) = app.set_notes(body, updated_at) {
+                    spawn_action(&paths, &config, &key, &tx, &saves, action);
                 }
             }
-            Msg::NotesSaved { body, updated_at } => app.notes_saved(body, updated_at),
+            Msg::NotesSaved { body, updated_at } => {
+                if let Some(action) = app.notes_saved(body, updated_at) {
+                    spawn_action(&paths, &config, &key, &tx, &saves, action);
+                }
+            }
             Msg::NotesSaveFailed(err) => app.notes_save_failed(err, Instant::now()),
             Msg::Restart => {
                 if let Some(Action::Restart) = app.restart_requested() {
-                    let save = save_unsaved(&paths, &config, &key, &app).await;
+                    let save = save_unsaved(&saves, &app).await;
                     if !restart_after_save(&mut app, save) {
                         continue;
                     }
@@ -228,17 +251,63 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
         }
     };
     ratatui::restore();
+    if !quit_done {
+        // Best effort: the loop ended without the quit path's save.
+        let _ = save_unsaved(&saves, &app).await;
+    }
     result
 }
 
-/// Run `action` on a task; its reply (or error) comes back on `tx`.
+/// A notes save for `save_worker`. With `done`, the result goes there
+/// (an awaited save: quit, re-exec) instead of back on the message channel.
+struct SaveJob {
+    body: String,
+    done: Option<oneshot::Sender<std::result::Result<(), String>>>,
+}
+
+/// Run notes saves one at a time, in order: each opens its own connection
+/// and the service serves connections concurrently, so only this keeps a
+/// later save from landing before an earlier one.
+async fn save_worker<F, Fut>(
+    mut jobs: UnboundedReceiver<SaveJob>,
+    tx: UnboundedSender<Msg>,
+    save: F,
+) where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Msg>,
+{
+    while let Some(job) = jobs.recv().await {
+        let msg = save(job.body).await;
+        match job.done {
+            None => {
+                let _ = tx.send(msg);
+            }
+            Some(done) => {
+                let _ = done.send(match msg {
+                    Msg::NotesSaveFailed(e) => Err(e),
+                    _ => Ok(()),
+                });
+            }
+        }
+    }
+}
+
+/// Run `action` on a task; its reply (or error) comes back on `tx`. Notes
+/// saves go to the save worker instead.
 fn spawn_action(
     paths: &Paths,
     config: &Config,
     key: &ListKey,
     tx: &UnboundedSender<Msg>,
+    saves: &UnboundedSender<SaveJob>,
     action: Action,
 ) {
+    if let Action::SaveNotes { body } = action {
+        if saves.send(SaveJob { body, done: None }).is_err() {
+            let _ = tx.send(Msg::NotesSaveFailed("save task gone".into()));
+        }
+        return;
+    }
     let (paths, config, key, tx) = (paths.clone(), config.clone(), key.clone(), tx.clone());
     tokio::spawn(async move {
         match perform(&paths, &config, key, action).await {
@@ -253,41 +322,45 @@ fn spawn_action(
     });
 }
 
-/// Write `body` as this list's notes, awaited.
+/// Write `body` as this list's notes, awaited. Queued behind any save in
+/// flight, so it lands last.
 async fn save_notes(
-    paths: &Paths,
-    config: &Config,
-    key: &ListKey,
+    saves: &UnboundedSender<SaveJob>,
     body: String,
 ) -> std::result::Result<(), String> {
-    match perform(paths, config, key.clone(), Action::SaveNotes { body }).await {
-        Ok(Some(Msg::NotesSaveFailed(e))) => Err(e),
-        Ok(_) => Ok(()),
-        Err(e) => Err(e.to_string()),
-    }
+    let (done, wait) = oneshot::channel();
+    saves
+        .send(SaveJob {
+            body,
+            done: Some(done),
+        })
+        .map_err(|_| "save task gone".to_string())?;
+    wait.await.map_err(|_| "save task gone".to_string())?
 }
 
 /// Save the unsaved notes, if any, before a re-exec.
 async fn save_unsaved(
-    paths: &Paths,
-    config: &Config,
-    key: &ListKey,
+    saves: &UnboundedSender<SaveJob>,
     app: &App,
 ) -> std::result::Result<(), String> {
     match app.unsaved_notes() {
-        Some(body) => save_notes(paths, config, key, body).await,
+        Some(body) => save_notes(saves, body).await,
         None => Ok(()),
     }
 }
 
+/// What a quit must save first: always tried, even after a failed attempt.
+fn quit_save(app: &App) -> Option<String> {
+    app.unsaved_notes()
+}
+
 /// Whether to quit, given the save of unsaved notes (`Ok` when none was
-/// needed). A failed save keeps the pane open once; the next quit goes.
+/// needed). A failed save keeps the pane open once; a second quit in a row
+/// (`quit_anyway`) goes despite another failure.
 fn quit_now(app: &mut App, save: std::result::Result<(), String>) -> bool {
-    if app.quit_anyway {
-        return true;
-    }
     match save {
         Ok(()) => true,
+        Err(_) if app.quit_anyway => true,
         Err(e) => {
             app.quit_anyway = true;
             app.message = Some(format!("notes not saved: {e} — q again quits anyway"));
@@ -464,7 +537,9 @@ async fn send_snapshot(
         ));
     };
     let _ = tx.send(Msg::Snapshot(todos, entries));
-    let Response::Notes { body, .. } = client
+    let Response::Notes {
+        body, updated_at, ..
+    } = client
         .call(USER, Request::GetNotes { key: key.clone() })
         .await?
     else {
@@ -472,7 +547,7 @@ async fn send_snapshot(
             "unexpected reply to GetNotes".into(),
         ));
     };
-    let _ = tx.send(Msg::Notes(body));
+    let _ = tx.send(Msg::Notes(body, updated_at));
     Ok(())
 }
 
@@ -643,7 +718,7 @@ mod tests {
     fn with_unsaved_notes() -> App {
         use ratatui::crossterm::event::KeyCode;
         let mut app = App::new(&app::fixtures::key());
-        app.set_notes(String::new());
+        app.set_notes(String::new(), None);
         for c in ['2', 'i', 'x'] {
             app.on_key(KeyEvent::from(KeyCode::Char(c)));
         }
@@ -688,5 +763,63 @@ mod tests {
         let mut app = with_unsaved_notes();
         assert!(restart_after_save(&mut app, Ok(())));
         assert!(app.message.is_none());
+    }
+
+    #[test]
+    fn quit_retries_save_after_more_typing() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut app = with_unsaved_notes();
+        assert!(!quit_now(&mut app, Err("offline".into())));
+        for c in ['a', 'y'] {
+            app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(!app.quit_anyway, "typing clears it");
+        assert_eq!(
+            app.on_key(KeyEvent::from(KeyCode::Char('q'))),
+            Some(Action::Quit)
+        );
+        assert_eq!(quit_save(&app), Some("xy".into()), "a save is attempted");
+        assert!(!quit_now(&mut app, Err("offline".into())));
+        assert!(
+            quit_now(&mut app, Err("offline".into())),
+            "q again quits anyway"
+        );
+    }
+
+    #[tokio::test]
+    async fn saves_run_one_at_a_time_in_order() {
+        use std::sync::Mutex;
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (tx, mut rx) = unbounded_channel();
+        let (jobs, jobs_rx) = unbounded_channel();
+        let o = order.clone();
+        tokio::spawn(save_worker(jobs_rx, tx, move |body: String| {
+            let o = o.clone();
+            async move {
+                if body == "a" {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                o.lock().unwrap().push(body.clone());
+                Msg::NotesSaved {
+                    body,
+                    updated_at: None,
+                }
+            }
+        }));
+        jobs.send(SaveJob {
+            body: "a".into(),
+            done: None,
+        })
+        .unwrap();
+        let (done, wait) = tokio::sync::oneshot::channel();
+        jobs.send(SaveJob {
+            body: "ab".into(),
+            done: Some(done),
+        })
+        .unwrap();
+        assert_eq!(wait.await.unwrap(), Ok(()));
+        assert_eq!(*order.lock().unwrap(), ["a", "ab"]);
+        assert!(matches!(rx.recv().await, Some(Msg::NotesSaved { body, .. }) if body == "a"));
     }
 }

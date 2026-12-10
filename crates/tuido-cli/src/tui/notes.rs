@@ -20,6 +20,13 @@ pub struct Notes {
     pub saved_at: Option<DateTime<Utc>>,
     /// The first `GetNotes` answer arrived; until then nothing is editable.
     pub loaded: bool,
+    /// The body of the save in flight. Saves are single-flight: while one
+    /// runs, service text is ignored and further saves wait (see `resave`).
+    pub saving: Option<String>,
+    /// A save was asked for while one was in flight; send it on the reply.
+    pub resave: bool,
+    /// `updated_at` of the text the service last confirmed; older answers are stale.
+    pub version: Option<DateTime<Utc>>,
 }
 
 impl Default for Notes {
@@ -37,6 +44,9 @@ impl Notes {
             last_edit: None,
             saved_at: None,
             loaded: false,
+            saving: None,
+            resave: false,
+            version: None,
         }
     }
 
@@ -69,15 +79,24 @@ impl Notes {
     }
 
     /// Show `body` from the service, keeping the cursor row if it still
-    /// exists (else the last row).
+    /// exists (else the last row). A fresh editor state, because edtui has no
+    /// way to clear undo history: `u` must not bring back the old text. Its
+    /// yank register goes with it.
     pub fn replace(&mut self, body: &str) {
         if self.text() != body {
-            self.editor.lines = Lines::from(body);
-            self.editor.selection = None;
-            let rows = self.editor.lines.len();
-            let row = self.editor.cursor.row.min(rows.saturating_sub(1));
-            let cols = self.editor.lines.len_col(row).unwrap_or(0);
-            self.editor.cursor = Index2::new(row, self.editor.cursor.col.min(cols));
+            let old = &self.editor;
+            let mut fresh = EditorState::new(Lines::from(body));
+            let rows = fresh.lines.len();
+            let row = old.cursor.row.min(rows.saturating_sub(1));
+            let cols = fresh.lines.len_col(row).unwrap_or(0);
+            fresh.cursor = Index2::new(row, old.cursor.col.min(cols));
+            // Visual and search mode refer to the old text.
+            if old.mode == EditorMode::Insert {
+                fresh.mode = EditorMode::Insert;
+            }
+            let (x, y) = old.viewport_offset();
+            fresh.set_viewport_offset(x, y);
+            self.editor = fresh;
         }
         self.saved = body.to_string();
         self.loaded = true;

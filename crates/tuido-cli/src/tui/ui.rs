@@ -644,7 +644,7 @@ mod tests {
         let mut app = App::new(&key());
         let (t, a) = sample();
         app.set_snapshot(t, a);
-        app.set_notes(String::new());
+        app.set_notes(String::new(), None);
         let s = screen(&mut app, 90, 12);
         assert!(s.contains("[Todos] Notes"), "{s}");
         for c in ['2', 'i', 'x'] {
@@ -671,7 +671,7 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Char('2')));
         let s = screen(&mut app, 90, 12);
         assert!(s.contains("loading…"), "{s}");
-        app.set_notes("first idea".into());
+        app.set_notes("first idea".into(), None);
         let s = screen(&mut app, 90, 12);
         assert!(s.contains("first idea"), "{s}");
         let footer = s.lines().last().unwrap();
@@ -685,7 +685,7 @@ mod tests {
     fn restart_notice_precedes_notes_mode() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent};
         let mut app = App::new(&key());
-        app.set_notes(String::new());
+        app.set_notes(String::new(), None);
         for c in ['2', 'i', 'x'] {
             app.on_key(KeyEvent::from(KeyCode::Char(c)));
         }

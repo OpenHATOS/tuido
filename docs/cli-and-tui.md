@@ -105,7 +105,8 @@ changes, the editor shows the new text, keeping the cursor row; with unsaved
 changes, the local text wins and is saved.
 
 Quitting saves unsaved notes first. If that fails, the pane stays open with
-`notes not saved: <error> — q again quits anyway`.
+`notes not saved: <error> — q again quits anyway`. Any other key cancels
+that: the next quit tries the save again. Saves run one at a time, in order.
 
 ### Detail view
 
