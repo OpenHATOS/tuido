@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod error;
 pub mod herdr;
+pub mod ideas;
 pub mod liveness;
 pub mod metrics;
 pub mod resources;

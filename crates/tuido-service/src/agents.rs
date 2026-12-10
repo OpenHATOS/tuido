@@ -1435,7 +1435,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 5);
+        assert_eq!(s.schema_version().unwrap(), 6);
         let (_, todos) = s.get_list(&key("main")).unwrap();
         assert_eq!(todos.len(), 1);
         assert_eq!(todos[0].title, "Keep me");

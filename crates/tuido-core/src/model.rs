@@ -173,6 +173,48 @@ pub fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
+/// Where a brainstorming batch stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchStatus {
+    Brainstorming,
+    Archived,
+    Abandoned,
+}
+
+impl BatchStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BatchStatus::Brainstorming => "brainstorming",
+            BatchStatus::Archived => "archived",
+            BatchStatus::Abandoned => "abandoned",
+        }
+    }
+}
+
+/// A todo a batch added or updated. `title` is `None` if the todo was deleted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchTodo {
+    pub todo_id: String,
+    pub title: Option<String>,
+    /// `added` or `updated`.
+    pub change: String,
+}
+
+/// The notes draft sent to a brainstorming helper agent, and what came of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdeaBatch {
+    pub id: String,
+    pub key: ListKey,
+    pub body: String,
+    pub status: BatchStatus,
+    pub helper_where: Option<String>,
+    pub summary: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub todos: Vec<BatchTodo>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

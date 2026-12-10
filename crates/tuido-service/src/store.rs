@@ -19,6 +19,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0003_notes.sql"),
     include_str!("../migrations/0004_agents_claims.sql"),
     include_str!("../migrations/0005_resources.sql"),
+    include_str!("../migrations/0006_idea_batches.sql"),
 ];
 
 const URL_MAX: usize = 2048;
@@ -152,6 +153,11 @@ impl Store {
         }
         let tx = self.conn.transaction()?;
         let list = ensure_list(&tx, key)?;
+        if let Some(w) = crate::ideas::lock_where(&tx, &list.id)? {
+            return Err(ServiceError::Conflict(format!(
+                "ideas are being brainstormed in {w}"
+            )));
+        }
         tx.execute(
             "INSERT INTO notes (list_id, body, updated_at, updated_by) VALUES (?, ?, ?, ?) \
              ON CONFLICT(list_id) DO UPDATE SET body = excluded.body, \
@@ -628,7 +634,7 @@ pub(crate) fn find_list(conn: &Connection, key: &ListKey) -> Result<Option<TodoL
         .optional()?)
 }
 
-fn ensure_list(conn: &Connection, key: &ListKey) -> Result<TodoList> {
+pub(crate) fn ensure_list(conn: &Connection, key: &ListKey) -> Result<TodoList> {
     if let Some(l) = find_list(conn, key)? {
         return Ok(l);
     }
@@ -918,7 +924,7 @@ mod tests {
     #[test]
     fn open_creates_schema() {
         let (_t, s) = store();
-        assert_eq!(s.schema_version().unwrap(), 5);
+        assert_eq!(s.schema_version().unwrap(), 6);
         for table in ["lists", "todos", "activity"] {
             let n: i64 = s
                 .conn
@@ -942,7 +948,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("tuido.db");
         drop(Store::open(&p).unwrap());
-        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 5);
+        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 6);
     }
 
     #[test]
@@ -1468,7 +1474,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 5);
+        assert_eq!(s.schema_version().unwrap(), 6);
         let (_, todos) = s.get_list(&key("main")).unwrap();
         assert_eq!(todos[0].status, Status::Pending);
         assert_eq!(todos[0].note.as_deref(), Some("need secret"));
