@@ -24,19 +24,27 @@ version = 1
 [log]
 # level = "info"
 
+# OpenTelemetry export of spans, metrics and logs. Off unless endpoint is set.
+[otel]
+# endpoint = "http://localhost:4318"
+# protocol = "http/protobuf"   # or "grpc" (then usually :4317)
+# headers = { "x-api-key" = "…" }
+# sample_ratio = 1.0
+
 [tui]
 # theme = "default"
 "#;
 
 /// Parsed configuration. Every field has a default; unknown keys are ignored
 /// so older binaries tolerate newer config files.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub version: u32,
     pub service: ServiceConfig,
     pub mcp: McpConfig,
     pub log: LogConfig,
+    pub otel: OtelConfig,
     pub tui: TuiConfig,
 }
 
@@ -77,6 +85,76 @@ pub struct LogConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default)]
 pub struct TuiConfig {}
+
+/// `[otel]`: OpenTelemetry export. Off unless `endpoint` is set.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default)]
+pub struct OtelConfig {
+    pub endpoint: Option<String>,
+    pub protocol: OtelProtocol,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub sample_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum OtelProtocol {
+    #[default]
+    #[serde(rename = "http/protobuf")]
+    HttpProtobuf,
+    #[serde(rename = "grpc")]
+    Grpc,
+}
+
+/// Validated `[otel]` settings; only exists when export is on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OtelSettings {
+    /// Collector endpoint with any trailing `/` trimmed.
+    pub endpoint: String,
+    pub protocol: OtelProtocol,
+    pub headers: std::collections::BTreeMap<String, String>,
+    pub sample_ratio: f64,
+}
+
+impl OtelConfig {
+    /// `Ok(None)` when the endpoint is unset or blank. `Err(Error::Telemetry)`
+    /// for an `https://` or non-http endpoint, a ratio outside 0..=1 or NaN,
+    /// or an empty header name.
+    pub fn settings(&self) -> Result<Option<OtelSettings>> {
+        let Some(endpoint) = self.endpoint.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        if endpoint.is_empty() {
+            return Ok(None);
+        }
+        if endpoint.starts_with("https://") {
+            return Err(Error::Telemetry(
+                "https:// endpoints are not supported; point endpoint at a local plain-http collector"
+                    .into(),
+            ));
+        }
+        let rest = endpoint.strip_prefix("http://").unwrap_or("");
+        if rest.is_empty() {
+            return Err(Error::Telemetry(format!(
+                "endpoint {endpoint:?} must start with http:// and name a host"
+            )));
+        }
+        let sample_ratio = self.sample_ratio.unwrap_or(1.0);
+        if !(0.0..=1.0).contains(&sample_ratio) {
+            return Err(Error::Telemetry(format!(
+                "sample_ratio {sample_ratio} must be between 0 and 1"
+            )));
+        }
+        if self.headers.keys().any(|k| k.trim().is_empty()) {
+            return Err(Error::Telemetry("header names must not be empty".into()));
+        }
+        Ok(Some(OtelSettings {
+            endpoint: endpoint.trim_end_matches('/').to_string(),
+            protocol: self.protocol,
+            headers: self.headers.clone(),
+            sample_ratio,
+        }))
+    }
+}
 
 /// Load `path`; a missing file yields `Config::default()`.
 pub fn load(path: &Path) -> Result<Config> {
@@ -149,5 +227,75 @@ mod tests {
             Error::Config { path, .. } => assert_eq!(path, p),
             other => panic!("expected Config error, got {other:?}"),
         }
+    }
+
+    fn otel(text: &str) -> OtelConfig {
+        toml::from_str::<Config>(text).unwrap().otel
+    }
+
+    #[test]
+    fn default_config_parses_with_otel_off() {
+        let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert!(DEFAULT_CONFIG.contains("[otel]"));
+        assert!(DEFAULT_CONFIG.contains("# endpoint = \"http://localhost:4318\""));
+        assert_eq!(c.otel.settings().unwrap(), None);
+    }
+
+    #[test]
+    fn otel_full_section_parses() {
+        let o = otel(
+            "[otel]\nendpoint = \"http://c:4317/\"\nprotocol = \"grpc\"\nheaders = { \"x-api-key\" = \"k\" }\nsample_ratio = 0.25\n",
+        );
+        let s = o.settings().unwrap().unwrap();
+        assert_eq!(s.endpoint, "http://c:4317");
+        assert_eq!(s.protocol, OtelProtocol::Grpc);
+        assert_eq!(s.headers["x-api-key"], "k");
+        assert_eq!(s.sample_ratio, 0.25);
+    }
+
+    #[test]
+    fn otel_blank_endpoint_is_off() {
+        assert_eq!(
+            otel("[otel]\nendpoint = \"  \"\n").settings().unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn otel_defaults_are_http_and_ratio_one() {
+        let s = otel("[otel]\nendpoint = \"http://x:4318\"\n")
+            .settings()
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.protocol, OtelProtocol::HttpProtobuf);
+        assert_eq!(s.sample_ratio, 1.0);
+        assert!(s.headers.is_empty());
+    }
+
+    #[test]
+    fn otel_rejects_bad_values() {
+        let with = |endpoint: &str, ratio: f64| OtelConfig {
+            endpoint: Some(endpoint.into()),
+            sample_ratio: Some(ratio),
+            ..Default::default()
+        };
+        let e = with("https://x", 1.0).settings().unwrap_err();
+        assert!(matches!(e, Error::Telemetry(_)));
+        assert!(e.to_string().contains("collector"));
+        assert!(with("ftp://x", 1.0).settings().is_err());
+        assert!(with("http://x", 1.5).settings().is_err());
+        assert!(with("http://x", -0.1).settings().is_err());
+        assert!(with("http://x", f64::NAN).settings().is_err());
+        let mut o = with("http://x", 1.0);
+        o.headers.insert(" ".into(), "v".into());
+        assert!(o.settings().is_err());
+    }
+
+    #[test]
+    fn otel_unknown_protocol_fails_load() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("config.toml");
+        std::fs::write(&p, "[otel]\nprotocol = \"udp\"\n").unwrap();
+        assert!(matches!(load(&p), Err(Error::Config { .. })));
     }
 }

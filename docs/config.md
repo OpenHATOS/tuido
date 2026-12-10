@@ -46,6 +46,13 @@ version = 1
 [log]
 # level = "info"
 
+# OpenTelemetry export of spans, metrics and logs. Off unless endpoint is set.
+[otel]
+# endpoint = "http://localhost:4318"
+# protocol = "http/protobuf"   # or "grpc" (then usually :4317)
+# headers = { "x-api-key" = "…" }
+# sample_ratio = 1.0
+
 [tui]
 # theme = "default"
 ```
@@ -57,4 +64,42 @@ version = 1
 | `service.upgrade_check_secs` | `tuido-service` | seconds between checks for a newly installed service binary (default 15; 0 turns it off) |
 | `mcp.actor_env` | `tuido-mcp` | env var naming the agent in the activity log |
 | `log.level` | `tuido-service`, `tuido-mcp` | tracing filter (`info` / `warn` defaults); `TUIDO_LOG` env overrides |
+| `otel.endpoint` | all three binaries | OTLP collector URL (plain `http://` only); export is off when unset or blank |
+| `otel.protocol` | all three binaries | `"http/protobuf"` (default, usually port 4318) or `"grpc"` (usually 4317) |
+| `otel.headers` | all three binaries | table of header name to value sent with every export |
+| `otel.sample_ratio` | all three binaries | fraction of traces kept, 0 to 1 (default 1.0) |
 | `tui.theme` | — | reserved |
+
+## Telemetry
+
+With `[otel] endpoint` set, `tuido`, `tuido-mcp` and `tuido-service` send
+spans, metrics and logs to that OTLP collector. With no endpoint nothing is
+exported and nothing connects anywhere. An invalid `[otel]` value (unknown
+protocol, `sample_ratio` outside 0..=1, a non-`http://` endpoint, an empty
+header name) is a startup error: `<binary>: invalid [otel] config: ...`, exit
+1. An unreachable collector is never an error; exports are batched on
+background threads, time out after 2 seconds, and never block a request.
+
+- **Only the config turns it on.** The standard `OTEL_EXPORTER_OTLP_*`,
+  `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES` env vars are not read, so
+  a global setting in your shell does not start exporting.
+- **Plain `http://` only.** `https://` is refused: there is no TLS support.
+  Run a local collector and let it forward over TLS.
+- **Header caveat.** The OpenTelemetry SDK still merges the
+  `OTEL_EXPORTER_OTLP_HEADERS` env var into the configured headers, and reads
+  its batching tuning vars (`OTEL_BSP_*`, `OTEL_METRIC_EXPORT_INTERVAL`).
+- **Never exported:** todo titles, notes, descriptions, URLs, search queries,
+  notes bodies and service error messages. Spans, logs and metrics carry only
+  ids, request types, actors, list keys (project and branch), error codes,
+  counts and durations.
+
+### Seeing it locally
+
+Run any OTLP collector on :4318, for example
+
+```sh
+docker run --rm -p 4317:4317 -p 4318:4318 otel/opentelemetry-collector
+```
+
+(its debug exporter prints what arrives) or Jaeger all-in-one, then set
+`endpoint = "http://localhost:4318"` in `config.toml`.

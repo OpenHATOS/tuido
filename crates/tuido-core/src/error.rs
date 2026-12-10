@@ -18,6 +18,9 @@ pub enum Error {
         #[source]
         source: toml::de::Error,
     },
+    /// An invalid `[otel]` value in `config.toml`.
+    #[error("invalid [otel] config: {0}")]
+    Telemetry(String),
     #[error("cannot determine home directory; set TUIDO_HOME")]
     NoHome,
     /// The service is not running and could not be started.
