@@ -68,13 +68,18 @@ struct Home {
 
 impl Home {
     fn new() -> Home {
+        Home::new_with("")
+    }
+
+    /// `extra_config` is appended to the config (e.g. an `[otel]` table).
+    fn new_with(extra_config: &str) -> Home {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("h");
         std::fs::create_dir_all(&home).unwrap();
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "[service]\npath = {:?}\n",
+                "[service]\npath = {:?}\n{extra_config}",
                 service_bin().display().to_string()
             ),
         )
@@ -119,6 +124,27 @@ impl Home {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+}
+
+impl Home {
+    /// SIGTERM the auto-started service and wait for it to exit (so it
+    /// flushes its telemetry).
+    fn stop_service(&self) {
+        let lock = self.tmp.path().join("h").join("serve.lock");
+        let Ok(pid) = std::fs::read_to_string(lock) else {
+            return;
+        };
+        let pid = pid.trim();
+        if pid.is_empty() {
+            return;
+        }
+        let _ = Command::new("kill").args(["-TERM", pid]).status();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::path::Path::new("/proc").join(pid).exists() {
+            assert!(std::time::Instant::now() < deadline, "service did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }
 
@@ -170,4 +196,63 @@ fn notes_edit_then_print() {
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("notes saved"));
     assert_eq!(h.ok(&["notes"], None), "idea one\n");
+}
+
+fn otel_config(endpoint: &str) -> String {
+    format!("[otel]\nendpoint = \"{endpoint}\"\n")
+}
+
+#[test]
+fn cli_command_and_service_request_share_a_trace() {
+    use tuido_core::telemetry::test_support::FakeCollector;
+    let c = FakeCollector::start();
+    let h = Home::new_with(&otel_config(&c.endpoint()));
+    let out = h.run(&["add", "Cli secret 8e2"], None);
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    h.stop_service();
+
+    let spans = c.spans();
+    let cmd = spans
+        .iter()
+        .find(|s| s.name == "tuido add" && s.service == "tuido")
+        .unwrap_or_else(|| panic!("{spans:?}"));
+    let svc = spans
+        .iter()
+        .find(|s| s.name == "AddTodo" && s.service == "tuido-service")
+        .unwrap_or_else(|| panic!("{spans:?}"));
+    assert_eq!(svc.trace_id, cmd.trace_id);
+    assert!(
+        spans.iter().any(|s| s.service == "tuido"
+            && s.trace_id == cmd.trace_id
+            && s.span_id == svc.parent_span_id),
+        "{spans:?}"
+    );
+    assert!(
+        cmd.attributes
+            .iter()
+            .any(|(k, v)| k == "command" && v == "add"),
+        "{cmd:?}"
+    );
+    assert!(!c.any_body_contains("Cli secret 8e2"));
+}
+
+#[test]
+fn cli_with_stalled_collector_is_silent_and_quick() {
+    use tuido_core::telemetry::test_support::FakeCollector;
+    let c = FakeCollector::stalled();
+    let h = Home::new_with(&otel_config(&c.endpoint()));
+    let start = std::time::Instant::now();
+    let out = h.run(&["ls"], None);
+    assert!(out.status.success());
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }

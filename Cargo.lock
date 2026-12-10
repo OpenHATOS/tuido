@@ -2959,6 +2959,7 @@ dependencies = [
  "ratatui",
  "tempfile",
  "tokio",
+ "tracing",
  "tuido-core",
 ]
 

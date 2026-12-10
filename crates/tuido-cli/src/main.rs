@@ -9,6 +9,8 @@ use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use tracing::Instrument as _;
+use tuido_core::telemetry::{self, LocalLog};
 use tuido_core::{config, context, paths};
 
 fn main() -> ExitCode {
@@ -31,6 +33,8 @@ fn run() -> Result<()> {
     if let Some(b) = cli.branch {
         key.branch = Some(b);
     }
+    // Outside any runtime; declared before `rt`, so it drops after it.
+    let _telemetry = telemetry::init(&config, "tuido", LocalLog::Off)?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         match cli.command {
@@ -41,7 +45,21 @@ fn run() -> Result<()> {
                 };
                 tui::run(paths, config, key, restore).await
             }
-            Some(cmd) => commands::run(cmd, &paths, &config, key).await,
+            Some(cmd) => {
+                let name = commands::command_name(&cmd);
+                let span = tracing::info_span!(
+                    "command",
+                    otel.name = %format!("tuido {name}"),
+                    command = name,
+                    outcome = tracing::field::Empty,
+                );
+                let result = commands::run(cmd, &paths, &config, key)
+                    .instrument(span.clone())
+                    .await;
+                // Never the error text: it can name a todo.
+                span.record("outcome", if result.is_ok() { "ok" } else { "error" });
+                result
+            }
         }
     })
 }

@@ -471,6 +471,8 @@ fn reexec(exe: &std::io::Result<PathBuf>, args: &[OsString], app: &App) -> std::
     if let Err(e) = check_exec_format(exe) {
         return e;
     }
+    // Last chance to export: exec discards the SDK's batches.
+    tuido_core::telemetry::flush();
     Command::new(exe)
         .args(restart_args(args, selected.as_deref()))
         .exec()
@@ -625,7 +627,26 @@ async fn send_snapshot(
     Ok(())
 }
 
+/// Run `action` inside a `tui_action` span, so the service request shares its trace.
 async fn perform(
+    paths: &Paths,
+    config: &Config,
+    key: ListKey,
+    action: Action,
+) -> tuido_core::Result<Option<Msg>> {
+    use tracing::Instrument as _;
+    let name = action.name();
+    let span = tracing::info_span!(
+        "tui_action",
+        otel.name = %format!("tui {name}"),
+        action = name,
+    );
+    perform_inner(paths, config, key, action)
+        .instrument(span)
+        .await
+}
+
+async fn perform_inner(
     paths: &Paths,
     config: &Config,
     key: ListKey,

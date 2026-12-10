@@ -15,6 +15,24 @@ use crate::cli::{Command, NotesCommand};
 /// Actor recorded for changes made from the CLI and TUI.
 pub const USER: &str = "user";
 
+/// The clap subcommand name, for the command span.
+pub fn command_name(c: &Command) -> &'static str {
+    match c {
+        Command::Init => "init",
+        Command::Add { .. } => "add",
+        Command::Block { .. } => "block",
+        Command::Unblock { .. } => "unblock",
+        Command::Show { .. } => "show",
+        Command::Describe { .. } => "describe",
+        Command::Search { .. } => "search",
+        Command::Ls => "ls",
+        Command::Done { .. } => "done",
+        Command::Rm { .. } => "rm",
+        Command::MoveList { .. } => "move-list",
+        Command::Notes { .. } => "notes",
+    }
+}
+
 /// Run a subcommand against `key`'s list.
 pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey) -> Result<()> {
     if let Command::Init = command {
@@ -368,6 +386,31 @@ pub fn render_hits(hits: &[SearchHit], current: &ListKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_names() {
+        let add = Command::Add {
+            title: "t".into(),
+            parent: None,
+            blocks: None,
+            url: None,
+            description: None,
+        };
+        assert_eq!(command_name(&add), "add");
+        assert_eq!(command_name(&Command::Ls), "ls");
+        let mv = Command::MoveList {
+            from: "a".into(),
+            to: "b".into(),
+        };
+        assert_eq!(command_name(&mv), "move-list");
+        let search = Command::Search {
+            words: vec![],
+            all: false,
+            done: false,
+        };
+        assert_eq!(command_name(&search), "search");
+    }
+
     use chrono::Utc;
     use tuido_core::model::{Status, Todo};
     use tuido_core::protocol::SearchHit;

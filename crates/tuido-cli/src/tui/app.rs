@@ -114,6 +114,27 @@ pub enum Action {
     },
 }
 
+impl Action {
+    /// A short stable name, for the `tui_action` span.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Action::Quit => "quit",
+            Action::Add { .. } => "add",
+            Action::SetStatus { .. } => "status",
+            Action::Rename { .. } => "rename",
+            Action::Delete { .. } => "delete",
+            Action::AddBlocker { .. } => "add_blocker",
+            Action::SetUrl { .. } => "set_url",
+            Action::OpenUrl { .. } => "open_url",
+            Action::EditDescription { .. } => "edit_description",
+            Action::Restart => "restart",
+            Action::Search { .. } => "search",
+            Action::OpenOther { .. } => "open_other",
+            Action::SaveNotes { .. } => "save_notes",
+        }
+    }
+}
+
 /// What a mouse click can land on; `ui::render` records one per clickable area.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -1096,6 +1117,26 @@ mod tests {
     use super::*;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use tuido_core::model::Status;
+
+    #[test]
+    fn action_names() {
+        let add = Action::Add {
+            parent_id: None,
+            title: "t".into(),
+        };
+        assert_eq!(add.name(), "add");
+        let st = Action::SetStatus {
+            id: "i".into(),
+            status: Status::Done,
+        };
+        assert_eq!(st.name(), "status");
+        let b = Action::AddBlocker {
+            blocks: "i".into(),
+            parent_id: None,
+            title: "t".into(),
+        };
+        assert_eq!(b.name(), "add_blocker");
+    }
 
     fn press(app: &mut App, code: KeyCode) -> Option<Action> {
         app.on_key(KeyEvent::new(code, KeyModifiers::NONE))

@@ -191,3 +191,7 @@ running the old version and the footer shows `restart failed: <error>`.
 hc run --bg --name todo --cwd "$PWD" tuido   # keep it running
 hc attach todo                               # Ctrl+\ detaches
 ```
+
+### Telemetry
+
+With `[otel]` on, each command or TUI action is a span (`tuido <command>`, `tui <action>`) that the service's request span joins; see [config.md](config.md). Nothing is printed to the terminal.
