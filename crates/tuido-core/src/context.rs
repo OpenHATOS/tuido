@@ -87,6 +87,10 @@ impl ListKey {
             .rev()
             .take(2)
             .collect();
+        if parts.is_empty() {
+            // `/` or `/.git`: no name to show, so show the path.
+            return self.project.clone();
+        }
         parts.into_iter().rev().collect::<Vec<_>>().join("/")
     }
 }
@@ -255,5 +259,7 @@ mod tests {
         assert_eq!(key("/r/.git").display_name(), "r");
         assert_eq!(key("/r").display_name(), "r");
         assert_eq!(key("/a/r/.git").display_name(), "a/r");
+        assert_eq!(key("/").display_name(), "/");
+        assert_eq!(key("/.git").display_name(), "/.git");
     }
 }

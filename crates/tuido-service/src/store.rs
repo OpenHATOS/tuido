@@ -1598,6 +1598,56 @@ mod tests {
     }
 
     #[test]
+    fn note_and_description_edits_reindex_and_list_moves_keep_search_working() {
+        let (_t, mut s) = store();
+        let a = add_with(
+            &mut s,
+            NewTodo {
+                title: "plain",
+                ..NewTodo::default()
+            },
+        )
+        .unwrap();
+        let caller = Caller {
+            actor: "u",
+            agent: None,
+        };
+        let hits = |q: &str, s: &Store, k: &str| s.search(&key(k), q, false, true, 10).unwrap();
+        s.update_todo(
+            &key("main"),
+            &a.id,
+            TodoChanges {
+                note: Some("zebra stripes"),
+                description: Some("giraffe necks"),
+                ..Default::default()
+            },
+            caller,
+        )
+        .unwrap();
+        assert_eq!(hits("zebra", &s, "main").len(), 1);
+        assert_eq!(hits("giraffe", &s, "main").len(), 1);
+        s.update_todo(
+            &key("main"),
+            &a.id,
+            TodoChanges {
+                note: Some("lion"),
+                description: Some("tiger"),
+                ..Default::default()
+            },
+            caller,
+        )
+        .unwrap();
+        assert!(hits("zebra", &s, "main").is_empty());
+        assert!(hits("giraffe", &s, "main").is_empty());
+        assert_eq!(hits("lion", &s, "main").len(), 1);
+        assert_eq!(hits("tiger", &s, "main").len(), 1);
+        s.move_list(&key("main"), &key("renamed"), "u").unwrap();
+        assert!(hits("lion", &s, "main").is_empty());
+        assert_eq!(hits("lion", &s, "renamed").len(), 1);
+        assert_eq!(hits("plain", &s, "renamed").len(), 1);
+    }
+
+    #[test]
     fn url_and_description_round_trip_and_clear() {
         let (_t, mut s) = store();
         let url = "https://github.com/o/r/issues/1";

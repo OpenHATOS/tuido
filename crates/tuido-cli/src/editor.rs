@@ -62,6 +62,10 @@ pub fn keep_unsaved(text: &str) -> Result<std::path::PathBuf> {
 /// `err` followed by where `text`, which the failed save would have kept,
 /// now lives.
 pub fn unsaved_message(err: &dyn std::fmt::Display, text: &str) -> String {
+    // A failed clear has nothing to keep.
+    if text.is_empty() {
+        return err.to_string();
+    }
     match keep_unsaved(text) {
         Ok(path) => format!("{err}; your text is saved in {}", path.display()),
         Err(k) => format!("{err}; and the text could not be kept: {k}"),
@@ -71,6 +75,12 @@ pub fn unsaved_message(err: &dyn std::fmt::Display, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_clear_keeps_no_file() {
+        assert_eq!(unsaved_message(&"offline", ""), "offline");
+        assert!(unsaved_message(&"offline", "x").contains("your text is saved in "));
+    }
 
     #[test]
     fn unsaved_text_is_kept_in_a_private_file() {

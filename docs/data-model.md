@@ -85,8 +85,12 @@ Migration 0002 turned every stored `blocked` into `pending`, keeping notes.
 step by triggers. It's a self-contained FTS table keyed by an unindexed `id`
 column, not an external-content index: `todos` has a TEXT primary key, so its
 implicit rowid can change on `VACUUM`, which would silently break an index
-keyed on it. The update trigger fires only when one of the four indexed
-values actually changes, so a status change or a reorder leaves the index alone.
+keyed on it. The cost: the triggers find a row's entry with
+`DELETE FROM todos_fts WHERE id = old.id`, which scans the FTS table once, so
+an edit to the title, note, description or url, and every delete, costs a scan
+of the index (fine at todo-list sizes). The update trigger fires only when one
+of the four indexed values actually changes, so a status change or a reorder
+doesn't scan at all.
 
 Queries are words, not FTS syntax: each word matches as a prefix (`secr`
 finds `secret`), all words are required, and quotes, `*`, `AND`/`OR`/`NEAR`

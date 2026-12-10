@@ -963,6 +963,8 @@ fn open_url(url: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn pausing_input_waits_for_the_read_in_flight_and_stops_later_ones() {
         let gate = Arc::new(InputGate::default());
@@ -997,8 +999,6 @@ mod tests {
         reader.join().unwrap();
         assert!(reads.load(Ordering::SeqCst) > 1, "reads resume");
     }
-
-    use super::*;
 
     #[test]
     fn restart_args_replaces_old_flags() {
