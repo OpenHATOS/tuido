@@ -64,15 +64,15 @@ effective one.
 - Setting `status: blocked` is refused (`invalid`): add a blocker todo
   instead. When an agent gets stuck it creates a todo saying what would
   unblock it, with `blocks` set to the stuck todo.
-- Setting `in_progress` or `done` on a blocked todo is refused (`invalid`,
-  naming the blockers). `pending` is always allowed.
+- Setting `in_progress` or `done` on a blocked todo is refused (`invalid`:
+  `blocked by: "A", "B"; finish or remove those first`). `pending` is always allowed.
 - A todo already `in_progress` that gains a blocker shows as blocked and
   returns to in progress when unblocked. Reopening a done blocker blocks its
   dependents again.
 
 Link rules: both todos must be in the same list (`not_found` otherwise); no
 self-links and no loops (A waits on B waits on A), both `invalid`; adding a
-blocker to a done todo is `invalid` ("reopen it first"); adding an existing
+blocker to a done todo is `invalid` ("set it back to pending first"); adding an existing
 link is a no-op. Links ignore the tree: a todo may wait on its parent or
 child. Deleting a todo deletes its links, which can unblock its dependents.
 

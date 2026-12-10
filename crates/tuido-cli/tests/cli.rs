@@ -174,7 +174,7 @@ fn block_search_describe_end_to_end() {
     assert!(ls.contains("waiting on: Get secret"), "{ls}");
     let done = h.run(&["done", &oauth], None);
     assert!(!done.status.success());
-    assert!(String::from_utf8_lossy(&done.stderr).contains("waiting on"));
+    assert!(String::from_utf8_lossy(&done.stderr).contains("blocked by:"));
     h.ok(&["describe", &secret], Some("rotate keys"));
     let found = h.ok(&["search", "rotate"], None);
     assert!(found.contains("Get secret"), "{found}");

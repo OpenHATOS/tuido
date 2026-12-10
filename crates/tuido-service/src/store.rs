@@ -302,7 +302,7 @@ impl Store {
                 .map(|b| get_todo(&self.conn, &list.id, b).map(|t| format!("\"{}\"", t.title)))
                 .collect::<Result<Vec<_>>>()?;
             return Err(ServiceError::Invalid(format!(
-                "waiting on: {}",
+                "blocked by: {}; finish or remove those first",
                 titles.join(", ")
             )));
         }
@@ -793,7 +793,7 @@ fn link(conn: &Connection, list_id: &str, id: &str, blocker_id: &str, actor: &st
     }
     if blocked.status == Status::Done {
         return Err(ServiceError::Invalid(format!(
-            "\"{}\" is done; reopen it first",
+            "\"{}\" is done and can't wait on anything; set it back to pending first",
             blocked.title
         )));
     }
@@ -1787,7 +1787,8 @@ mod tests {
         for st in [Status::InProgress, Status::Done] {
             let r = set_status(&mut s, &a.id, st);
             assert!(
-                matches!(&r, Err(ServiceError::Invalid(m)) if m.contains("Get secret")),
+                matches!(&r, Err(ServiceError::Invalid(m))
+                    if m == "blocked by: \"Get secret\"; finish or remove those first"),
                 "{r:?}"
             );
         }
@@ -1846,7 +1847,8 @@ mod tests {
         set_status(&mut s, &d.id, Status::Done).unwrap();
         assert!(matches!(
             s.add_link(&k, &d.id, &c.id, "x"),
-            Err(ServiceError::Invalid(m)) if m.contains("reopen")
+            Err(ServiceError::Invalid(m))
+                if m == "\"D\" is done and can't wait on anything; set it back to pending first"
         ));
         // blocker in another list
         let other = s

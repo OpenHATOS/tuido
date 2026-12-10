@@ -47,7 +47,7 @@ what went wrong. The MCP session itself never fails.
 Statuses shown are effective: `pending`, `in_progress`, `done`, or `blocked`
 (waiting on an open blocker). `update_todo` accepts only `pending`,
 `in_progress` and `done`; starting or finishing a blocked todo is an error
-naming its blockers. Write tools return the same compact form as
+(`blocked by: <titles>; finish or remove those first`). Write tools return the same compact form as
 `list_todos`, not the full stored row.
 
 Every todo id argument (`id`, `parent_id`, `blocks`, `blocker_id`) accepts the

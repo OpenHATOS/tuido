@@ -703,7 +703,7 @@ impl TuidoMcp {
     }
 
     #[tool(
-        description = "Change a todo's title, note, description, url or status. Mark in_progress when starting and done when finished. You can't set blocked; add a blocker instead."
+        description = "Change a todo's title, note, description, url or status. Mark in_progress when starting and done when finished. You can't set blocked; add a blocker instead. Starting or finishing a todo that has open blockers fails with `blocked by: <titles>; finish or remove those first`."
     )]
     async fn update_todo(
         &self,
@@ -778,7 +778,7 @@ impl TuidoMcp {
     }
 
     #[tool(
-        description = "Make todo id wait on blocker_id (same list). Blocked status comes only from these links. Refused if it would create a loop or id is done."
+        description = "Make todo id wait on blocker_id (same list). Blocked status comes only from these links. Refused if it would create a loop or id is done (set it back to pending first)."
     )]
     async fn add_blocker(
         &self,
