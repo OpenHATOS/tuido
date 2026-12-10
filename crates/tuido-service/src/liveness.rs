@@ -149,6 +149,9 @@ pub async fn gc_loop(state: Arc<State>, tick: Duration, timeout: Duration) {
         }
         // After gc_once: the store lock is released.
         crate::watcher::notify_grants(&state, grants);
+        if let Some(herdr) = state.herdr.clone() {
+            crate::watcher::recheck_nudged(&state, &*herdr, now).await;
+        }
     }
 }
 
@@ -195,9 +198,11 @@ fn gc_once(
         tracing::warn!("agent gc: {e}");
     }
     let mut released = Released::default();
+    let mut gone = Vec::new();
     for (id, reason) in &plan.gone {
         match store.mark_gone(id, reason, now) {
             Ok(rel) => {
+                gone.push(id.as_str());
                 tracing::info!(
                     agent = %id,
                     reason,
@@ -218,10 +223,11 @@ fn gc_once(
             Err(e) => tracing::warn!(agent = %id, "agent gc: {e}"),
         }
     }
-    // A grant to an agent released later in this tick went on down the queue.
+    // A grant to an agent released later in this tick went on down the
+    // queue. One whose mark_gone failed still holds its grant: keep it.
     released
         .grants
-        .retain(|g| !plan.gone.iter().any(|(id, _)| *id == g.holder));
+        .retain(|g| !gone.contains(&g.holder.as_str()));
     let (evs, grants) = released_events(&store, released);
     events.extend(evs);
     if last_prune.is_none_or(|p| now - p >= PRUNE_EVERY) {

@@ -34,7 +34,8 @@
   draft). One send per idle transition: before sending, the agent's
   `hc_state` becomes `nudged` (shown as working); an idle reading then only
   counts as a new idle transition after hc has reported it non-idle, or 15 s
-  after the send. `hc` failures (missing binary,
+  after the send. Since hc may report nothing more, each GC tick re-checks
+  (`hc get`) agents still `nudged` past those 15 s. `hc` failures (missing binary,
   non-zero exit, bad JSON) are logged at `warn`, treated as "no
   information", and never release an agent on their own. The child is
   killed when the watcher stops.

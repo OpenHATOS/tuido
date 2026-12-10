@@ -144,6 +144,36 @@ pub(crate) fn on_terminal(
     }
 }
 
+/// Re-check, with `hc get`, every live agent still marked `nudged` longer
+/// than the grace: hc may never report again (no event after the typed line),
+/// and the mark would otherwise keep nudges from being typed for good. The
+/// answer is applied as any other reading; an idle one is a transition and
+/// its pending nudges are tried. Called from the GC tick, without the lock.
+pub(crate) async fn recheck_nudged(state: &Arc<State>, herdr: &dyn Herdr, now: DateTime<Utc>) {
+    let stale = with_store(state, "stale_nudged", |s| {
+        let mut out = Vec::new();
+        for a in s.live_agents()? {
+            if a.hc_state.as_deref() != Some(NUDGED) {
+                continue;
+            }
+            let Some(t) = a.hc_terminal else { continue };
+            if s.idle_since(&a.id)?
+                .is_none_or(|sent| now - sent >= NUDGE_GRACE)
+            {
+                out.push((a.id, t));
+            }
+        }
+        Ok(out)
+    })
+    .unwrap_or_default();
+    for (id, terminal) in stale {
+        let got = herdr.get(&terminal).await;
+        if on_terminal(state, &id, got, now) {
+            try_nudge_at(state, herdr, &id, now).await;
+        }
+    }
+}
+
 /// Store a live terminal's facts for `agent_id` (tell subscribers when they
 /// changed). True when the agent just turned idle; `idle_since` is then `now`.
 pub(crate) fn record(
@@ -768,6 +798,33 @@ mod tests {
         assert!(on_terminal(&state, "a1", Ok(Some(i())), t0() + secs(15)));
         assert_eq!(hc_state(&state, "a1").as_deref(), Some("idle"));
         assert_eq!(idle_since(&state, "a1"), Some(t0() + secs(15)));
+    }
+
+    #[tokio::test]
+    async fn gc_recheck_ends_a_stale_nudged_mark() {
+        // hc never reports again after the send: the GC re-checks with
+        // `hc get` once the grace has passed.
+        let (_t, fake, state) = setup();
+        sent_once(&state, &fake).await;
+        recheck_nudged(&state, &*fake, t0() + secs(10)).await;
+        assert_eq!(hc_state(&state, "a1").as_deref(), Some("nudged"));
+        assert_eq!(fake.sends().len(), 1);
+        recheck_nudged(&state, &*fake, t0() + secs(16)).await;
+        // Idle again: the waiting nudge is typed, and the mark is set anew.
+        assert_eq!(fake.sends().len(), 2, "{:?}", fake.sends());
+        assert_eq!(fake.sends()[1].1, "tuido: second");
+        assert_eq!(idle_since(&state, "a1"), Some(t0() + secs(16)));
+        assert_eq!(pending(&state, "a1"), 0);
+    }
+
+    #[tokio::test]
+    async fn gc_recheck_leaves_working_agents_alone() {
+        let (_t, fake, state) = setup();
+        sent_once(&state, &fake).await;
+        fake.set("t1", Some(info("t1", "live", Some("working"))));
+        recheck_nudged(&state, &*fake, t0() + secs(16)).await;
+        assert_eq!(hc_state(&state, "a1").as_deref(), Some("working"));
+        assert_eq!(fake.sends().len(), 1);
     }
 
     #[tokio::test]
