@@ -15,7 +15,7 @@ rusqlite = { workspace = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync", "net", "io-util", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "signal", "sync", "net", "io-util", "macros", "time", "process"] }
 tracing = { workspace = true }
 tuido-core = { workspace = true }
 

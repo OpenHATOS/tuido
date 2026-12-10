@@ -18,6 +18,7 @@ use tuido_core::protocol::{
 };
 
 use crate::ServiceError;
+use crate::herdr::Herdr;
 use crate::metrics::Metrics;
 use crate::store::{Caller, NewTodo, Notes, Store, TodoChanges};
 use crate::upgrade;
@@ -88,10 +89,6 @@ pub enum Stop {
 
 /// How long subscriber tasks get to write `Restarting` before `serve` returns.
 const RESTART_NOTICE: Duration = Duration::from_millis(200);
-
-/// Terminal-multiplexer knowledge (herdr's `hc`). The implementation arrives
-/// with the nudge work; `serve` only carries it.
-pub trait Herdr: Send + Sync {}
 
 /// What `serve` runs besides accepting connections.
 #[derive(Clone)]

@@ -5,6 +5,7 @@ use rusqlite::{OptionalExtension, Row, params};
 use tuido_core::model::{Agent, ListKey, Todo, new_id};
 
 use crate::ServiceError;
+use crate::herdr::TerminalInfo;
 use crate::store::{Caller, Store, find_list, get_todo, hydrate, log, log_at, require_list};
 
 type Result<T> = std::result::Result<T, ServiceError>;
@@ -22,15 +23,6 @@ pub struct AgentReg<'a> {
     pub host_start: Option<&'a str>,
     pub hc_terminal: Option<&'a str>,
     pub idea_batch: Option<&'a str>,
-}
-
-/// Terminal facts learned from `hc`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TerminalInfo {
-    pub space: Option<String>,
-    pub tab: Option<String>,
-    pub where_: Option<String>,
-    pub state: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,7 +215,7 @@ impl Store {
     pub fn set_agent_hc(&mut self, id: &str, info: &TerminalInfo) -> Result<()> {
         self.conn.execute(
             "UPDATE agents SET hc_space = ?, hc_tab = ?, hc_where = ?, hc_state = ? WHERE id = ?",
-            params![info.space, info.tab, info.where_, info.state, id],
+            params![info.space, info.tab, info.r#where, info.stored_state(), id],
         )?;
         Ok(())
     }
@@ -775,10 +767,12 @@ mod tests {
         s.set_agent_hc(
             "a1",
             &TerminalInfo {
+                address: "t1".into(),
+                state: "live".into(),
+                status: Some("idle".into()),
                 space: Some("sp".into()),
                 tab: Some("tb".into()),
-                where_: Some("sp/tb".into()),
-                state: Some("idle".into()),
+                r#where: Some("sp/tb".into()),
             },
         )
         .unwrap();
