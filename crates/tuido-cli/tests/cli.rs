@@ -256,3 +256,93 @@ fn cli_with_stalled_collector_is_silent_and_quick() {
     );
     assert!(start.elapsed() < std::time::Duration::from_secs(10));
 }
+
+/// The list key the CLI resolves for a process run in `h`'s temp dir.
+fn cli_key(h: &Home) -> tuido_core::model::ListKey {
+    tuido_core::context::resolve(h.tmp.path())
+}
+
+fn register(h: &Home, agent_id: &str, terminal: Option<&str>) {
+    use tuido_core::client::ServiceClient;
+    use tuido_core::protocol::Request;
+    let paths = tuido_core::paths::Paths::from_home(h.tmp.path().join("h"));
+    let key = cli_key(h);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut c = ServiceClient::connect(&paths).await.unwrap();
+        c.call_as(
+            "agent:test",
+            Some(agent_id),
+            Request::RegisterAgent {
+                agent_id: agent_id.into(),
+                key,
+                pid: std::process::id(),
+                host_pid: std::process::id(),
+                hc_terminal: terminal.map(Into::into),
+                idea_batch: None,
+            },
+        )
+        .await
+        .unwrap();
+    });
+}
+
+#[test]
+fn agents_lists_none_then_one() {
+    let h = Home::new();
+    assert_eq!(h.ok(&["agents"], None).trim(), "no agents");
+    register(&h, "agent-one", None);
+    let out = h.ok(&["agents"], None);
+    assert!(out.contains("agent:test"), "{out}");
+    assert!(out.contains("seen "), "{out}");
+    assert!(out.contains(" ago"), "{out}");
+}
+
+#[test]
+fn unclaim_by_short_id() {
+    use tuido_core::client::ServiceClient;
+    use tuido_core::protocol::{Request, Response};
+    let h = Home::new();
+    let id = added_id(&h.ok(&["add", "Claimed thing"], None));
+    register(&h, "agent-one", None);
+    let paths = tuido_core::paths::Paths::from_home(h.tmp.path().join("h"));
+    let key = cli_key(&h);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut c = ServiceClient::connect(&paths).await.unwrap();
+        let list = match c
+            .call("user", Request::GetList { key: key.clone() })
+            .await
+            .unwrap()
+        {
+            Response::List { todos, .. } => todos,
+            other => panic!("{other:?}"),
+        };
+        let full = list
+            .iter()
+            .find(|t| t.id.ends_with(&id))
+            .unwrap()
+            .id
+            .clone();
+        c.call_as(
+            "agent:test",
+            Some("agent-one"),
+            Request::UpdateTodo {
+                key,
+                id: full,
+                title: None,
+                note: None,
+                status: Some(tuido_core::model::Status::InProgress),
+                url: None,
+                description: None,
+            },
+        )
+        .await
+        .unwrap();
+    });
+    let ls = h.ok(&["ls"], None);
+    assert!(ls.contains("⚑ agent:test"), "{ls}");
+    let out = h.ok(&["unclaim", &id], None);
+    assert!(out.contains("unclaimed"), "{out}");
+    assert!(!h.ok(&["ls"], None).contains('⚑'));
+}

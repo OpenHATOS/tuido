@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use tuido_core::model::{Activity, ListKey, Status, Todo, dependents};
+use tuido_core::model::{Activity, Agent, ListKey, Status, Todo, dependents};
 use tuido_core::protocol::SearchHit;
 use tuido_core::tree::{TodoNode, build_tree, flatten};
 
@@ -55,6 +55,11 @@ pub enum Mode {
     ConfirmDelete {
         id: String,
         title: String,
+    },
+    /// `Unclaim from <label>? y/n`
+    ConfirmUnclaim {
+        id: String,
+        label: String,
     },
 }
 
@@ -112,6 +117,8 @@ pub enum Action {
     SaveNotes {
         body: String,
     },
+    /// Release the claim on this todo.
+    Unclaim(String),
 }
 
 impl Action {
@@ -131,6 +138,7 @@ impl Action {
             Action::Search { .. } => "search",
             Action::OpenOther { .. } => "open_other",
             Action::SaveNotes { .. } => "save_notes",
+            Action::Unclaim(_) => "unclaim",
         }
     }
 }
@@ -271,6 +279,8 @@ pub struct App {
     /// The main view's tab.
     pub tab: Tab,
     pub notes: Notes,
+    /// Live agents of this list, for the header strip.
+    pub agents: Vec<Agent>,
     /// Set after a failed save on quit: the next quit skips the save.
     pub quit_anyway: bool,
     /// Clickable areas, refilled by `ui::render` every frame.
@@ -312,6 +322,7 @@ impl App {
             search_seq: 0,
             tab: Tab::Todos,
             notes: Notes::new(),
+            agents: Vec::new(),
             quit_anyway: false,
             hits: HitMap::default(),
             last_click: None,
@@ -322,6 +333,7 @@ impl App {
     /// with text, the Notes editor out of normal mode, or a typed search query.
     fn typing(&self) -> bool {
         matches!(&self.mode, Mode::Input { buffer, .. } if !buffer.is_empty())
+            || matches!(self.mode, Mode::ConfirmUnclaim { .. })
             || self.notes.editing()
             || self.search_query_typed()
     }
@@ -354,7 +366,7 @@ impl App {
     pub fn take_due_restart(&mut self) -> bool {
         if self.restart_pending
             && !self.restart_held
-            && !matches!(self.mode, Mode::Input { .. })
+            && !matches!(self.mode, Mode::Input { .. } | Mode::ConfirmUnclaim { .. })
             && !self.notes.editing()
             && !self.search_query_typed()
         {
@@ -363,6 +375,10 @@ impl App {
         } else {
             false
         }
+    }
+
+    pub fn set_agents(&mut self, agents: Vec<Agent>) {
+        self.agents = agents;
     }
 
     /// Select this todo when it first appears in a snapshot.
@@ -472,6 +488,10 @@ impl App {
             },
             Mode::ConfirmDelete { id, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::Delete { id }),
+                _ => None,
+            },
+            Mode::ConfirmUnclaim { id, .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::Unclaim(id)),
                 _ => None,
             },
         }
@@ -820,6 +840,13 @@ impl App {
                     buffer: String::new(),
                 };
             }
+            KeyCode::Char('C') => {
+                if let Some(t) = sel
+                    && let Some(label) = t.claimed_by
+                {
+                    self.mode = Mode::ConfirmUnclaim { id: t.id, label };
+                }
+            }
             KeyCode::Char('d') => {
                 if let Some(t) = sel {
                     self.mode = Mode::ConfirmDelete {
@@ -1076,6 +1103,29 @@ pub(crate) mod fixtures {
         }
     }
 
+    pub fn agent(
+        actor: &str,
+        hc_where: Option<&str>,
+        state: Option<&str>,
+    ) -> tuido_core::model::Agent {
+        tuido_core::model::Agent {
+            id: format!("id-{actor}"),
+            actor: actor.into(),
+            key: key(),
+            pid: 1,
+            host_pid: 2,
+            hc_terminal: None,
+            hc_space: None,
+            hc_tab: None,
+            hc_where: hc_where.map(Into::into),
+            hc_state: state.map(Into::into),
+            registered_at: Utc::now(),
+            last_seen: Utc::now(),
+            gone_at: None,
+            idea_batch: None,
+        }
+    }
+
     pub fn key() -> ListKey {
         ListKey {
             project: "/home/u/projects/hatos/tuido/.git".into(),
@@ -1290,6 +1340,42 @@ mod tests {
             press(&mut app, KeyCode::Char('y')),
             Some(Action::Delete { id: "p".into() })
         );
+    }
+
+    fn claimed() -> App {
+        let mut app = App::new(&key());
+        let (mut t, a) = sample();
+        t[0].claimed_by = Some("work/api".into());
+        app.set_snapshot(t, a);
+        app
+    }
+
+    #[test]
+    fn c_on_claimed_asks_then_unclaims() {
+        let mut app = claimed();
+        assert!(press(&mut app, KeyCode::Char('C')).is_none());
+        assert!(matches!(&app.mode, Mode::ConfirmUnclaim { label, .. } if label == "work/api"));
+        // A prompt counts as typing: a restart waits until it closes.
+        assert_eq!(app.restart_requested(), None);
+        assert!(app.restart_pending);
+        assert!(!app.take_due_restart());
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Some(Action::Unclaim("p".into()))
+        );
+        assert!(app.take_due_restart());
+        // Anything else cancels.
+        press(&mut app, KeyCode::Char('C'));
+        assert!(press(&mut app, KeyCode::Char('n')).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(Action::Unclaim("p".into()).name(), "unclaim");
+    }
+
+    #[test]
+    fn c_on_unclaimed_does_nothing() {
+        let mut app = loaded();
+        assert!(press(&mut app, KeyCode::Char('C')).is_none());
+        assert_eq!(app.mode, Mode::Normal);
     }
 
     #[test]

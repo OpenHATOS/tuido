@@ -36,12 +36,30 @@ what went wrong. The MCP session itself never fails.
 | `delete_todo` | `id, branch?, actor?` | `{"deleted":"<id>"}` (children too) |
 | `get_activity` | `limit?, branch?` | `{"activity":[{actor,action,summary,at,…}]}`, newest first |
 | `get_notes` | `branch?` | `{"body":"…","updated_at":"<rfc3339> or null"}`; the user's notes for the list (read-only for agents) |
+| `list_agents` | `all?` | `[{agent,actor,state,you}]`: agents working in this list. `agent` is where it runs (`hc_where`, else the terminal, else the actor), `state` the hc state if known, `you` true for this session; gone agents only with `all: true` |
 
 Statuses shown are effective: `pending`, `in_progress`, `done`, or `blocked`
 (waiting on an open blocker). `update_todo` accepts only `pending`,
 `in_progress` and `done`; starting or finishing a blocked todo is an error
 naming its blockers. Write tools return the same compact form as
 `list_todos`, not the full stored row.
+
+## Claims and notices
+
+Setting a todo `in_progress` **claims** it for the calling agent (one MCP
+process is one agent; built-in subagents of a session share it). While
+claimed, other agents' writes to that todo, including moving or deleting it
+or an ancestor, fail with a `conflict` error naming the todo and its claimer.
+The claim ends when the agent sets the todo to `pending` or `done`, when the
+agent goes gone (host exited, deregistered, or no heartbeat for 300 s), or when
+the user changes it from the CLI/TUI (`tuido unclaim`, `C`). Compact todos
+carry `claimed_by` while claimed.
+
+**Footer.** Every successful reply may end with a final text block of lines
+beginning `tuido: `: notices for this agent (claims released, a message from
+the user, list-wide nudges, joined with ` · `). They are delivered once, are
+also typed into an idle agent's terminal when `hc` is available, and an error
+reply carries none (they stay pending until the next success).
 
 ## Intended use
 
@@ -56,7 +74,10 @@ The server sends these instructions to the agent at initialization:
 > `description` and keep `note` to one line. Use `search_todos` before adding
 > a todo that may already exist. Read `get_notes` when you start; the user
 > leaves ideas there. Turn one into a todo when you act on it; don't expect
-> to edit notes.
+> to edit notes. Starting a todo (`in_progress`) claims it for you until you
+> finish it or set it back to `pending`; other agents can't change a todo
+> you've claimed. Lines starting `tuido:` at the end of a reply are notices
+> for you.
 
 ## Attribution
 

@@ -2,8 +2,8 @@
 
 Types: `crates/tuido-core/src/model.rs`. Schema:
 `crates/tuido-service/migrations/` (`0001_init.sql`, then
-`0002_links_url_description_search.sql`; the database is at schema version
-2).
+`0002_links_url_description_search.sql`, `0003_notes.sql`,
+`0004_agents_claims.sql`; the database is at schema version 4).
 
 ## List keys
 
@@ -102,6 +102,30 @@ row has empty notes. `SetNotes` replaces the whole body and creates the list
 if needed; `MoveList` keeps the notes with the list. Agents don't write
 notes. Edits log action `notes`, summary `notes updated`, but only once per
 five minutes per actor per list, so autosave doesn't flood the log.
+
+## Agents, claims and nudges
+
+Added in schema version 4 (`0004_agents_claims.sql`).
+
+| Table | Columns | Meaning |
+|---|---|---|
+| `agents` | `id`, `actor`, `list_id?`, `project`, `branch?`, `pid`, `host_pid`, `host_start?`, `hc_terminal?`, `hc_space?`, `hc_tab?`, `hc_where?`, `hc_state?`, `idle_since?`, `idea_batch?`, `registered_at`, `last_seen`, `gone_at?` | one row per registered MCP process. `project`/`branch` are kept on the row so an agent on a never-written list still has a key; `list_id` is filled once the list exists and goes null if the list is deleted. `host_pid`/`host_start` identify the agent's host process (the harness) for liveness; `hc_*` describe its Herdr terminal; `gone_at` is set when it is released |
+| `claims` | `todo_id` (primary key), `agent_id`, `claimed_at` | at most one claim per todo; removed with the todo |
+| `nudges` | `id`, `agent_id?`, `project?`, `branch?`, `text`, `created_at`, `delivered_at?`, `delivered_to?` | messages for an agent (`agent_id`) or for a whole list (`project`/`branch`): exactly one of the two is set. `delivered_to` records how it arrived |
+
+An agent is **gone** when its host process has exited, when it deregisters,
+or when no heartbeat arrived for 300 s (`[agents] timeout_secs`). Going gone
+releases its claims and queues a `tuido: …` notice for it. Gone agents stay
+visible to `ListAgents { all: true }` for 7 days, then the GC task deletes
+them (and their nudges).
+
+A claim is made when an agent sets a todo `in_progress`; it ends when that
+agent sets the todo back to `pending` or to `done`, when the agent goes
+gone, or when the user (CLI/TUI, no `agent` on the envelope) edits the todo's
+status or runs `Unclaim`. While claimed, other agents' writes to the todo
+(including moving or deleting it or an ancestor) are refused with `conflict`.
+`Todo.claimed_by` is the claimer's label: `hc_where`, else `hc_terminal`, else
+`actor`.
 
 ## Activity log
 

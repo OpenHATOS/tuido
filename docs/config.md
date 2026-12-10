@@ -43,6 +43,16 @@ version = 1
 # Name of an env var whose value identifies the agent in the activity log.
 # actor_env = "MY_AGENT_SESSION_ID"
 
+# Herdr (`hc`) integration: shows where agents run and types nudges into idle ones.
+[hc]
+# enabled = true    # false turns every hc call off
+# path = "/usr/local/bin/hc"   # default: hc from PATH
+
+# Agent liveness.
+[agents]
+# heartbeat_secs = 60   # how often each tuido-mcp pings the service
+# timeout_secs = 300    # silence after which an agent is gone
+
 [log]
 # level = "info"
 
@@ -63,6 +73,10 @@ version = 1
 | `service.path` | `tuido`, `tuido-mcp` | service binary to auto-start |
 | `service.upgrade_check_secs` | `tuido-service` | seconds between checks for a newly installed service binary (default 15; 0 turns it off) |
 | `mcp.actor_env` | `tuido-mcp` | env var naming the agent in the activity log |
+| `hc.enabled` | `tuido-service` | `false` disables all `hc` integration (no watcher, no typed nudges, no terminal lookups); default on. Set it in any test config that starts a service |
+| `hc.path` | `tuido-service` | the `hc` binary; default `hc` from `PATH`. A missing or failing `hc` is logged at `warn` and treated as "no information" |
+| `agents.heartbeat_secs` | `tuido-mcp` | seconds between heartbeats (default 60) |
+| `agents.timeout_secs` | `tuido-service` | seconds without a heartbeat before an agent is gone (default 300) |
 | `log.level` | `tuido-service`, `tuido-mcp` | tracing filter (`info` / `warn` defaults); `TUIDO_LOG` env overrides |
 | `otel.endpoint` | all three binaries | OTLP collector URL (plain `http://` only); export is off when unset or blank |
 | `otel.protocol` | all three binaries | `"http/protobuf"` (default, usually port 4318) or `"grpc"` (usually 4317) |

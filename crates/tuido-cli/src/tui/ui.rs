@@ -19,7 +19,7 @@ use super::app::{
 use crate::commands::{status_glyph, status_name};
 
 /// Most important first: narrow panes truncate from the right.
-const KEYS: &str = "q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  ⏎ fold";
+const KEYS: &str = "q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  C unclaim  ⏎ fold";
 const SEARCH_KEYS: &str = "esc back  ⏎ search/open  ↑/↓ hits  tab this list/all  ctrl-d done";
 const DETAIL_KEYS: &str =
     "esc back  ↑/↓ link  ⏎ open  space status  e edit  u url  E describe  o open url";
@@ -85,6 +85,10 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
         x += w + 1;
     }
     title.extend(tab_spans);
+    if !app.agents.is_empty() {
+        title.push(Span::raw("  "));
+        title.extend(agents_strip(app));
+    }
     frame.render_widget(Paragraph::new(Line::from(title)), left);
     // Right-aligned: the text ends one cell short of the area's right edge.
     let button = width(SEARCH_HINT) - 1;
@@ -157,6 +161,23 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
 
     let foot = footer_line(app, KEYS);
     frame.render_widget(Paragraph::new(foot), footer);
+}
+
+/// `agents: <label> ●|○ …`: ● working, ○ idle or unknown.
+fn agents_strip(app: &App) -> Vec<Span<'static>> {
+    let dim = Style::new().fg(Color::DarkGray);
+    let mut spans = vec![Span::styled("agents:", dim)];
+    for a in &app.agents {
+        let working = a.hc_state.as_deref() == Some("working");
+        let (dot, color) = if working {
+            ("●", Color::Green)
+        } else {
+            ("○", Color::DarkGray)
+        };
+        spans.push(Span::raw(format!(" {} ", a.label())));
+        spans.push(Span::styled(dot, Style::new().fg(color)));
+    }
+    spans
 }
 
 /// `[Todos] Notes` or `Todos [Notes]`; the Notes label carries `•` when
@@ -237,6 +258,10 @@ pub fn footer_line<'a>(app: &App, hint: &'a str) -> Line<'a> {
             spans.push(Span::raw(format!("{buffer}▏  (⏎ save, esc cancel)")));
             Line::from(spans)
         }
+        (Mode::ConfirmUnclaim { label, .. }, _) => Line::from(Span::styled(
+            format!("Unclaim from {label}? y/n"),
+            Style::new().fg(Color::Red),
+        )),
         (Mode::ConfirmDelete { title, .. }, _) => Line::from(Span::styled(
             format!("delete \"{title}\" and its children? y/n"),
             Style::new().fg(Color::Red),
@@ -520,6 +545,9 @@ fn row(
             Style::new().fg(Color::DarkGray),
         ));
     }
+    if let Some(label) = &t.claimed_by {
+        spans.push(Span::styled(format!(" ⚑ {label}"), dim));
+    }
     if let Some(note) = &t.note {
         spans.push(Span::styled(
             format!(" — {note}"),
@@ -603,6 +631,22 @@ mod tests {
         assert!(s.contains("⧗ waiting on: Rate limiting"), "{s}");
         assert!(s.contains("Write docs ≡ ↗"), "{s}");
         assert!(s.contains("b blocker"), "{s}");
+    }
+
+    #[test]
+    fn agents_strip_renders_labels() {
+        use crate::tui::app::fixtures::agent;
+        let mut app = App::new(&key());
+        let (mut t, a) = sample();
+        t[0].claimed_by = Some("work/api".into());
+        app.set_snapshot(t, a);
+        app.set_agents(vec![
+            agent("agent:a", Some("work/api"), Some("working")),
+            agent("agent:b", None, None),
+        ]);
+        let s = screen(&mut app, 100, 12);
+        assert!(s.contains("agents: work/api ● agent:b ○"), "{s}");
+        assert!(s.contains("Implement auth flow ⚑ work/api"), "{s}");
     }
 
     #[test]

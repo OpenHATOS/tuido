@@ -15,10 +15,31 @@
   holds the service's pid). It accepts any number of connections on
   `tuido.sock`, one task per connection, and serializes store access behind a
   mutex. Every change is published on an in-process broadcast channel.
+  Besides requests it runs a **GC task** (every 30 s, on the serve runtime, so
+  it is rebuilt with each in-place upgrade): it marks agents gone when their
+  host process has exited or they missed heartbeats for `agents.timeout_secs`
+  (releasing their claims and queueing a notice), and prunes agents gone for
+  more than 7 days (on its first tick, then hourly). After a service suspend
+  or downtime (a gap of more than two ticks, or the first tick after start)
+  it only releases agents whose host process is dead, never timeouts, so
+  neither suspend/resume nor a service restart releases live agents.
+  When `hc` is available (`[hc] enabled`, detected at start) it also runs an
+  **hc watcher**: a child process `hc events --json` whose terminal status
+  changes update each agent's `hc_state`. When an agent goes idle (`idle`
+  or `done` both count as idle) with nudges pending, the service types one
+  joined line, `tuido: a · b`, into its terminal with `hc send` (`--if idle`
+  where hc supports it, so it never types over a working agent or a person's
+  draft). One send per idle transition. `hc` failures (missing binary,
+  non-zero exit, bad JSON) are logged at `warn`, treated as "no
+  information", and never release an agent on their own. The child is
+  killed when the watcher stops.
 - **`tuido-mcp`** is started by the agent harness (one per agent session) in
   the agent's working directory. At startup it resolves its list key from git
   and does **not** contact the service: the MCP handshake and `tools/list`
-  work without it. Each tool call connects on demand.
+  work without it. Each tool call connects on demand. It registers its agent (`RegisterAgent`)
+  and then sends a `Heartbeat` every `agents.heartbeat_secs`; on exit it sends
+  `DeregisterAgent` with a 1 s timeout. If the service has forgotten the
+  agent (`not_found: agent`) it registers again and retries once.
 - **`tuido`** with no arguments runs the TUI: it subscribes to its list's
   events and refetches the list and recent activity on each one. With a
   subcommand it makes a few requests and exits.

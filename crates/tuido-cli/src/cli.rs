@@ -68,6 +68,14 @@ pub enum Command {
     Rm { id: String },
     /// Move a list from one branch name to another in this repository.
     MoveList { from: String, to: String },
+    /// List the agents working on this list.
+    Agents {
+        /// Include agents that are gone.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Release an agent's claim on a todo.
+    Unclaim { id: String },
     /// Print this branch's notes, or edit them with `notes edit`.
     Notes {
         #[command(subcommand)]
@@ -166,6 +174,14 @@ mod tests {
             Some(Command::Search { words, all: true, done: true }) if words == ["oauth", "secret"]
         ));
         assert!(Cli::try_parse_from(["tuido", "search"]).is_err());
+    }
+
+    #[test]
+    fn parses_agents_and_unclaim() {
+        let c = Cli::try_parse_from(["tuido", "agents", "--all"]).unwrap();
+        assert!(matches!(c.command, Some(Command::Agents { all: true })));
+        let c = Cli::try_parse_from(["tuido", "unclaim", "abc"]).unwrap();
+        assert!(matches!(c.command, Some(Command::Unclaim { id }) if id == "abc"));
     }
 
     #[test]

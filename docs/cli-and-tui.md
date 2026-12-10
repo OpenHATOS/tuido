@@ -10,7 +10,7 @@ position) picks another branch of the same repository.
 |---|---|
 | `tuido` | open the TUI |
 | `tuido init` | create `~/.tuido` (or `$TUIDO_HOME`) and default config; print paths |
-| `tuido ls` | print the tree: `[~] title  <short id>`, plus `waiting on: …` on blocked todos and the url |
+| `tuido ls` | print the tree: `[~] title  <short id>`, plus `waiting on: …` on blocked todos, the url, and `⚑ <label>` after a todo an agent has claimed |
 | `tuido add <title> [--parent <id>] [--blocks <id>] [--url <url>] [--description <text>]` | add a todo, optionally nested; `--blocks` makes that todo wait on the new one |
 | `tuido show <id>` | every field, what it waits on and blocks, then the description |
 | `tuido describe <id> [text]` | set the description: from `text`, else from stdin when piped, else in `$EDITOR` (default `vi`); empty clears |
@@ -19,6 +19,8 @@ position) picks another branch of the same repository.
 | `tuido done <id>` | mark done |
 | `tuido rm <id>` | delete (with children) |
 | `tuido move-list <from> <to>` | re-key a list from one branch name to another in this repo, e.g. after `git branch -m` |
+| `tuido agents [--all]` | one line per agent working in this list: `<label>  <actor>  <state or ->  <branch>  seen 12s ago` (`no agents` when none); `--all` includes agents that are gone |
+| `tuido unclaim <id>` | release an agent's claim on a todo (the status stays); prints `unclaimed <short id>  <title>` |
 | `tuido notes [edit]` | print this branch's notes; `edit` opens them in `$EDITOR` and prints `notes saved` if changed |
 
 `<id>` accepts a full id, the 8-character short id that `ls` prints (the id's
@@ -41,17 +43,21 @@ Errors print `tuido: <message>` to stderr and exit 1.
  ▸ [ ] Write docs ↗ (2)
  ─────────────────────────────────────────────────────────
  14:02 claude-code:3f2a9c1e  status → done: "Add users table migration"
- q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  ⏎ fold
+ q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  C unclaim  ⏎ fold
 ```
 
 - Header: repository (last two path parts) and branch, then the tabs
   (`[Todos] Notes`, the active one bracketed); `[/ search]` and `● live` while
   subscribed to the service, `○ offline` otherwise (it retries every second,
   starting the service if needed).
+  With agents registered it adds `agents: <label> ●|○ …` after the tabs: `●`
+  (green) working, `○` idle or unknown. The strip refreshes on each
+  `AgentsChanged` event.
 - Tree: `[ ]` pending, `[~]` in progress, `[x]` done, `[!]` blocked (waiting
   on an open todo; `⧗ waiting on:` names them). `≡` marks a description, `↗`
   a url. `▾`/`▸` mark expanded/folded parents; folded parents show their
-  descendant count. Notes follow the title after `—`.
+  descendant count. Notes follow the title after `—`. `⚑ <label>` (dim) marks a todo
+  claimed by an agent.
 - Activity: the three most recent changes, local time.
 - Footer: key hints (most important first, so narrow panes lose the least),
   the input prompt, or the last error.
@@ -69,6 +75,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 | `A` | add a child of the selected todo |
 | `e` | edit title |
 | `d` then `y` | delete (any other key cancels) |
+| `C` then `y` | on a claimed todo: `Unclaim from <label>? y/n` releases the claim (any other key cancels; does nothing on an unclaimed todo) |
 | `v` | open the detail view of the selected todo |
 | `/` | open the search view |
 | `2` | switch to the Notes tab |
@@ -152,7 +159,7 @@ Results answer the newest search only; older ones are dropped.
 
 The TUI captures the mouse, so **hold Shift while dragging to select terminal
 text** (the terminal takes over while Shift is down). Mouse input is ignored
-while a prompt or the delete confirmation is open.
+while a prompt or a delete or unclaim confirmation is open.
 
 | Click | Action |
 |---|---|
@@ -177,7 +184,7 @@ and the view updates from the resulting event.
 When a new version is installed, the service restarts itself and tells the
 pane, which re-execs its own (new) binary in place: same pid, same pane,
 same selected todo; folds and scroll reset, and the footer says
-`restarted: new version` once. If a prompt has text in it (or `$EDITOR` is
+`restarted: new version` once. If a prompt has text in it, an unclaim confirmation is open (or `$EDITOR` is
 open), the footer says `new version installed — restarting after this edit`
 and the restart runs as soon as you finish. The same holds while the Notes
 editor is out of normal mode, or while a search query is being typed.

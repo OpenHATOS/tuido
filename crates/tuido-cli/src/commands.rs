@@ -3,9 +3,10 @@
 use std::io::{IsTerminal, Read};
 
 use anyhow::{Result, bail};
+use chrono::{DateTime, Utc};
 use tuido_core::client::{ServiceClient, ensure_running};
 use tuido_core::config::Config;
-use tuido_core::model::{ListKey, Status, Todo, dependents};
+use tuido_core::model::{Agent, ListKey, Status, Todo, dependents};
 use tuido_core::paths::{self, Paths};
 use tuido_core::protocol::{Request, Response, SearchHit};
 use tuido_core::tree::{build_tree, flatten};
@@ -29,6 +30,8 @@ pub fn command_name(c: &Command) -> &'static str {
         Command::Done { .. } => "done",
         Command::Rm { .. } => "rm",
         Command::MoveList { .. } => "move-list",
+        Command::Agents { .. } => "agents",
+        Command::Unclaim { .. } => "unclaim",
         Command::Notes { .. } => "notes",
     }
 }
@@ -180,6 +183,27 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
                 other => bail!("unexpected reply: {other:?}"),
             }
         }
+        Command::Agents { all } => match c.call(USER, Request::ListAgents { key, all }).await? {
+            Response::Agents { agents } => print!("{}", render_agents(&agents, Utc::now())),
+            other => bail!("unexpected reply: {other:?}"),
+        },
+        Command::Unclaim { id } => {
+            let list = todos(&mut c, &key).await?;
+            let id = resolve_id(&list, &id)?;
+            let title = list
+                .iter()
+                .find(|t| t.id == id)
+                .map_or_else(String::new, |t| t.title.clone());
+            c.call(
+                USER,
+                Request::Unclaim {
+                    key,
+                    id: id.clone(),
+                },
+            )
+            .await?;
+            println!("unclaimed {}  {title}", short_id(&id));
+        }
         Command::Notes { action } => {
             let body = match c.call(USER, Request::GetNotes { key: key.clone() }).await? {
                 Response::Notes { body, .. } => body,
@@ -297,7 +321,40 @@ pub fn render_ls(todos: Vec<Todo>) -> String {
         if let Some(u) = &t.url {
             out.push_str(&format!("  {u}"));
         }
+        if let Some(label) = &t.claimed_by {
+            out.push_str(&format!("  ⚑ {label}"));
+        }
         out.push('\n');
+    }
+    out
+}
+
+/// `12s ago`, `3m ago`, `2h ago`, `4d ago`.
+pub fn ago(then: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let s = (now - then).num_seconds().max(0);
+    match s {
+        0..60 => format!("{s}s ago"),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86400 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86400),
+    }
+}
+
+/// `tuido agents`: `<label>  <actor>  <state or ->  <branch>  seen 12s ago`.
+pub fn render_agents(agents: &[Agent], now: DateTime<Utc>) -> String {
+    if agents.is_empty() {
+        return "no agents\n".into();
+    }
+    let mut out = String::new();
+    for a in agents {
+        out.push_str(&format!(
+            "{}  {}  {}  {}  seen {}\n",
+            a.label(),
+            a.actor,
+            a.hc_state.as_deref().unwrap_or("-"),
+            a.key.branch.as_deref().unwrap_or("-"),
+            ago(a.last_seen, now)
+        ));
     }
     out
 }

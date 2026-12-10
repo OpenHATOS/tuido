@@ -59,6 +59,8 @@ enum Msg {
     },
     /// The list's notes and their `updated_at`, from `GetNotes`.
     Notes(String, Option<DateTime<Utc>>),
+    /// The list's live agents, from `ListAgents`.
+    Agents(Vec<tuido_core::model::Agent>),
     NotesSaved {
         body: String,
         updated_at: Option<DateTime<Utc>>,
@@ -227,6 +229,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                 None => {}
             },
             Msg::Redraw => {}
+            Msg::Agents(agents) => app.set_agents(agents),
             Msg::Snapshot(todos, activity) => app.set_snapshot(todos, activity),
             Msg::Connection(c) => app.connection = c,
             Msg::Error(e) => app.message = Some(e),
@@ -624,6 +627,21 @@ async fn send_snapshot(
         ));
     };
     let _ = tx.send(Msg::Notes(body, updated_at));
+    // An error reply (an old service) leaves the strip empty.
+    let agents = match client
+        .call(
+            USER,
+            Request::ListAgents {
+                key: key.clone(),
+                all: false,
+            },
+        )
+        .await
+    {
+        Ok(Response::Agents { agents }) => agents,
+        _ => Vec::new(),
+    };
+    let _ = tx.send(Msg::Agents(agents));
     Ok(())
 }
 
@@ -682,6 +700,7 @@ async fn perform_inner(
             description: None,
         },
         Action::Delete { id } => Request::DeleteTodo { key, id },
+        Action::Unclaim(id) => Request::Unclaim { key, id },
         Action::AddBlocker {
             blocks,
             parent_id,
