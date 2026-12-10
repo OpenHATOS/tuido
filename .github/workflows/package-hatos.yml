@@ -1,0 +1,51 @@
+name: Package for HATOS
+
+on:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/package-hatos.yml'
+      - 'scripts/package-hatos.sh'
+      - 'crates/**'
+  workflow_dispatch:
+    inputs:
+      hatos_ref:
+        description: HATOS commit containing the Hat Rack package builder
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      # Pin the pull-request builder. Manual runs can select another commit.
+      - name: Check out Hat Rack builder
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: OpenHATOS/hatos
+          ref: ${{ inputs.hatos_ref || 'e9b6593452aebce0961466d9222d599d3edfdc44' }}
+          path: hatos-source
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Install packaging prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools python3
+      - name: Build Hat Rack package
+        env:
+          HATOS_SOURCE: ${{ github.workspace }}/hatos-source
+        run: scripts/package-hatos.sh
+      - uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4
+        with:
+          name: tuido-hatos-x86-64
+          path: target/hatos/*.tar.gz
+          if-no-files-found: error

@@ -24,6 +24,36 @@ fn init_creates_home() {
 }
 
 #[test]
+fn init_uses_rack_directory_without_a_tuido_home_override() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let rack = tmp.path().join("rack-data");
+    let override_home = tmp.path().join("override");
+    let init = |tuido_home: Option<&std::path::Path>| {
+        let mut command = tuido();
+        command
+            .arg("init")
+            .env_remove("TUIDO_HOME")
+            .env("HOME", &home)
+            .env("HATOS_APP_DATA_DIR", &rack);
+        if let Some(path) = tuido_home {
+            command.env("TUIDO_HOME", path);
+        }
+        let out = command.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    init(None);
+    assert!(rack.join("config.toml").is_file());
+    assert!(!home.join(".tuido").exists());
+    init(Some(&override_home));
+    assert!(override_home.join("config.toml").is_file());
+}
+
+#[test]
 fn ls_fails_cleanly_without_service() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("h");

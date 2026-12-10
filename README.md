@@ -44,7 +44,8 @@ never pass a list id. All worktrees of a repo share a project, and each
 branch has its own list. Outside git, the list belongs to the directory.
 
 You never start the service yourself: the first `tuido` or `tuido-mcp` that
-needs it starts it. Data lives in `~/.tuido/` (or `$TUIDO_HOME`). See
+needs it starts it. Data lives in `~/.tuido/` by default, or in the app data directory under Hat Rack.
+`$TUIDO_HOME` overrides either location. See
 [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
@@ -115,3 +116,19 @@ cargo fmt --all --check
 ```
 
 Linux and macOS only (Unix domain sockets). MIT licensed.
+
+## Package for HATOS
+
+Install the Rust `x86_64-unknown-linux-musl` target, a native x86-64 musl C compiler, and Python 3.11 or newer. Point `HATOS_SOURCE` at a HATOS checkout containing the [Hat Rack package builder](https://github.com/OpenHATOS/hatos/wiki/Hat-Rack-RFC).
+
+```sh
+HATOS_SOURCE=/path/to/hatos scripts/package-hatos.sh
+```
+
+The archive is written under `target/hatos/`. The **Package for HATOS** workflow builds and attaches an archive on relevant pull requests using a pinned HATOS builder. Supply the builder commit when dispatching a manual run. The build produces an application archive for the catalog publisher to hash and include in a signed bundle. The package includes the sibling user-space service for automatic startup and the MCP command.
+
+With Hat Rack app data, the daemon uses exclusive SQLite WAL so it can
+keep the WAL index in memory. It uses `XDG_RUNTIME_DIR/tuido.sock` when the
+session provides an absolute runtime directory. Rack launches use a single-threaded async runtime. Configuration, database and
+logs remain under the app data directory. A separate `TUIDO_HOME` uses the
+conventional Tuido paths. [SQLite WAL without shared memory](https://sqlite.org/wal.html#use_of_wal_without_shared_memory)

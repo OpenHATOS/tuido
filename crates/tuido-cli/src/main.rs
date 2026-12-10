@@ -31,7 +31,13 @@ fn run() -> Result<()> {
     if let Some(b) = cli.branch {
         key.branch = Some(b);
     }
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = if paths.rack_managed() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+    } else {
+        tokio::runtime::Runtime::new()?
+    };
     rt.block_on(async {
         match cli.command {
             None => {
