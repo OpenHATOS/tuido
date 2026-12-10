@@ -128,6 +128,37 @@ pub struct Activity {
     pub at: DateTime<Utc>,
 }
 
+/// One holder of (or waiter for) a shared resource. `holder` is an agent id or
+/// `user`; `label` is how it is shown (`Agent::label()`, or `you`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceHolder {
+    pub holder: String,
+    pub label: String,
+    pub purpose: Option<String>,
+    pub since: DateTime<Utc>,
+}
+
+/// A global named semaphore: `slots` concurrent holders, FIFO queue behind them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Resource {
+    pub name: String,
+    pub slots: u32,
+    pub description: Option<String>,
+    pub holders: Vec<ResourceHolder>,
+    pub queue: Vec<ResourceHolder>,
+}
+
+/// An entry in the global resource activity log.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceActivity {
+    pub id: String,
+    pub name: String,
+    pub actor: String,
+    pub action: String,
+    pub summary: String,
+    pub at: DateTime<Utc>,
+}
+
 /// A new time-sortable id (UUIDv7, hyphenated).
 pub fn new_id() -> String {
     uuid::Uuid::now_v7().to_string()

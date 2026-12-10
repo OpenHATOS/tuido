@@ -5,6 +5,7 @@ pub mod error;
 pub mod herdr;
 pub mod liveness;
 pub mod metrics;
+pub mod resources;
 pub mod server;
 pub mod store;
 pub mod upgrade;

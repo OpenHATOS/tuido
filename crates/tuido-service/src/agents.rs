@@ -82,7 +82,7 @@ pub(crate) fn agent_from_row(r: &Row<'_>) -> rusqlite::Result<Agent> {
     })
 }
 
-fn get_agent(conn: &rusqlite::Connection, id: &str) -> Result<Option<Agent>> {
+pub(crate) fn get_agent(conn: &rusqlite::Connection, id: &str) -> Result<Option<Agent>> {
     Ok(conn
         .query_row(
             &format!("SELECT {AGENT_COLS} FROM agents WHERE id = ?"),
@@ -1129,7 +1129,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 4);
+        assert_eq!(s.schema_version().unwrap(), 5);
         let (_, todos) = s.get_list(&key("main")).unwrap();
         assert_eq!(todos.len(), 1);
         assert_eq!(todos[0].title, "Keep me");

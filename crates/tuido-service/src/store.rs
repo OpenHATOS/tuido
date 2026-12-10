@@ -18,6 +18,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0002_links_url_description_search.sql"),
     include_str!("../migrations/0003_notes.sql"),
     include_str!("../migrations/0004_agents_claims.sql"),
+    include_str!("../migrations/0005_resources.sql"),
 ];
 
 const URL_MAX: usize = 2048;
@@ -917,7 +918,7 @@ mod tests {
     #[test]
     fn open_creates_schema() {
         let (_t, s) = store();
-        assert_eq!(s.schema_version().unwrap(), 4);
+        assert_eq!(s.schema_version().unwrap(), 5);
         for table in ["lists", "todos", "activity"] {
             let n: i64 = s
                 .conn
@@ -941,7 +942,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("tuido.db");
         drop(Store::open(&p).unwrap());
-        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 4);
+        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 5);
     }
 
     #[test]
@@ -1467,7 +1468,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 4);
+        assert_eq!(s.schema_version().unwrap(), 5);
         let (_, todos) = s.get_list(&key("main")).unwrap();
         assert_eq!(todos[0].status, Status::Pending);
         assert_eq!(todos[0].note.as_deref(), Some("need secret"));
