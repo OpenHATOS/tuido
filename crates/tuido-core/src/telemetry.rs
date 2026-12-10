@@ -22,8 +22,10 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use opentelemetry_sdk::trace::{Sampler, SdkTracerProvider};
+use tracing::subscriber::Interest;
 use tracing::{Level, Metadata};
-use tracing_subscriber::filter::{EnvFilter, FilterExt, FilterFn, filter_fn};
+use tracing_subscriber::filter::{EnvFilter, FilterExt, FilterFn, dynamic_filter_fn, filter_fn};
+use tracing_subscriber::layer::Context;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{Layer, Registry};
@@ -76,13 +78,11 @@ pub fn init(config: &Config, service_name: &'static str, local: LocalLog) -> Res
 
     let mut layers: Vec<Box<dyn Layer<Registry> + Send + Sync>> = Vec::new();
     if let LocalLog::Stderr { ansi, .. } = local {
-        let warn_once = WarnOnce::default();
-        let sdk_once = filter_fn(move |m: &Metadata<'_>| warn_once.allow(m.target(), *m.level()));
         layers.push(
             tracing_subscriber::fmt::layer()
                 .with_writer(std::io::stderr)
                 .with_ansi(ansi)
-                .with_filter(directive().and(sdk_once))
+                .with_filter(directive().and(sdk_once()))
                 .boxed(),
         );
     }
@@ -367,6 +367,23 @@ pub(crate) fn span_filter() -> FilterFn {
     FilterFn::new(spans as fn(&Metadata<'_>) -> bool)
 }
 
+/// The local log's [`WarnOnce`] filter. SDK callsites get `sometimes`
+/// interest so `allow` runs per event: a plain `filter_fn` also calls it at
+/// callsite registration, which would use up the one event.
+fn sdk_once<S>() -> impl tracing_subscriber::layer::Filter<S> {
+    let w = WarnOnce::default();
+    dynamic_filter_fn(move |m: &Metadata<'_>, _: &Context<'_, S>| w.allow(m.target(), *m.level()))
+        .with_callsite_filter(|m| {
+            if !m.target().starts_with("opentelemetry") {
+                Interest::always()
+            } else if *m.level() <= Level::WARN {
+                Interest::sometimes()
+            } else {
+                Interest::never()
+            }
+        })
+}
+
 /// Lets the SDK's own events (targets starting with `opentelemetry`) reach
 /// the local log once, at WARN or above. Other targets pass.
 #[derive(Default)]
@@ -439,6 +456,46 @@ mod tests {
         for t in ["rmcp::service", "opentelemetry_sdk", "hyper", "tokio"] {
             assert!(!exported_target(t), "{t}");
         }
+    }
+
+    /// Through a real subscriber: callsite registration must not use up the
+    /// one allowed event.
+    #[test]
+    fn sdk_once_filter_passes_one_event() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        struct Count(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+            fn on_event(
+                &self,
+                _: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let sdk = Arc::new(AtomicUsize::new(0));
+        let ours = Arc::new(AtomicUsize::new(0));
+        let subscriber = tracing_subscriber::registry()
+            .with(Count(sdk.clone()).with_filter(
+                sdk_once().and(filter_fn(|m| m.target().starts_with("opentelemetry"))),
+            ))
+            .with(
+                Count(ours.clone())
+                    .with_filter(sdk_once().and(filter_fn(|m| m.target().starts_with("tuido")))),
+            );
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..3 {
+                tracing::error!(target: "opentelemetry_sdk", "export failed");
+                tracing::warn!(target: "opentelemetry-otlp", "export failed");
+                tracing::debug!(target: "opentelemetry_sdk", "noise");
+                tracing::info!(target: "tuido_service", "ours");
+            }
+        });
+        assert_eq!(sdk.load(Ordering::Relaxed), 1);
+        assert_eq!(ours.load(Ordering::Relaxed), 3);
     }
 
     #[test]
