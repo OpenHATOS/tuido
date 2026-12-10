@@ -32,9 +32,15 @@ impl Paths {
         }
     }
 
-    /// `$TUIDO_HOME` if set and non-empty, else `~/.tuido`.
+    /// Explicit Tuido home, then Hat Rack app data, then `~/.tuido`.
     pub fn resolve() -> Result<Paths> {
-        resolve_from(std::env::var_os("TUIDO_HOME"), std::env::home_dir())
+        let data_home = std::env::var_os("TUIDO_HOME")
+            .filter(|home| !home.is_empty())
+            .or_else(|| {
+                std::env::var_os("HATOS_APP_DATA_DIR")
+                    .filter(|home| std::path::Path::new(home).is_absolute())
+            });
+        resolve_from(data_home, std::env::home_dir())
     }
 }
 

@@ -2,9 +2,10 @@
 
 ## Data directory
 
-`~/.tuido/`, or `$TUIDO_HOME` if set and non-empty. Created with mode `0700`
-by every binary on startup if missing (`tuido init` does only that and prints
-the paths).
+Tuido uses `$TUIDO_HOME` when set and non-empty. Hat Rack launches default
+to the absolute directory supplied in `$HATOS_APP_DATA_DIR`. Other launches
+default to `~/.tuido/`. Each binary creates the directory with mode `0700`
+if it is missing. `tuido init` creates the configuration and prints the paths.
 
 | File | Written by | Purpose |
 |---|---|---|

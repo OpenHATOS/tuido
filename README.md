@@ -44,7 +44,8 @@ never pass a list id. All worktrees of a repo share a project, and each
 branch has its own list. Outside git, the list belongs to the directory.
 
 You never start the service yourself: the first `tuido` or `tuido-mcp` that
-needs it starts it. Data lives in `~/.tuido/` (or `$TUIDO_HOME`). See
+needs it starts it. Data lives in `~/.tuido/` by default, or in the app data directory under Hat Rack.
+`$TUIDO_HOME` overrides either location. See
 [docs/architecture.md](docs/architecture.md).
 
 ## Quick start
