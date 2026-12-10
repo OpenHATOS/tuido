@@ -667,6 +667,59 @@ fn note_batch_change(store: &mut Store, caller: Caller<'_>, id: &str, change: &s
     }
 }
 
+/// Let every todo id in `req` be a short form (`tuido ls` ids, or a unique
+/// prefix): replace each with the full id before anything else looks at it.
+fn resolve_ids(store: &Store, mut req: Request) -> Result<Request, ServiceError> {
+    let fix = |key: &ListKey, id: &mut String| -> Result<(), ServiceError> {
+        *id = store.resolve_todo_id(key, id)?;
+        Ok(())
+    };
+    let fix_opt = |key: &ListKey, id: &mut Option<String>| -> Result<(), ServiceError> {
+        if let Some(i) = id {
+            *i = store.resolve_todo_id(key, i)?;
+        }
+        Ok(())
+    };
+    match &mut req {
+        Request::AddTodo {
+            key,
+            parent_id,
+            blocks,
+            ..
+        } => {
+            fix_opt(key, parent_id)?;
+            fix_opt(key, blocks)?;
+        }
+        Request::UpdateTodo { key, id, .. }
+        | Request::DeleteTodo { key, id }
+        | Request::Unclaim { key, id } => fix(key, id)?,
+        Request::MoveTodo {
+            key,
+            id,
+            parent_id,
+            ..
+        } => {
+            fix(key, id)?;
+            fix_opt(key, parent_id)?;
+        }
+        Request::AddLink {
+            key,
+            id,
+            blocker_id,
+        }
+        | Request::RemoveLink {
+            key,
+            id,
+            blocker_id,
+        } => {
+            fix(key, id)?;
+            fix(key, blocker_id)?;
+        }
+        _ => {}
+    }
+    Ok(req)
+}
+
 fn execute(
     store: &mut Store,
     caller: Caller<'_>,
@@ -676,6 +729,7 @@ fn execute(
 ) -> Result<(Response, Option<Event>), ServiceError> {
     let has_hc = hc.agents;
     let actor = caller.actor;
+    let req = resolve_ids(store, req)?;
     Ok(match req {
         Request::Ping => (Response::Pong, None),
         Request::Version => (
@@ -1387,6 +1441,68 @@ mod tests {
         });
         let in_status = matches!(&span.status, SpanStatus::Error { description } if description.contains(needle));
         in_attrs || in_events || in_status
+    }
+
+    fn upd(id: &str) -> Request {
+        Request::UpdateTodo {
+            key: key(),
+            id: id.into(),
+            title: Some("renamed".into()),
+            note: None,
+            status: None,
+            url: None,
+            description: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn short_ids_resolve_to_unique_todos() {
+        let (_t, state) = state();
+        let a = added_id(handle(&state, env(add("first", None), None)));
+        let b = added_id(handle(&state, env(add("second", None), None)));
+        // The id `tuido ls` shows: the last 8 characters.
+        let short = &a[a.len() - 8..];
+        match handle(&state, env(upd(short), None)).body {
+            ReplyBody::Ok(Response::Todo { todo }) => {
+                assert_eq!(todo.id, a);
+                assert_eq!(todo.title, "renamed");
+            }
+            other => panic!("{other:?}"),
+        }
+        // As a parent too.
+        let child = Request::AddTodo {
+            key: key(),
+            parent_id: Some(b[b.len() - 8..].to_string()),
+            title: "kid".into(),
+            note: None,
+            url: None,
+            description: None,
+            blocks: None,
+        };
+        match handle(&state, env(child, None)).body {
+            ReplyBody::Ok(Response::Todo { todo }) => assert_eq!(todo.parent_id, Some(b.clone())),
+            other => panic!("{other:?}"),
+        }
+        // An id that matches nothing is still not found.
+        match handle(&state, env(upd("zzzzzzzz"), None)).body {
+            ReplyBody::Err(e) => assert_eq!(e.code, tuido_core::protocol::ErrorCode::NotFound),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_id_prefix_is_invalid() {
+        let (_t, state) = state();
+        let a = added_id(handle(&state, env(add("first", None), None)));
+        let _b = added_id(handle(&state, env(add("second", None), None)));
+        // Ids made together share their timestamp head.
+        match handle(&state, env(upd(&a[..6]), None)).body {
+            ReplyBody::Err(e) => {
+                assert_eq!(e.code, tuido_core::protocol::ErrorCode::Invalid);
+                assert!(e.message.contains("ambiguous id"), "{}", e.message);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
