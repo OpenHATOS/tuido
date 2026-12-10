@@ -80,9 +80,12 @@ impl ListKey {
         }
         let parts: Vec<_> = repo
             .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(n) => Some(n.to_string_lossy().into_owned()),
+                _ => None,
+            })
             .rev()
             .take(2)
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect();
         parts.into_iter().rev().collect::<Vec<_>>().join("/")
     }
@@ -240,5 +243,17 @@ mod tests {
             branch: None,
         };
         assert_eq!(path_key.display_name(), "scratch");
+    }
+
+    /// A repo directly under `/` has no parent name; the root is not one.
+    #[test]
+    fn display_name_of_a_repo_at_the_root_has_no_double_slash() {
+        let key = |p: &str| ListKey {
+            project: p.into(),
+            branch: None,
+        };
+        assert_eq!(key("/r/.git").display_name(), "r");
+        assert_eq!(key("/r").display_name(), "r");
+        assert_eq!(key("/a/r/.git").display_name(), "a/r");
     }
 }
