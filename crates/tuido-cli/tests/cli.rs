@@ -198,6 +198,32 @@ fn notes_edit_then_print() {
     assert_eq!(h.ok(&["notes"], None), "idea one\n");
 }
 
+#[test]
+fn describe_that_cannot_be_saved_keeps_the_text_in_a_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new();
+    let id = added_id(&h.ok(&["add", "Write docs"], None));
+    // Too long for a description, so the service refuses it.
+    let text = "x".repeat(64 * 1024 + 1);
+    let tmpdir = h.tmp.path().join("tmp");
+    std::fs::create_dir_all(&tmpdir).unwrap();
+    let out = h.run_env(
+        &["describe", &id],
+        Some(&text),
+        &[("TMPDIR", tmpdir.as_path())],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    let path = err
+        .split("your text is saved in ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no path in {err}"))
+        .trim();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
 fn otel_config(endpoint: &str) -> String {
     format!("[otel]\nendpoint = \"{endpoint}\"\n")
 }

@@ -47,9 +47,40 @@ pub fn edit_with(editor: &str, initial: &str) -> Result<Option<String>> {
     Ok(Some(new.to_string()))
 }
 
+/// Write text that could not be saved to a private (0600) file that stays,
+/// and return its path.
+pub fn keep_unsaved(text: &str) -> Result<std::path::PathBuf> {
+    let mut file = tempfile::Builder::new()
+        .prefix("tuido-unsaved-")
+        .suffix(".md")
+        .tempfile()?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    let (_, path) = file.keep().map_err(|e| e.error)?;
+    Ok(path)
+}
+
+/// `err` followed by where `text`, which the failed save would have kept,
+/// now lives.
+pub fn unsaved_message(err: &dyn std::fmt::Display, text: &str) -> String {
+    match keep_unsaved(text) {
+        Ok(path) => format!("{err}; your text is saved in {}", path.display()),
+        Err(k) => format!("{err}; and the text could not be kept: {k}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsaved_text_is_kept_in_a_private_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = keep_unsaved("my precious ideas").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my precious ideas");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn edit_with_runs_editor_and_detects_change() {

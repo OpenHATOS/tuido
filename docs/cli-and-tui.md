@@ -13,7 +13,7 @@ position) picks another branch of the same repository.
 | `tuido ls` | print the tree: `[~] title  <short id>`, plus `waiting on: …` on blocked todos, the url, and `⚑ <label>` after a todo an agent has claimed |
 | `tuido add <title> [--parent <id>] [--blocks <id>] [--url <url>] [--description <text>]` | add a todo, optionally nested; `--blocks` makes that todo wait on the new one |
 | `tuido show <id>` | every field, what it waits on and blocks, then the description |
-| `tuido describe <id> [text]` | set the description: from `text`, else from stdin when piped, else in `$EDITOR` (default `vi`); empty clears |
+| `tuido describe <id> [text]` | set the description: from `text`, else from stdin when piped, else in `$EDITOR` (default `vi`); empty clears. If the save fails, the text is kept in a 0600 temp file and the error names it (the TUI's description editor does the same in its footer) |
 | `tuido block <id> <blocker>` / `tuido unblock <id> <blocker>` | make a todo wait on another, or stop |
 | `tuido search <words…> [--all] [--done]` | full-text search: open todos in this list, or every list with `--all`, done ones too with `--done` |
 | `tuido done <id>` | mark done |

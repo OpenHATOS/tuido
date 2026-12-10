@@ -169,9 +169,14 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
                 note: None,
                 status: None,
                 url: None,
-                description: Some(description),
+                description: Some(description.clone()),
             };
-            if let Response::Todo { todo } = c.call(USER, req).await? {
+            // The text may have taken a while to write: never lose it.
+            let reply = c
+                .call(USER, req)
+                .await
+                .map_err(|e| anyhow::anyhow!(crate::editor::unsaved_message(&e, &description)))?;
+            if let Response::Todo { todo } = reply {
                 println!("described {}  {}", short_id(&todo.id), todo.title);
             }
         }
@@ -241,17 +246,6 @@ fn ensure_unlocked(reply: Response) -> Result<()> {
     }
 }
 
-/// Write text that could not be saved to a file that stays, and return it.
-fn keep_unsaved(text: &str) -> Result<std::path::PathBuf> {
-    let mut file = tempfile::Builder::new()
-        .prefix("tuido-ideas-unsaved-")
-        .suffix(".md")
-        .tempfile()?;
-    std::io::Write::write_all(&mut file, text.as_bytes())?;
-    let (_, path) = file.keep().map_err(|e| e.error)?;
-    Ok(path)
-}
-
 /// `tuido ideas [edit|send|cancel|history]`.
 async fn ideas(c: &mut ServiceClient, key: ListKey, action: Option<IdeasCommand>) -> Result<()> {
     let batches = |reply: Response| match reply {
@@ -311,12 +305,7 @@ async fn ideas(c: &mut ServiceClient, key: ListKey, action: Option<IdeasCommand>
                     .await
                 {
                     // The edit must never be lost: keep it in a file.
-                    return Err(match keep_unsaved(&new) {
-                        Ok(path) => {
-                            anyhow::anyhow!("{e}; your text is saved in {}", path.display())
-                        }
-                        Err(k) => anyhow::anyhow!("{e}; and the text could not be kept: {k}"),
-                    });
+                    return Err(anyhow::anyhow!(crate::editor::unsaved_message(&e, &new)));
                 }
                 println!("notes saved");
             }
@@ -776,13 +765,6 @@ mod tests {
         assert_eq!(e, "ideas are being brainstormed in space 1 / tab 2");
         assert!(ensure_unlocked(ideas_reply(None)).is_ok());
         assert!(ensure_unlocked(Response::Pong).is_err());
-    }
-
-    #[test]
-    fn unsaved_notes_are_kept_in_a_file() {
-        let path = keep_unsaved("my precious ideas").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my precious ideas");
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]

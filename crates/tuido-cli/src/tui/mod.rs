@@ -212,6 +212,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                         Ok(Ok(Some(description))) => {
                             // Awaited, not spawned: a restart queued while the
                             // editor was open runs next and must not lose it.
+                            let description_kept = description.clone();
                             let req = Request::UpdateTodo {
                                 key: key.clone(),
                                 id,
@@ -228,7 +229,8 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                             if let Err(e) = r {
                                 // A restart may be queued behind the editor:
                                 // hold it so this error is seen first.
-                                app.message = Some(e.to_string());
+                                app.message =
+                                    Some(crate::editor::unsaved_message(&e, &description_kept));
                                 app.hold_restart();
                             }
                         }
