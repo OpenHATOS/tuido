@@ -129,6 +129,6 @@ The archive is written under `target/hatos/`. The **Package for HATOS** workflow
 
 With Hat Rack app data, the daemon uses exclusive SQLite WAL so it can
 keep the WAL index in memory. It uses `XDG_RUNTIME_DIR/tuido.sock` when the
-session provides an absolute runtime directory. Configuration, database and
+session provides an absolute runtime directory. Rack launches use a single-threaded async runtime. Configuration, database and
 logs remain under the app data directory. A separate `TUIDO_HOME` uses the
 conventional Tuido paths. [SQLite WAL without shared memory](https://sqlite.org/wal.html#use_of_wal_without_shared_memory)

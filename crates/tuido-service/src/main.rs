@@ -85,7 +85,13 @@ fn run(args: Args) -> Result<(), ServiceError> {
         } else {
             Store::open(&paths.db)?
         };
-        let rt = tokio::runtime::Runtime::new()?;
+        let rt = if paths.rack_managed() {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+        } else {
+            tokio::runtime::Runtime::new()?
+        };
         let result = rt.block_on(async {
             let listener = bind(&paths.socket).await?;
             tracing::info!(socket = %paths.socket.display(), "tuido-service listening");
