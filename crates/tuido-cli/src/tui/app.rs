@@ -901,6 +901,11 @@ impl App {
         if self.notes.saving.is_some() || stale {
             return None;
         }
+        if updated_at.is_some() {
+            self.notes.ignore_empty_once = false;
+        } else if std::mem::take(&mut self.notes.ignore_empty_once) {
+            return None;
+        }
         if self.notes.dirty() {
             return self.take_save();
         }
@@ -912,6 +917,7 @@ impl App {
     /// The save of `body` succeeded at `at`; returns the coalesced next save, if any.
     pub fn notes_saved(&mut self, body: String, at: Option<DateTime<Utc>>) -> Option<Action> {
         self.notes.saving = None;
+        self.notes.ignore_empty_once = true;
         self.notes.saved = body;
         self.notes.saved_at = at;
         self.notes.version = self.notes.version.max(at);
@@ -2685,6 +2691,33 @@ mod tests {
     }
 
     #[test]
+    fn stale_empty_read_after_first_save_does_not_wipe_the_note() {
+        let t0 = Instant::now();
+        let mut app = saving_a(t0);
+        // The first save of a brand-new note lands; a read issued before it
+        // answers "no notes yet" afterwards.
+        assert_eq!(app.notes_saved("a".into(), ts(10)), None);
+        assert_eq!(app.set_notes(String::new(), None), None);
+        assert_eq!(app.notes.text(), "a");
+        assert!(!app.notes.dirty());
+        // Only one: a later empty answer (the list moved away) is believed.
+        assert_eq!(app.set_notes(String::new(), None), None);
+        assert_eq!(app.notes.text(), "");
+    }
+
+    #[test]
+    fn a_real_answer_clears_the_stale_empty_guard() {
+        let t0 = Instant::now();
+        let mut app = saving_a(t0);
+        assert_eq!(app.notes_saved("a".into(), ts(10)), None);
+        assert_eq!(app.set_notes("remote".into(), ts(11)), None);
+        assert_eq!(app.notes.text(), "remote");
+        // The guard is spent: moving away shows the empty notes.
+        assert_eq!(app.set_notes(String::new(), None), None);
+        assert_eq!(app.notes.text(), "");
+    }
+
+    #[test]
     fn failed_in_flight_save_rearms_and_allows_next() {
         let t0 = Instant::now();
         let mut app = saving_a(t0);
@@ -2958,6 +2991,10 @@ mod tests {
         let t0 = Instant::now();
         let mut app = saving_a(t0);
         assert_eq!(app.notes_saved("a".into(), ts(10)), None);
+        // The first empty answer after a save may be stale (see
+        // `stale_empty_read_after_first_save_does_not_wipe_the_note`).
+        assert_eq!(app.set_notes(String::new(), None), None);
+        assert_eq!(app.notes.text(), "a");
         assert_eq!(app.set_notes(String::new(), None), None);
         assert_eq!(app.notes.text(), "");
         assert!(!app.notes.dirty());
@@ -2970,6 +3007,7 @@ mod tests {
     fn notes_gone_from_service_dirty_editor_wins() {
         let mut app = on_notes("x");
         app.notes_saved("x".into(), ts(10));
+        assert_eq!(app.set_notes(String::new(), None), None, "stale, ignored");
         press(&mut app, KeyCode::Char('a'));
         press(&mut app, KeyCode::Char('z'));
         assert_eq!(app.set_notes(String::new(), None), save("xz"));

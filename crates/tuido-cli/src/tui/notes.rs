@@ -27,6 +27,11 @@ pub struct Notes {
     pub resave: bool,
     /// `updated_at` of the text the service last confirmed; older answers are stale.
     pub version: Option<DateTime<Utc>>,
+    /// Set by a successful save, cleared by any answer carrying a time: one
+    /// "no notes" answer may have been read before the save landed, and is
+    /// ignored (once). Not gated on `version`, which would also swallow the
+    /// "no notes" of a list that moved away.
+    pub ignore_empty_once: bool,
 }
 
 impl Default for Notes {
@@ -47,6 +52,7 @@ impl Notes {
             saving: None,
             resave: false,
             version: None,
+            ignore_empty_once: false,
         }
     }
 
