@@ -20,6 +20,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0004_agents_claims.sql"),
     include_str!("../migrations/0005_resources.sql"),
     include_str!("../migrations/0006_idea_batches.sql"),
+    include_str!("../migrations/0007_fts_update_only_when_indexed_changes.sql"),
 ];
 
 const URL_MAX: usize = 2048;
@@ -964,7 +965,7 @@ mod tests {
     #[test]
     fn open_creates_schema() {
         let (_t, s) = store();
-        assert_eq!(s.schema_version().unwrap(), 6);
+        assert_eq!(s.schema_version().unwrap(), 7);
         for table in ["lists", "todos", "activity"] {
             let n: i64 = s
                 .conn
@@ -988,7 +989,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("tuido.db");
         drop(Store::open(&p).unwrap());
-        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 6);
+        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 7);
     }
 
     #[test]
@@ -1514,7 +1515,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 6);
+        assert_eq!(s.schema_version().unwrap(), 7);
         let (_, todos) = s.get_list(&key("main")).unwrap();
         assert_eq!(todos[0].status, Status::Pending);
         assert_eq!(todos[0].note.as_deref(), Some("need secret"));
@@ -1527,6 +1528,71 @@ mod tests {
             )
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// The FTS row's rowid, which changes if the trigger delete+reinserts it.
+    fn fts_rowid(s: &Store, id: &str) -> i64 {
+        s.conn
+            .query_row("SELECT rowid FROM todos_fts WHERE id = ?", [id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn fts_is_untouched_unless_an_indexed_column_changes() {
+        let (_t, mut s) = store();
+        let a = add_with(
+            &mut s,
+            NewTodo {
+                title: "OAuth callback",
+                ..NewTodo::default()
+            },
+        )
+        .unwrap();
+        let other = add_with(
+            &mut s,
+            NewTodo {
+                title: "other",
+                ..NewTodo::default()
+            },
+        )
+        .unwrap();
+        let (a_row, other_row) = (fts_rowid(&s, &a.id), fts_rowid(&s, &other.id));
+        let caller = Caller {
+            actor: "u",
+            agent: None,
+        };
+        // A status change rewrites every column in the UPDATE but changes
+        // none of the indexed ones.
+        s.update_todo(
+            &key("main"),
+            &a.id,
+            TodoChanges {
+                status: Some(Status::Done),
+                ..Default::default()
+            },
+            caller,
+        )
+        .unwrap();
+        assert_eq!(fts_rowid(&s, &a.id), a_row, "status change left the index");
+        assert_eq!(fts_rowid(&s, &other.id), other_row);
+        // A real change to an indexed column still reindexes that row only.
+        s.update_todo(
+            &key("main"),
+            &a.id,
+            TodoChanges {
+                title: Some("Token refresh"),
+                ..Default::default()
+            },
+            caller,
+        )
+        .unwrap();
+        assert_eq!(fts_rowid(&s, &other.id), other_row);
+        let hits = |q: &str, s: &Store| s.search(&key("main"), q, false, true, 10).unwrap();
+        assert_eq!(hits("refresh", &s).len(), 1);
+        assert!(hits("oauth", &s).is_empty());
+        assert_eq!(hits("other", &s).len(), 1);
     }
 
     #[test]

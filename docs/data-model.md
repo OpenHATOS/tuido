@@ -3,8 +3,8 @@
 Types: `crates/tuido-core/src/model.rs`. Schema:
 `crates/tuido-service/migrations/` (`0001_init.sql`, then
 `0002_links_url_description_search.sql`, `0003_notes.sql`,
-`0004_agents_claims.sql`, `0005_resources.sql`, `0006_idea_batches.sql`; the
-database is at schema version 6).
+`0004_agents_claims.sql`, `0005_resources.sql`, `0006_idea_batches.sql`, `0007_fts_update_only_when_indexed_changes.sql`; the
+database is at schema version 7).
 
 ## List keys
 
@@ -85,7 +85,8 @@ Migration 0002 turned every stored `blocked` into `pending`, keeping notes.
 step by triggers. It's a self-contained FTS table keyed by an unindexed `id`
 column, not an external-content index: `todos` has a TEXT primary key, so its
 implicit rowid can change on `VACUUM`, which would silently break an index
-keyed on it.
+keyed on it. The update trigger fires only when one of the four indexed
+values actually changes, so a status change or a reorder leaves the index alone.
 
 Queries are words, not FTS syntax: each word matches as a prefix (`secr`
 finds `secret`), all words are required, and quotes, `*`, `AND`/`OR`/`NEAR`
