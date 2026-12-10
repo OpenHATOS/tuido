@@ -48,6 +48,8 @@ fn run(args: Args) -> Result<(), ServiceError> {
     let cfg = config::load(&paths.config)?;
 
     if args.daemon {
+        // The child runs telemetry::init; validate here so a bad [otel] fails the parent.
+        cfg.otel.settings()?;
         let log = OpenOptions::new()
             .create(true)
             .append(true)

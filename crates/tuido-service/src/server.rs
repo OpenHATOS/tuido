@@ -112,6 +112,8 @@ pub async fn serve(
                 let (stream, _) = accepted?;
                 let state = state.clone();
                 tokio::spawn(async move {
+                    // `e` is only I/O or serialization: it must never carry store
+                    // errors (they name todos by title), since this reaches OTLP at debug.
                     if let Err(e) = connection(state, stream).await {
                         tracing::debug!("connection ended: {e}");
                     }

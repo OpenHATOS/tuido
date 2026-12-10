@@ -74,9 +74,8 @@ version = 1
 
 With `[otel] endpoint` set, `tuido`, `tuido-mcp` and `tuido-service` send
 spans, metrics and logs to that OTLP collector. With no endpoint nothing is
-exported and nothing connects anywhere. An invalid `[otel]` value (unknown
-protocol, `sample_ratio` outside 0..=1, a non-`http://` endpoint, an empty
-header name) is a startup error: `<binary>: invalid [otel] config: ...`, exit
+exported and nothing connects anywhere. An invalid `[otel]` value (`sample_ratio`
+outside 0..=1, a non-`http://` endpoint, an empty or invalid header) is a startup error: `<binary>: invalid [otel] config: ...`, exit
 1. An unreachable collector is never an error; exports are batched on
 background threads, time out after 2 seconds, and never block a request.
 
@@ -85,10 +84,11 @@ background threads, time out after 2 seconds, and never block a request.
   a global setting in your shell does not start exporting.
 - **Plain `http://` only.** `https://` is refused: there is no TLS support.
   Run a local collector and let it forward over TLS.
-- **Header caveat.** With export on, the OpenTelemetry SDK merges the
-  `OTEL_EXPORTER_OTLP_HEADERS` env var into the HTTP exporter's headers, and
-  the env value wins on a key conflict. The SDK also reads
-  its batching tuning vars (`OTEL_BSP_*`, `OTEL_METRIC_EXPORT_INTERVAL`).
+- **Header caveat.** Those env vars cannot enable export or set the
+  endpoint or resource, but with export on the OpenTelemetry SDK may still read
+  `OTEL_EXPORTER_OTLP_HEADERS` (and the per-signal `*_HEADERS`) and
+  `OTEL_EXPORTER_OTLP_*COMPRESSION` on both protocols; the env header value
+  wins on a key conflict. The SDK also reads its batching tuning vars (`OTEL_BSP_*`, `OTEL_METRIC_EXPORT_INTERVAL`).
 - **Never exported:** todo titles, notes, descriptions, URLs, search queries,
   notes bodies and service error messages. Spans, logs and metrics carry only
   ids, request types, actors, list keys (project and branch), error codes,

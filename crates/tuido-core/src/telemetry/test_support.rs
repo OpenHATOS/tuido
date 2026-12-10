@@ -228,6 +228,12 @@ pub struct SpanCapture {
 
 impl SpanCapture {
     pub fn start() -> SpanCapture {
+        // With a single live dispatcher tracing-core computes a callsite's interest from
+        // the registering thread's default alone, so a test thread with no capture could
+        // cache `Interest::never` for a shared span callsite. A second, process-lifetime
+        // dispatcher forces the merged-interest path.
+        static PIN: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        PIN.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
         let exporter = InMemorySpanExporter::default();
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())

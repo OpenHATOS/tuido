@@ -87,8 +87,10 @@ endpoint or resource. When it is off, no exporter, socket or thread exists.
   request or hangs a process. An invalid `[otel]` value (bad protocol,
   ratio, non-`http://` endpoint or header) is a startup error; an
   unreachable endpoint is not. Only plain `http://` is supported: run a
-  local collector for TLS. With export on, the SDK merges
-  `OTEL_EXPORTER_OTLP_HEADERS` into HTTP exporter headers and the env value
+  local collector for TLS. Standard `OTEL_EXPORTER_OTLP_*` env vars cannot
+  enable export or set the endpoint or resource, but with export on the SDK may
+  still read `OTEL_EXPORTER_OTLP_HEADERS` (and per-signal `*_HEADERS`) and
+  `OTEL_EXPORTER_OTLP_*COMPRESSION` on both protocols; the env header value
   wins on a key conflict.
 - **Trace context.** `Envelope.traceparent` carries the caller's W3C trace
   context across the socket so service spans join the client's trace; see

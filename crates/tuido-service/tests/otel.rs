@@ -465,3 +465,27 @@ fn replace(bin: &Path, from: &Path) {
     copy_executable(from, &new);
     fs::rename(&new, bin).unwrap();
 }
+
+#[test]
+fn daemon_with_invalid_otel_config_exits_1() {
+    let tmp = tempdir();
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(
+        home.join("config.toml"),
+        "[otel]\nendpoint = \"https://x\"\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tuido-service"))
+        .arg("--daemon")
+        .env("TUIDO_HOME", &home)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("tuido-service: invalid [otel] config:"),
+        "{err}"
+    );
+}
