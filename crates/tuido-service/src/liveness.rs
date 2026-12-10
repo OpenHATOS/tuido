@@ -21,17 +21,27 @@ pub fn process_start(pid: u32) -> Option<String> {
     rest.split_whitespace().nth(19).map(str::to_owned)
 }
 
+/// The state letter (field 3) of a `/proc/<pid>/stat` line: `R`, `S`, `Z`, ...
+pub fn stat_state(stat: &str) -> Option<char> {
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().next()?.chars().next()
+}
+
 #[cfg(not(target_os = "linux"))]
 pub fn process_start(_pid: u32) -> Option<String> {
     None
 }
 
-/// Whether process `pid` is running, and (when `start` is known) is still the
-/// same process that started at `start`, not a reused pid. Off Linux there is
+/// Whether process `pid` is running (not a zombie), and (when `start` is
+/// known) is still the same process that started at `start`, not a reused pid. Off Linux there is
 /// no check and the heartbeat timeout decides.
 #[cfg(target_os = "linux")]
 pub fn host_alive(pid: u32, start: Option<&str>) -> bool {
-    if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+    // An exited but unreaped process (a zombie) keeps its /proc entry.
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    if stat_state(&stat) == Some('Z') {
         return false;
     }
     match start {
@@ -60,12 +70,15 @@ pub struct GcPlan {
     pub gone: Vec<(String, &'static str)>,
     /// The clock jumped (suspend): refresh everyone instead of releasing.
     pub touch_all: bool,
+    /// Agents to refresh: on the first tick, every one whose host is alive
+    /// (the service may have been down, so their last_seen is stale).
+    pub touch: Vec<String>,
 }
 
 /// Decide a tick. If the previous tick was more than two `tick`s ago the
 /// machine slept and no heartbeat could have arrived: release nobody. On the
 /// first tick (`prev_tick` is `None`) the service may just have been down, so
-/// only dead hosts are released, never timeouts.
+/// only dead hosts are released, never timeouts, and live hosts are touched.
 pub fn plan_gc(
     now: DateTime<Utc>,
     prev_tick: Option<DateTime<Utc>>,
@@ -79,6 +92,7 @@ pub fn plan_gc(
         return GcPlan {
             gone: Vec::new(),
             touch_all: true,
+            touch: Vec::new(),
         };
     }
     let gone = agents
@@ -93,9 +107,22 @@ pub fn plan_gc(
             }
         })
         .collect();
+    // First tick: no heartbeat could reach a stopped service, so a live
+    // host's agent gets a fresh last_seen; otherwise the next tick would
+    // time out everyone the downtime made stale.
+    let touch = if prev_tick.is_none() {
+        agents
+            .iter()
+            .filter(|a| a.host_alive)
+            .map(|a| a.id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     GcPlan {
         gone,
         touch_all: false,
+        touch,
     }
 }
 
@@ -157,6 +184,11 @@ fn gc_once(
         if let Err(e) = store.touch_all(now) {
             tracing::warn!("agent gc: {e}");
         }
+    }
+    if !plan.touch.is_empty()
+        && let Err(e) = store.touch_agents(&plan.touch, now)
+    {
+        tracing::warn!("agent gc: {e}");
     }
     let mut released = Released::default();
     for (id, reason) in &plan.gone {
@@ -276,6 +308,100 @@ mod tests {
         let plan = plan_gc(now, None, TICK, T, &agents);
         assert!(!plan.touch_all);
         assert_eq!(plan.gone, vec![("dead".to_string(), "exited")]);
+        // The service may have been down: live hosts get a fresh last_seen.
+        assert_eq!(plan.touch, vec!["stale".to_string()]);
+        // Later ticks touch nobody.
+        let plan = plan_gc(now, Some(now - secs(30)), TICK, T, &agents);
+        assert!(plan.touch.is_empty());
+    }
+
+    fn gc_state() -> (tempfile::TempDir, State) {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(&t.path().join("tuido.db")).unwrap();
+        (t, State::new(store))
+    }
+
+    fn register_host(state: &State, id: &str, host_pid: u32, at: DateTime<Utc>) {
+        let k = tuido_core::model::ListKey {
+            project: "/r/.git".into(),
+            branch: Some("main".into()),
+        };
+        let start = process_start(host_pid);
+        state
+            .store
+            .lock()
+            .unwrap()
+            .register_agent(
+                crate::agents::AgentReg {
+                    id,
+                    key: &k,
+                    pid: host_pid,
+                    host_pid,
+                    host_start: start.as_deref(),
+                    hc_terminal: None,
+                    idea_batch: None,
+                },
+                "claude",
+                at,
+            )
+            .unwrap();
+    }
+
+    fn live_ids(state: &State) -> Vec<String> {
+        let s = state.store.lock().unwrap();
+        s.live_agents().unwrap().into_iter().map(|a| a.id).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_downtime_does_not_time_out_live_agents() {
+        let (_t, state) = gc_state();
+        let now = t0() + chrono::Duration::minutes(20);
+        // Heard from 20 min ago (the service was down), host still running.
+        register_host(&state, "live", std::process::id(), t0());
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = dead.id();
+        dead.wait().unwrap();
+        register_host(&state, "dead", dead_pid, t0());
+        let mut prune = None;
+        gc_once(&state, now, None, TICK, T, &mut prune);
+        assert_eq!(live_ids(&state), ["live"]);
+        let next = now + secs(30);
+        gc_once(&state, next, Some(now), TICK, T, &mut prune);
+        assert_eq!(
+            live_ids(&state),
+            ["live"],
+            "second tick timed out a live agent"
+        );
+    }
+
+    #[test]
+    fn stat_state_reads_field_three() {
+        assert_eq!(stat_state("42 (a) b) Z 1 2 3"), Some('Z'));
+        assert_eq!(stat_state("42 (sleep) S 1 2 3"), Some('S'));
+        assert_eq!(stat_state("garbage"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_alive_treats_zombie_as_dead() {
+        // Exited but not reaped: a zombie keeps its /proc entry.
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let start = process_start(pid);
+        let mut zombie = false;
+        for _ in 0..200 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+            if stat_state(&stat) == Some('Z') {
+                zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(zombie, "child never became a zombie");
+        assert!(!host_alive(pid, None));
+        assert!(!host_alive(pid, start.as_deref()));
+        child.wait().unwrap();
     }
 
     #[test]

@@ -56,8 +56,9 @@ the user changes it from the CLI/TUI (`tuido unclaim`, `C`). Compact todos
 carry `claimed_by` while claimed.
 
 **Footer.** Every successful reply may end with a final text block of lines
-beginning `tuido: `: notices for this agent (claims released, a message from
-the user, list-wide nudges, joined with ` · `). They are delivered once, are
+beginning `tuido: `: notices for this agent, joined with ` · `. Today these
+are claim-release notices and nudges queued for this agent; list-wide nudges
+arrive with later features. They are delivered once, are
 also typed into an idle agent's terminal when `hc` is available, and an error
 reply carries none (they stay pending until the next success).
 

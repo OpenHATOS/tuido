@@ -325,8 +325,9 @@ impl Store {
         match (status, caller.agent) {
             (Some(Status::InProgress), Some(agent)) => {
                 // An agent the service doesn't know (never registered, or
-                // the db was wiped): tuido-mcp re-registers on not_found.
-                if !crate::agents::agent_exists(&tx, agent)? {
+                // the db was wiped) or one marked gone: tuido-mcp
+                // re-registers on not_found. A gone agent never holds a claim.
+                if !crate::agents::agent_live(&tx, agent)? {
                     return Err(ServiceError::NotFound("agent".into()));
                 }
                 tx.execute(
@@ -2249,6 +2250,20 @@ mod tests {
             as_agent("ghost"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn starting_with_gone_agent_is_not_found() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        s.mark_gone("A", "timed out", t0()).unwrap();
+        let a = mk(&mut s, "A");
+        match set(&mut s, &a.id, Status::InProgress, as_agent("A")) {
+            Err(ServiceError::NotFound(m)) => assert_eq!(m, "agent"),
+            other => panic!("expected NotFound(agent), got {other:?}"),
+        }
+        assert_eq!(find(&s, &a.id).status, Status::Pending);
+        assert_eq!(claim_rows(&s), 0);
     }
 
     #[test]

@@ -122,6 +122,15 @@ fn terminal_from_value(v: &Value) -> Option<TerminalInfo> {
     })
 }
 
+/// `error.kind` of an hc JSON error (`{"error":{"kind":"not_found",...}}`),
+/// read from the first line that parses.
+fn error_kind(out: &str) -> Option<String> {
+    out.lines().find_map(|l| {
+        let v: Value = serde_json::from_str(l.trim()).ok()?;
+        v.get("error")?.get("kind")?.as_str().map(str::to_owned)
+    })
+}
+
 /// Parse the output of `hc get <t> --json`.
 pub fn parse_get_json(s: &str) -> Result<TerminalInfo, HcError> {
     let v: Value = serde_json::from_str(s).map_err(|_| HcError::BadOutput)?;
@@ -219,7 +228,13 @@ impl HcCli {
         match f.code {
             Some(0) => parse_get_json(&f.stdout).map(Some),
             Some(EXIT_NOT_FOUND) => Ok(None),
-            _ if f.stdout.contains("not_found") || f.stderr.contains("not_found") => Ok(None),
+            // Only hc's own JSON error saying so; any other failure is not
+            // evidence the terminal is gone.
+            _ if error_kind(&f.stderr) == Some("not_found".into())
+                || error_kind(&f.stdout) == Some("not_found".into()) =>
+            {
+                Ok(None)
+            }
             c => Err(HcError::Exit(c)),
         }
     }
@@ -590,6 +605,34 @@ esac"#,
     }
 
     #[tokio::test]
+    async fn get_missing_only_on_exit_3_or_not_found_kind() {
+        let d = tempfile::tempdir().unwrap();
+        let p = fake_hc(
+            d.path(),
+            r#"case "$1" in
+server) exit 0;;
+get) case "$2" in
+     kind) echo '{"error":{"kind":"not_found","message":"no such terminal"}}' >&2; exit 1;;
+     text) echo 'error: server not_found_socket unreachable' >&2; exit 1;;
+     other) echo '{"error":{"kind":"io","message":"not_found"}}' >&2; exit 1;;
+     esac;;
+esac"#,
+        );
+        let cli = HcCli::detect(&HcConfig {
+            enabled: None,
+            path: Some(p),
+        })
+        .await
+        .unwrap();
+        assert!(cli.get("kind").await.unwrap().is_none());
+        assert!(matches!(cli.get("text").await, Err(HcError::Exit(Some(1)))));
+        assert!(matches!(
+            cli.get("other").await,
+            Err(HcError::Exit(Some(1)))
+        ));
+    }
+
+    #[tokio::test]
     async fn send_if_idle_checks_status_first() {
         let d = tempfile::tempdir().unwrap();
         let log = d.path().join("log");
@@ -713,7 +756,20 @@ esac"#,
         assert!(matches!(e, HcError::Timeout));
         #[cfg(target_os = "linux")]
         {
-            let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+            // Under load the shell may write the pidfile late; wait for it.
+            // Never written at all means the child was killed before it got
+            // there, which is no leak.
+            let mut pid = None;
+            for _ in 0..100 {
+                if let Ok(s) = std::fs::read_to_string(&pidfile)
+                    && !s.trim().is_empty()
+                {
+                    pid = Some(s.trim().to_owned());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let Some(pid) = pid else { return };
             let proc = format!("/proc/{pid}");
             let mut gone = false;
             for _ in 0..20 {

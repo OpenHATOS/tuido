@@ -345,4 +345,6 @@ fn unclaim_by_short_id() {
     let out = h.ok(&["unclaim", &id], None);
     assert!(out.contains("unclaimed"), "{out}");
     assert!(!h.ok(&["ls"], None).contains('⚑'));
+    let out = h.ok(&["unclaim", &id], None);
+    assert_eq!(out.trim(), format!("not claimed: {id}"), "{out}");
 }

@@ -406,7 +406,7 @@ fn run(
         // agent's release notices stay pending for the footer below, so an
         // error reply doesn't lose them. Never fails the request.
         let r = store
-            .revive(a, actor, Utc::now())
+            .revive(a, Utc::now())
             .and_then(|outcome| returned(&store, a, outcome, fx));
         if let Err(e) = r {
             tracing::warn!(agent = %a, code = e.code().as_str(), "request heartbeat failed");
@@ -675,7 +675,7 @@ fn execute(
         // Revive, not consume: the heartbeat loop runs in the background with
         // no reply to show notices in, so release notices stay pending for
         // the agent's next successful reply.
-        Request::Heartbeat { agent_id } => match store.revive(&agent_id, actor, Utc::now())? {
+        Request::Heartbeat { agent_id } => match store.revive(&agent_id, Utc::now())? {
             HeartbeatOutcome::Unknown => return Err(ServiceError::NotFound("agent".into())),
             outcome => {
                 returned(store, &agent_id, outcome, fx)?;
@@ -1026,6 +1026,49 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(matches!(rx.try_recv(), Ok(Event::TodoChanged { .. })));
+    }
+
+    #[tokio::test]
+    async fn requests_and_heartbeats_keep_the_registered_actor() {
+        let (_t, state) = state();
+        let reg = Request::RegisterAgent {
+            agent_id: "a1".into(),
+            key: key(),
+            pid: 1,
+            host_pid: std::process::id(),
+            hc_terminal: None,
+            idea_batch: None,
+        };
+        let as_actor = |req: Request, actor: &str| Envelope {
+            agent: Some("a1".into()),
+            actor: actor.into(),
+            ..env(req, None)
+        };
+        let r = handle(&state, as_actor(reg, "test:x"));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok), "{r:?}");
+        handle(&state, as_actor(Request::GetList { key: key() }, "reader"));
+        let hb = Request::Heartbeat {
+            agent_id: "a1".into(),
+        };
+        let r = handle(&state, as_actor(hb, "reader"));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok), "{r:?}");
+        let r = handle(
+            &state,
+            env(
+                Request::ListAgents {
+                    key: key(),
+                    all: false,
+                },
+                None,
+            ),
+        );
+        match &r.body {
+            ReplyBody::Ok(Response::Agents { agents }) => {
+                assert_eq!(agents.len(), 1);
+                assert_eq!(agents[0].actor, "test:x");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -221,39 +221,29 @@ impl Store {
         Ok(())
     }
 
-    /// The explicit `Heartbeat`: a gone agent comes back and its release
-    /// notices are handed over (marked delivered) in `Returned`.
-    pub fn heartbeat(
-        &mut self,
-        id: &str,
-        actor: &str,
-        now: DateTime<Utc>,
-    ) -> Result<HeartbeatOutcome> {
-        self.heartbeat_inner(id, actor, now, true)
+    /// A heartbeat: a gone agent comes back and its release notices are
+    /// handed over (marked delivered) in `Returned`. Leaves the agent's
+    /// actor alone: only `register_agent` sets it.
+    pub fn heartbeat(&mut self, id: &str, now: DateTime<Utc>) -> Result<HeartbeatOutcome> {
+        self.heartbeat_inner(id, now, true)
     }
 
     /// Like `heartbeat`, but a returning agent's release notices stay pending
     /// (`Returned { released }` is empty), for a successful reply's notices.
-    pub fn revive(
-        &mut self,
-        id: &str,
-        actor: &str,
-        now: DateTime<Utc>,
-    ) -> Result<HeartbeatOutcome> {
-        self.heartbeat_inner(id, actor, now, false)
+    pub fn revive(&mut self, id: &str, now: DateTime<Utc>) -> Result<HeartbeatOutcome> {
+        self.heartbeat_inner(id, now, false)
     }
 
     fn heartbeat_inner(
         &mut self,
         id: &str,
-        actor: &str,
         now: DateTime<Utc>,
         consume: bool,
     ) -> Result<HeartbeatOutcome> {
         let tx = self.conn.transaction()?;
         let live = tx.execute(
-            "UPDATE agents SET last_seen = ?, actor = ? WHERE id = ? AND gone_at IS NULL",
-            params![now, actor, id],
+            "UPDATE agents SET last_seen = ? WHERE id = ? AND gone_at IS NULL",
+            params![now, id],
         )?;
         if live > 0 {
             tx.commit()?;
@@ -283,8 +273,8 @@ impl Store {
             }
         }
         tx.execute(
-            "UPDATE agents SET gone_at = NULL, last_seen = ?, actor = ? WHERE id = ?",
-            params![now, actor, id],
+            "UPDATE agents SET gone_at = NULL, last_seen = ? WHERE id = ?",
+            params![now, id],
         )?;
         tx.commit()?;
         Ok(HeartbeatOutcome::Returned { released })
@@ -339,10 +329,9 @@ impl Store {
             out.claims.push((key, todo_id, title));
         }
         if !out.claims.is_empty() {
-            let titles: Vec<String> = out.claims.iter().map(|c| format!("\"{}\"", c.2)).collect();
             let text = format!(
                 "tuido: your claims were released ({reason}): {}; claim again before resuming",
-                titles.join(", ")
+                title_list(out.claims.iter().map(|c| c.2.as_str()))
             );
             tx.execute(
                 "INSERT INTO nudges (id, agent_id, text, created_at) VALUES (?, ?, ?, ?)",
@@ -420,9 +409,35 @@ impl Store {
         Ok(())
     }
 
-    /// Delete agents gone before `before`, with their nudges. Returns how many agents.
+    /// Refresh the live agents in `ids` (the first GC tick after a start).
+    pub fn touch_agents(&mut self, ids: &[String], now: DateTime<Utc>) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for id in ids {
+            tx.execute(
+                "UPDATE agents SET last_seen = ? WHERE id = ? AND gone_at IS NULL",
+                params![now, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Delete agents gone before `before`, with their nudges and any claims
+    /// they still hold (`mark_gone` released them, and a gone agent can't
+    /// claim, so normally none), plus list-level nudges delivered before
+    /// `before`. Returns how many agents.
     pub fn prune_gone(&mut self, before: DateTime<Utc>) -> Result<usize> {
         let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM claims WHERE agent_id IN \
+             (SELECT id FROM agents WHERE gone_at IS NOT NULL AND gone_at < ?)",
+            [before],
+        )?;
+        tx.execute(
+            "DELETE FROM nudges WHERE agent_id IS NULL AND delivered_at IS NOT NULL \
+             AND delivered_at < ?",
+            [before],
+        )?;
         tx.execute(
             "DELETE FROM nudges WHERE agent_id IN \
              (SELECT id FROM agents WHERE gone_at IS NOT NULL AND gone_at < ?)",
@@ -487,15 +502,31 @@ impl Store {
     }
 }
 
+/// At most three quoted titles, then "and N more".
+fn title_list<'a>(titles: impl ExactSizeIterator<Item = &'a str>) -> String {
+    const SHOWN: usize = 3;
+    let n = titles.len();
+    let shown: Vec<String> = titles.take(SHOWN).map(|t| format!("\"{t}\"")).collect();
+    let mut out = shown.join(", ");
+    if n > SHOWN {
+        out.push_str(&format!(" and {} more", n - SHOWN));
+    }
+    out
+}
+
 /// `hc_state` values that mean the agent is idle (apps differ).
 pub fn is_idle_state(s: &str) -> bool {
     matches!(s, "idle" | "done")
 }
 
-/// Whether an agent row exists (live or gone).
-pub(crate) fn agent_exists(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
+/// Whether a live (not gone) agent `id` exists.
+pub(crate) fn agent_live(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
     Ok(conn
-        .query_row("SELECT 1 FROM agents WHERE id = ?", [id], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM agents WHERE id = ? AND gone_at IS NULL",
+            [id],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some())
 }
@@ -526,6 +557,16 @@ impl Store {
         Ok(stmt
             .query_map([t], agent_from_row)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A nudge was just typed into the agent's terminal: count it busy
+    /// (`working`, no `idle_since`) until hc reports its next idle transition.
+    pub fn mark_nudged(&mut self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agents SET hc_state = 'working', idle_since = NULL WHERE id = ?",
+            [id],
+        )?;
+        Ok(())
     }
 
     /// Record when the agent last turned idle.
@@ -658,7 +699,7 @@ mod tests {
     fn heartbeat_unknown_agent() {
         let (_t, mut s) = store();
         assert_eq!(
-            s.heartbeat("nope", "x", t0()).unwrap(),
+            s.heartbeat("nope", t0()).unwrap(),
             HeartbeatOutcome::Unknown
         );
     }
@@ -668,10 +709,7 @@ mod tests {
         let (_t, mut s) = store();
         s.register_agent(reg("a1", &key("a")), "c", t0()).unwrap();
         let later = t0() + Duration::seconds(60);
-        assert_eq!(
-            s.heartbeat("a1", "c", later).unwrap(),
-            HeartbeatOutcome::Alive
-        );
+        assert_eq!(s.heartbeat("a1", later).unwrap(), HeartbeatOutcome::Alive);
         assert_eq!(s.live_agents().unwrap()[0].last_seen, later);
     }
 
@@ -684,7 +722,7 @@ mod tests {
         s.mark_gone("a1", "timed out", t0() + Duration::minutes(6))
             .unwrap();
         let back = t0() + Duration::minutes(7);
-        match s.heartbeat("a1", "claude", back).unwrap() {
+        match s.heartbeat("a1", back).unwrap() {
             HeartbeatOutcome::Returned { released } => {
                 assert_eq!(released.len(), 1);
                 assert!(released[0].starts_with("tuido: "));
@@ -695,10 +733,7 @@ mod tests {
         assert_eq!(s.list_agents(Some(&k)).unwrap().len(), 1);
         // delivered through the heartbeat, so not offered again
         assert!(s.pending_nudges_for("a1").unwrap().is_empty());
-        assert_eq!(
-            s.heartbeat("a1", "claude", back).unwrap(),
-            HeartbeatOutcome::Alive
-        );
+        assert_eq!(s.heartbeat("a1", back).unwrap(), HeartbeatOutcome::Alive);
     }
 
     #[test]
@@ -757,6 +792,71 @@ mod tests {
                 )
             );
         }
+    }
+
+    #[test]
+    fn mark_gone_notice_lists_at_most_three_titles() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("a1", &k), "claude", t0()).unwrap();
+        for (i, title) in ["One", "Two", "Three", "Four", "Five"].iter().enumerate() {
+            claimed(&mut s, &k, title, "a1", t0() + Duration::seconds(i as i64));
+        }
+        s.mark_gone("a1", "timed out", t0() + Duration::minutes(1))
+            .unwrap();
+        assert_eq!(
+            nudge_text(&s, "a1"),
+            "tuido: your claims were released (timed out): \"One\", \"Two\", \"Three\" and 2 more; claim again before resuming"
+        );
+    }
+
+    #[test]
+    fn prune_gone_drops_old_delivered_list_nudges() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("a1", &k), "c", t0()).unwrap();
+        let old = s
+            .add_nudge(NudgeTarget::List(&k), "tuido: old", t0())
+            .unwrap();
+        s.deliver_nudge(&old, "a1", t0()).unwrap();
+        s.add_nudge(NudgeTarget::List(&k), "tuido: waiting", t0())
+            .unwrap();
+        let recent = s
+            .add_nudge(
+                NudgeTarget::List(&k),
+                "tuido: recent",
+                t0() + Duration::days(8),
+            )
+            .unwrap();
+        s.deliver_nudge(&recent, "a1", t0() + Duration::days(8))
+            .unwrap();
+        s.prune_gone(t0() + Duration::days(7)).unwrap();
+        let mut texts: Vec<String> = s
+            .conn
+            .prepare("SELECT text FROM nudges")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        texts.sort();
+        assert_eq!(texts, ["tuido: recent", "tuido: waiting"]);
+    }
+
+    #[test]
+    fn prune_gone_survives_a_claim_left_by_a_gone_agent() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("old", &k), "c", t0()).unwrap();
+        s.mark_gone("old", "timed out", t0()).unwrap();
+        // A claim row a gone agent should never hold; prune must not trip the FK.
+        claimed(&mut s, &k, "T", "old", t0());
+        assert_eq!(s.prune_gone(t0() + Duration::days(7)).unwrap(), 1);
+        let claims: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM claims", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(claims, 0);
     }
 
     #[test]
@@ -862,21 +962,15 @@ mod tests {
         claimed(&mut s, &k, "Fix the parser", "a1", t0());
         s.mark_gone("a1", "timed out", t0()).unwrap();
         assert_eq!(
-            s.revive("a1", "claude", t0()).unwrap(),
+            s.revive("a1", t0()).unwrap(),
             HeartbeatOutcome::Returned { released: vec![] }
         );
         assert_eq!(s.list_agents(Some(&k)).unwrap().len(), 1);
         let p = s.pending_nudges_for("a1").unwrap();
         assert_eq!(p.len(), 1);
         assert!(p[0].1.contains("Fix the parser"));
-        assert_eq!(
-            s.revive("a1", "claude", t0()).unwrap(),
-            HeartbeatOutcome::Alive
-        );
-        assert_eq!(
-            s.revive("nope", "claude", t0()).unwrap(),
-            HeartbeatOutcome::Unknown
-        );
+        assert_eq!(s.revive("a1", t0()).unwrap(), HeartbeatOutcome::Alive);
+        assert_eq!(s.revive("nope", t0()).unwrap(), HeartbeatOutcome::Unknown);
     }
 
     #[test]

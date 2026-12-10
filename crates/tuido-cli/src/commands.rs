@@ -190,10 +190,9 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
         Command::Unclaim { id } => {
             let list = todos(&mut c, &key).await?;
             let id = resolve_id(&list, &id)?;
-            let title = list
-                .iter()
-                .find(|t| t.id == id)
-                .map_or_else(String::new, |t| t.title.clone());
+            let before = list.iter().find(|t| t.id == id);
+            let title = before.map_or_else(String::new, |t| t.title.clone());
+            let was_claimed = before.is_some_and(|t| t.claimed_by.is_some());
             c.call(
                 USER,
                 Request::Unclaim {
@@ -202,7 +201,11 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
                 },
             )
             .await?;
-            println!("unclaimed {}  {title}", short_id(&id));
+            if was_claimed {
+                println!("unclaimed {}  {title}", short_id(&id));
+            } else {
+                println!("not claimed: {}", short_id(&id));
+            }
         }
         Command::Notes { action } => {
             let body = match c.call(USER, Request::GetNotes { key: key.clone() }).await? {

@@ -487,6 +487,9 @@ fn compact_todo(t: &Todo) -> serde_json::Value {
     if t.description.is_some() {
         v["has_description"] = true.into();
     }
+    if let Some(c) = &t.claimed_by {
+        v["claimed_by"] = c.clone().into();
+    }
     v
 }
 
@@ -854,6 +857,14 @@ mod tests {
         assert_eq!(v["has_description"], true);
         assert!(v.get("description").is_none());
         assert!(v.get("list_id").is_none() && v.get("created_at").is_none());
+    }
+
+    #[test]
+    fn compact_carries_claimed_by_only_when_set() {
+        let mut t = todo("a", None);
+        assert!(compact_todo(&t).get("claimed_by").is_none());
+        t.claimed_by = Some("claude:x".into());
+        assert_eq!(compact_todo(&t)["claimed_by"], "claude:x");
     }
 
     #[test]

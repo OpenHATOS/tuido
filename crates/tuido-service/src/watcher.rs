@@ -176,20 +176,25 @@ pub(crate) fn record(
 /// line (`tuido: a · b`), with one `send_if_idle`, so at most one send per
 /// idle transition (never type mid-turn). They are marked delivered before
 /// sending, so no one else types or shows them too, and put back if hc
-/// refuses, fails, or the task is aborted mid-send. Returns how many nudges
-/// went out.
+/// refuses, fails, or the task is aborted mid-send. Only for an agent whose
+/// stored `hc_state` is idle; a send stores `working`. Returns how many
+/// nudges went out.
 pub async fn try_nudge(state: &State, herdr: &dyn Herdr, agent_id: &str) -> usize {
     let found = with_store(state, "pending_nudges", |s| {
-        let Some(t) = s
+        // Only an idle agent: after a send it counts as `working` until hc
+        // reports its next idle transition, so a second nudge waits.
+        let Some(a) = s
             .agent(agent_id)?
-            .filter(|a| a.gone_at.is_none())
-            .and_then(|a| a.hc_terminal)
+            .filter(|a| a.gone_at.is_none() && a.hc_state.as_deref().is_some_and(is_idle_state))
         else {
             return Ok(None);
         };
-        Ok(Some((t, s.pending_nudges_for(agent_id)?)))
+        let Some(t) = a.hc_terminal else {
+            return Ok(None);
+        };
+        Ok(Some((t, a.key, s.pending_nudges_for(agent_id)?)))
     });
-    let Some((terminal, pending)) = found.flatten() else {
+    let Some((terminal, key, pending)) = found.flatten() else {
         return 0;
     };
     let mut guard = Undeliver {
@@ -216,6 +221,12 @@ pub async fn try_nudge(state: &State, herdr: &dyn Herdr, agent_id: &str) -> usiz
     let line = join_nudges(&texts);
     if let Ok(SendOutcome::Sent) = herdr.send_if_idle(&terminal, &line).await {
         guard.ids.clear();
+        // The typed line starts a turn; hc will say so later. Until then
+        // nothing else may type: enqueue_nudge, lookups and watcher events
+        // all need an idle hc_state.
+        if with_store(state, "mark_nudged", |s| s.mark_nudged(agent_id)).is_some() {
+            publish(state, vec![Event::AgentsChanged { key }]);
+        }
         tracing::info!(agent = %agent_id, terminal = %terminal, sent = texts.len(), "nudged");
         return texts.len();
     }
@@ -566,6 +577,8 @@ mod tests {
         // Refused: both stay pending, still one call.
         {
             let mut s = state.store.lock().unwrap();
+            s.set_agent_hc("a1", &info("t1", "live", Some("idle")))
+                .unwrap();
             s.add_nudge(NudgeTarget::Agent("a1"), "tuido: third", t0())
                 .unwrap();
             s.add_nudge(NudgeTarget::Agent("a1"), "tuido: fourth", t0())
@@ -614,6 +627,34 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(fake.sends().is_empty());
         assert_eq!(pending(&state, "a1"), 1);
+    }
+
+    #[tokio::test]
+    async fn one_send_per_idle_transition_across_enqueues() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "idle");
+        enqueue_nudge(&state, NudgeTarget::Agent("a1"), "tuido: first").unwrap();
+        eventually("a send", || fake.sends().len() == 1).await;
+        eventually("delivery", || pending(&state, "a1") == 0).await;
+        // hc hasn't reported the new turn yet: the agent counts as busy.
+        assert_eq!(hc_state(&state, "a1").as_deref(), Some("working"));
+        enqueue_nudge(&state, NudgeTarget::Agent("a1"), "tuido: second").unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(fake.sends().len(), 1, "typed twice in one idle window");
+        assert_eq!(pending(&state, "a1"), 1);
+        // try_nudge on its own also refuses until the next idle transition.
+        assert_eq!(try_nudge(&state, &*fake, "a1").await, 0);
+        assert_eq!(fake.sends().len(), 1);
+
+        let w = info("t1", "live", Some("working"));
+        assert!(!on_terminal(&state, "a1", Ok(Some(w)), t0()));
+        let i = info("t1", "live", Some("idle"));
+        assert!(on_terminal(&state, "a1", Ok(Some(i)), t0()));
+        assert_eq!(try_nudge(&state, &*fake, "a1").await, 1);
+        assert_eq!(
+            fake.sends()[1],
+            ("t1".to_string(), "tuido: second".to_string())
+        );
     }
 
     #[tokio::test]
