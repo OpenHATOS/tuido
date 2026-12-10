@@ -4,6 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::Value;
+use tuido_core::telemetry::test_support::FakeCollector;
 
 /// Drive `tuido-mcp` over stdio: handshake, list tools, call one tool. The
 /// service binary is configured to a path that does not exist, so the tool
@@ -108,4 +109,125 @@ fn lists_tools_without_service() {
     drop(send);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Run one failing `add_todo` through `tuido-mcp` with OTLP export on, then
+/// close stdin and wait for a clean exit. `TUIDO_LOG` is set only when given.
+fn export_run(c: &FakeCollector, title: &str, log: Option<&str>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[service]\npath = \"/nonexistent/tuido-service\"\n[otel]\nendpoint = \"{}\"\n",
+            c.endpoint()
+        ),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuido-mcp"));
+    cmd.env("TUIDO_HOME", &home)
+        .env_remove("TUIDO_LOG")
+        .current_dir(tmp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(l) = log {
+        cmd.env("TUIDO_LOG", l);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { break };
+            let v: Value = serde_json::from_str(&line).expect("stdout must carry only JSON-RPC");
+            if tx.send(v).is_err() {
+                break;
+            }
+        }
+    });
+    let mut send = |v: &str| {
+        stdin.write_all(v.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    };
+    let wait_for = |id: u64| loop {
+        let v = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for reply");
+        if v["id"] == id {
+            return v;
+        }
+    };
+    send(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#,
+    );
+    wait_for(1);
+    send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+    let call = serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "add_todo", "arguments": {"title": title}}
+    });
+    send(&call.to_string());
+    let reply = wait_for(2);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+
+    drop(send);
+    drop(stdin);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            assert!(st.success(), "{st:?}");
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("tuido-mcp did not exit after stdin closed");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn tool_calls_are_exported() {
+    let c = FakeCollector::start();
+    export_run(&c, "Mcp secret 41d", None);
+    assert!(
+        c.wait_until(Duration::from_secs(5), |c| c
+            .spans()
+            .iter()
+            .any(|s| s.name == "add_todo")),
+        "{:?}",
+        c.spans()
+    );
+    let spans = c.spans();
+    let span = spans.iter().find(|s| s.name == "add_todo").unwrap();
+    assert_eq!(span.service, "tuido-mcp");
+    assert!(
+        span.attributes
+            .iter()
+            .any(|(k, v)| k == "outcome" && v == "error"),
+        "{span:?}"
+    );
+    assert!(c.any_body_contains("tuido.mcp.tool_calls"));
+    assert!(!c.any_body_contains("Mcp secret 41d"));
+}
+
+#[test]
+fn trace_logging_never_exports_arguments() {
+    let c = FakeCollector::start();
+    export_run(&c, "Mcp secret 7be", Some("trace"));
+    assert!(
+        c.wait_until(Duration::from_secs(5), |c| c
+            .spans()
+            .iter()
+            .any(|s| s.name == "add_todo")),
+        "{:?}",
+        c.spans()
+    );
+    assert!(!c.any_body_contains("Mcp secret 7be"));
 }

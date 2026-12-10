@@ -1,12 +1,20 @@
 //! MCP tools over the tuido service.
 
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ServerCapabilities,
+    ServerConfig,
+};
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, tool, tool_handler, tool_router};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use tracing::Instrument as _;
+use tracing::field::Empty;
 use tuido_core::client::ensure_running;
 use tuido_core::config::Config;
 use tuido_core::model::{ListKey, Status, Todo, dependents};
@@ -171,8 +179,9 @@ pub struct TuidoMcp {
     paths: Paths,
     config: Config,
     proc_id: String,
-    #[expect(dead_code, reason = "read by the tool_handler macro")]
     tool_router: ToolRouter<Self>,
+    /// `tuido.mcp.tool_calls{tool, outcome}`; a no-op unless `[otel]` is on.
+    tool_calls: Counter<u64>,
 }
 
 impl TuidoMcp {
@@ -183,6 +192,10 @@ impl TuidoMcp {
             config,
             proc_id,
             tool_router: Self::tool_router(),
+            tool_calls: opentelemetry::global::meter("tuido-mcp")
+                .u64_counter("tuido.mcp.tool_calls")
+                .with_description("MCP tool calls, by tool and outcome")
+                .build(),
         }
     }
 
@@ -219,6 +232,15 @@ impl TuidoMcp {
     async fn call(&self, actor: &str, req: Request) -> tuido_core::Result<Response> {
         let mut client = ensure_running(&self.paths, &self.config).await?;
         client.call(actor, req).await
+    }
+}
+
+/// `"error"` for a protocol error or a tool-level error result, else `"ok"`.
+fn tool_outcome(r: &Result<CallToolResponse, ErrorData>) -> &'static str {
+    match r {
+        Ok(CallToolResponse::Complete(res)) if res.is_error != Some(true) => "ok",
+        Ok(CallToolResponse::Complete(_)) | Err(_) => "error",
+        Ok(_) => "ok",
     }
 }
 
@@ -553,6 +575,35 @@ impl ServerHandler for TuidoMcp {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(INSTRUCTIONS)
     }
+
+    /// Runs the tool inside a `tool_call` span (so `ServiceClient` propagates
+    /// its traceparent) and counts it. Only the tool name and outcome are
+    /// recorded: never the arguments or any result text.
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let name = request.name.to_string();
+        let span = tracing::info_span!(
+            "tool_call",
+            otel.name = %name,
+            tool = %name,
+            outcome = Empty,
+        );
+        let tcc = ToolCallContext::new(self, request, context);
+        let result = self.tool_router.call(tcc).instrument(span.clone()).await;
+        let outcome = tool_outcome(&result);
+        span.record("outcome", outcome);
+        self.tool_calls.add(
+            1,
+            &[
+                KeyValue::new("tool", name),
+                KeyValue::new("outcome", outcome),
+            ],
+        );
+        result
+    }
 }
 
 #[cfg(test)]
@@ -658,6 +709,19 @@ mod tests {
         assert_eq!(v["description"], "full text");
         assert_eq!(v["status"], "blocked");
         assert!(todo_detail(&todos, "zz").is_none());
+    }
+
+    #[test]
+    fn tool_outcome_classifies() {
+        let ok: Result<CallToolResponse, ErrorData> =
+            Ok(CallToolResult::success(vec![ContentBlock::text("x")]).into());
+        let tool_err: Result<CallToolResponse, ErrorData> =
+            Ok(CallToolResult::error(vec![ContentBlock::text("x")]).into());
+        let proto_err: Result<CallToolResponse, ErrorData> =
+            Err(ErrorData::internal_error("x", None));
+        assert_eq!(tool_outcome(&ok), "ok");
+        assert_eq!(tool_outcome(&tool_err), "error");
+        assert_eq!(tool_outcome(&proto_err), "error");
     }
 
     #[test]

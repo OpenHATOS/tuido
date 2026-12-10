@@ -2,26 +2,35 @@
 
 use anyhow::Context;
 use rmcp::ServiceExt;
+use tuido_core::telemetry::{self, LocalLog};
 use tuido_core::{config, context, paths};
 use tuido_mcp::actor::new_proc_id;
 use tuido_mcp::server::TuidoMcp;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     let paths = paths::Paths::resolve()?;
     paths::bootstrap(&paths)?;
     let cfg = config::load(&paths.config)?;
 
-    // stdout is the MCP channel: log to stderr only.
-    let filter = tracing_subscriber::EnvFilter::try_from_env("TUIDO_LOG").unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(cfg.log.level.as_deref().unwrap_or("warn"))
-    });
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(false)
-        .init();
+    // stdout is the MCP channel: log to stderr only. Initialised outside any
+    // runtime; the guard drops after the runtime, flushing the exporters.
+    let _telemetry = telemetry::init(
+        &cfg,
+        "tuido-mcp",
+        LocalLog::Stderr {
+            default_level: "warn",
+            ansi: false,
+        },
+    )?;
 
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("cannot start the async runtime")?
+        .block_on(run(paths, cfg))
+}
+
+async fn run(paths: paths::Paths, cfg: config::Config) -> anyhow::Result<()> {
     let cwd = std::env::current_dir().context("cannot read current directory")?;
     let key = context::resolve(&cwd);
     tracing::info!(project = %key.project, branch = ?key.branch, "tuido-mcp starting");
