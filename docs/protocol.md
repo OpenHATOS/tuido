@@ -56,7 +56,7 @@ carries a `ListKey` (`{"project":"…","branch":"…"|null}`, see
 | `GetNotes` | `key` | `Notes { body, updated_at?, updated_by? }`; empty `body` and null `updated_*` before the first write. Never creates the list |
 | `SetNotes` | `key, body` | `Notes { … }` as saved; replaces the whole document, creating the list if needed. `body` over 256 KiB (262144 bytes) is `invalid` |
 | `RegisterAgent` | `key, agent_id, pid, host_pid, hc_terminal?, idea_batch?` | `Ok`; re-registering updates the agent and brings a gone one back |
-| `Heartbeat` | `agent_id` | `Ok`; `not_found` for an agent the service doesn't know (register again). A gone agent comes back, and the reply's `notices` say which claims were released |
+| `Heartbeat` | `agent_id` | `Ok`; `not_found` for an agent the service doesn't know (register again). A gone agent comes back; the reply carries no notices, and the "claims released" notice rides on its next successful reply |
 | `DeregisterAgent` | `agent_id` | `Ok`; the agent is gone and its claims are released |
 | `ListAgents` | `key, all?` | `Agents { agents: [Agent] }`; `all` includes agents that are gone |
 | `Unclaim` | `key, id` | `Todo { todo }`; releases the claim on the todo, leaving its status. The user override: refused (`invalid`) when the envelope carries `agent` |

@@ -672,7 +672,10 @@ fn execute(
             }
             (Response::Ok, Some(Event::AgentsChanged { key }))
         }
-        Request::Heartbeat { agent_id } => match store.heartbeat(&agent_id, actor, Utc::now())? {
+        // Revive, not consume: the heartbeat loop runs in the background with
+        // no reply to show notices in, so release notices stay pending for
+        // the agent's next successful reply.
+        Request::Heartbeat { agent_id } => match store.revive(&agent_id, actor, Utc::now())? {
             HeartbeatOutcome::Unknown => return Err(ServiceError::NotFound("agent".into())),
             outcome => {
                 returned(store, &agent_id, outcome, fx)?;
@@ -1118,7 +1121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn heartbeat_returned_carries_released() {
+    async fn heartbeat_revives_and_leaves_release_notice_for_the_footer() {
         let (_t, state) = state();
         register(&state, "a1");
         let id = added_id(handle(&state, env(add("Fix the parser", None), None)));
@@ -1134,6 +1137,13 @@ mod tests {
         };
         let r = handle(&state, as_agent(hb, "a1"));
         assert_eq!(r.body, ReplyBody::Ok(Response::Ok));
+        // The heartbeat loop has nowhere to show notices: they stay pending.
+        assert!(r.notices.is_empty(), "{r:?}");
+        assert_eq!(
+            state.store.lock().unwrap().list_agents(None).unwrap().len(),
+            1
+        );
+        let r = handle(&state, as_agent(Request::GetList { key: key() }, "a1"));
         assert_eq!(r.notices.len(), 1, "{r:?}");
         assert!(r.notices[0].contains("Fix the parser"));
     }
