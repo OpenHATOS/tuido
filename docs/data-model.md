@@ -93,11 +93,21 @@ query with no words left is `invalid`. Hits rank by bm25 with title weighted
 highest (title 10, note 2, description 1, url 1). Scope is the request's list
 unless `all_lists`; done todos are left out unless `include_done`.
 
+## Notes
+
+One free-form document per list (repo + branch), stored in the `notes` table
+(`list_id` primary key, `body`, `updated_at`, `updated_by`; removed with the
+list). At most 256 KiB (262144 bytes); more is `invalid`. A list without a
+row has empty notes. `SetNotes` replaces the whole body and creates the list
+if needed; `MoveList` keeps the notes with the list. Agents don't write
+notes. Edits log action `notes`, summary `notes updated`, but only once per
+five minutes per actor per list, so autosave doesn't flood the log.
+
 ## Activity log
 
 Every write appends `{ actor, action, summary, todo_id, at }` in the same
 transaction: actions `add`, `update`, `move`, `delete`, `move_list`,
-`linked`, `unlinked`. The summary is human-readable (`status → done: "Write
+`linked`, `unlinked`, `notes`. The summary is human-readable (`status → done: "Write
 docs"`, `"OAuth callback" now waits on "Get secret"`); a description change
 is logged as `description`, never with its text. Reads are not
 logged. `GetActivity` returns newest first.

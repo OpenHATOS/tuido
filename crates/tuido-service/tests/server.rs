@@ -346,3 +346,54 @@ async fn version_reports_protocol() {
         }
     );
 }
+
+#[tokio::test]
+async fn notes_over_the_socket() {
+    let r = start().await;
+    let sub_a = ServiceClient::connect(&r.paths).await.unwrap();
+    let mut ev_a = sub_a.subscribe("tui", key("a")).await.unwrap();
+    let sub_b = ServiceClient::connect(&r.paths).await.unwrap();
+    let mut ev_b = sub_b.subscribe("tui", key("b")).await.unwrap();
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    let resp = c
+        .call(
+            "user",
+            Request::SetNotes {
+                key: key("a"),
+                body: "hi".into(),
+            },
+        )
+        .await
+        .unwrap();
+    match resp {
+        Response::Notes {
+            body,
+            updated_by,
+            updated_at,
+        } => {
+            assert_eq!(body, "hi");
+            assert_eq!(updated_by.as_deref(), Some("user"));
+            assert!(updated_at.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+    let ev = tokio::time::timeout(Duration::from_secs(5), ev_a.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev, Event::NotesChanged { key: key("a") });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), ev_b.next())
+            .await
+            .is_err()
+    );
+    match c
+        .call("user", Request::GetNotes { key: key("a") })
+        .await
+        .unwrap()
+    {
+        Response::Notes { body, .. } => assert_eq!(body, "hi"),
+        other => panic!("{other:?}"),
+    }
+}

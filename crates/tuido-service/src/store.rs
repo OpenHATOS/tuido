@@ -15,10 +15,15 @@ type Result<T> = std::result::Result<T, ServiceError>;
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_links_url_description_search.sql"),
+    include_str!("../migrations/0003_notes.sql"),
 ];
 
 const URL_MAX: usize = 2048;
 const DESCRIPTION_MAX: usize = 64 * 1024;
+/// Largest notes document, in bytes.
+pub const NOTES_MAX: usize = 256 * 1024;
+/// An actor's repeated notes edits within this window log one activity entry.
+const NOTES_LOG_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
 
 const TODO_COLS: &str = "id, list_id, parent_id, title, note, status, position, \
                          created_at, updated_at, created_by, updated_by, url, description";
@@ -43,6 +48,14 @@ pub struct TodoChanges<'a> {
     pub status: Option<Status>,
     pub url: Option<&'a str>,
     pub description: Option<&'a str>,
+}
+
+/// A list's notes document. `updated_*` are `None` before the first write.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notes {
+    pub body: String,
+    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_by: Option<String>,
 }
 
 pub struct Store {
@@ -85,6 +98,77 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         hydrate(&self.conn, &mut todos)?;
         Ok((Some(list), todos))
+    }
+
+    /// The list's notes. Never creates the list.
+    pub fn get_notes(&self, key: &ListKey) -> Result<Notes> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT n.body, n.updated_at, n.updated_by FROM notes n \
+                 JOIN lists l ON l.id = n.list_id WHERE l.project = ? AND l.branch IS ?",
+                params![key.project, key.branch],
+                |r| {
+                    Ok(Notes {
+                        body: r.get(0)?,
+                        updated_at: Some(r.get(1)?),
+                        updated_by: Some(r.get(2)?),
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or(Notes {
+            body: String::new(),
+            updated_at: None,
+            updated_by: None,
+        }))
+    }
+
+    /// Replace the notes, creating the list if needed. Logs `notes updated`
+    /// unless `actor` already logged one on this list within five minutes.
+    pub fn set_notes(
+        &mut self,
+        key: &ListKey,
+        body: &str,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Notes> {
+        if body.len() > NOTES_MAX {
+            return Err(ServiceError::Invalid(format!(
+                "notes are over {} KiB",
+                NOTES_MAX / 1024
+            )));
+        }
+        let tx = self.conn.transaction()?;
+        let list = ensure_list(&tx, key)?;
+        tx.execute(
+            "INSERT INTO notes (list_id, body, updated_at, updated_by) VALUES (?, ?, ?, ?) \
+             ON CONFLICT(list_id) DO UPDATE SET body = excluded.body, \
+             updated_at = excluded.updated_at, updated_by = excluded.updated_by",
+            params![list.id, body, now, actor],
+        )?;
+        let last: Option<DateTime<Utc>> = tx.query_row(
+            "SELECT max(at) FROM activity WHERE list_id = ? AND actor = ? AND action = 'notes'",
+            params![list.id, actor],
+            |r| r.get(0),
+        )?;
+        if last.is_none_or(|l| now.signed_duration_since(l) >= NOTES_LOG_WINDOW) {
+            log_at(
+                &tx,
+                &list.id,
+                None,
+                actor,
+                "notes",
+                "notes updated".into(),
+                now,
+            )?;
+        }
+        tx.commit()?;
+        Ok(Notes {
+            body: body.to_string(),
+            updated_at: Some(now),
+            updated_by: Some(actor.to_string()),
+        })
     }
 
     pub fn add_todo(&mut self, key: &ListKey, new: NewTodo<'_>, actor: &str) -> Result<Todo> {
@@ -545,9 +629,21 @@ fn log(
     action: &str,
     summary: String,
 ) -> Result<()> {
+    log_at(conn, list_id, todo_id, actor, action, summary, Utc::now())
+}
+
+fn log_at(
+    conn: &Connection,
+    list_id: &str,
+    todo_id: Option<&str>,
+    actor: &str,
+    action: &str,
+    summary: String,
+    at: DateTime<Utc>,
+) -> Result<()> {
     conn.execute(
         "INSERT INTO activity (id, list_id, todo_id, actor, action, summary, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        params![new_id(), list_id, todo_id, actor, action, summary, Utc::now()],
+        params![new_id(), list_id, todo_id, actor, action, summary, at],
     )?;
     Ok(())
 }
@@ -767,7 +863,7 @@ mod tests {
     #[test]
     fn open_creates_schema() {
         let (_t, s) = store();
-        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.schema_version().unwrap(), 3);
         for table in ["lists", "todos", "activity"] {
             let n: i64 = s
                 .conn
@@ -791,7 +887,7 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("tuido.db");
         drop(Store::open(&p).unwrap());
-        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 2);
+        assert_eq!(Store::open(&p).unwrap().schema_version().unwrap(), 3);
     }
 
     #[test]
@@ -1253,7 +1349,7 @@ mod tests {
             .unwrap();
         }
         let s = Store::open(&p).unwrap();
-        assert_eq!(s.schema_version().unwrap(), 2);
+        assert_eq!(s.schema_version().unwrap(), 3);
         let (_, todos) = s.get_list(&key("main")).unwrap();
         assert_eq!(todos[0].status, Status::Pending);
         assert_eq!(todos[0].note.as_deref(), Some("need secret"));
@@ -1843,5 +1939,93 @@ mod tests {
                 .len(),
             3
         );
+    }
+
+    fn t0() -> DateTime<Utc> {
+        "2026-12-10T12:00:00Z".parse().unwrap()
+    }
+
+    fn notes_entries(s: &Store, b: &str) -> usize {
+        s.activity(&key(b), 50)
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == "notes")
+            .count()
+    }
+
+    #[test]
+    fn notes_empty_before_first_write() {
+        let (_t, s) = store();
+        assert_eq!(
+            s.get_notes(&key("none")).unwrap(),
+            Notes {
+                body: String::new(),
+                updated_at: None,
+                updated_by: None
+            }
+        );
+        assert!(s.get_list(&key("none")).unwrap().0.is_none());
+    }
+
+    #[test]
+    fn set_notes_creates_list_and_round_trips() {
+        let (_t, mut s) = store();
+        s.set_notes(&key("main"), "idea", "user", t0()).unwrap();
+        let n = s.get_notes(&key("main")).unwrap();
+        assert_eq!(n.body, "idea");
+        assert_eq!(n.updated_by.as_deref(), Some("user"));
+        assert_eq!(n.updated_at, Some(t0()));
+        assert!(s.get_list(&key("main")).unwrap().0.is_some());
+    }
+
+    #[test]
+    fn notes_too_large_is_invalid() {
+        let (_t, mut s) = store();
+        let big = "a".repeat(NOTES_MAX + 1);
+        assert!(matches!(
+            s.set_notes(&key("main"), &big, "user", t0()),
+            Err(ServiceError::Invalid(_))
+        ));
+        s.set_notes(&key("main"), &"a".repeat(NOTES_MAX), "user", t0())
+            .unwrap();
+    }
+
+    #[test]
+    fn notes_activity_throttled_per_actor() {
+        let (_t, mut s) = store();
+        let k = key("main");
+        let m = chrono::Duration::minutes;
+        s.set_notes(&k, "1", "user", t0()).unwrap();
+        s.set_notes(&k, "2", "user", t0() + m(1)).unwrap();
+        assert_eq!(notes_entries(&s, "main"), 1);
+        s.set_notes(&k, "3", "agent", t0() + m(1)).unwrap();
+        assert_eq!(notes_entries(&s, "main"), 2);
+        s.set_notes(&k, "4", "user", t0() + m(6)).unwrap();
+        assert_eq!(notes_entries(&s, "main"), 3);
+        assert!(
+            s.activity(&k, 50)
+                .unwrap()
+                .iter()
+                .filter(|a| a.action == "notes")
+                .all(|a| a.summary == "notes updated")
+        );
+    }
+
+    #[test]
+    fn notes_are_per_branch() {
+        let (_t, mut s) = store();
+        s.set_notes(&key("a"), "A", "user", t0()).unwrap();
+        s.set_notes(&key("b"), "B", "user", t0()).unwrap();
+        assert_eq!(s.get_notes(&key("a")).unwrap().body, "A");
+        assert_eq!(s.get_notes(&key("b")).unwrap().body, "B");
+    }
+
+    #[test]
+    fn notes_follow_move_list() {
+        let (_t, mut s) = store();
+        s.set_notes(&key("old"), "keep me", "user", t0()).unwrap();
+        s.move_list(&key("old"), &key("new"), "user").unwrap();
+        assert_eq!(s.get_notes(&key("new")).unwrap().body, "keep me");
+        assert_eq!(s.get_notes(&key("old")).unwrap().body, "");
     }
 }

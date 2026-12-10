@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use chrono::Utc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
@@ -16,7 +17,7 @@ use tuido_core::protocol::{
 };
 
 use crate::ServiceError;
-use crate::store::{NewTodo, Store, TodoChanges};
+use crate::store::{NewTodo, Notes, Store, TodoChanges};
 use crate::upgrade;
 
 /// Default and maximum number of hits returned by `Search`.
@@ -185,7 +186,9 @@ async fn stream_events(
 
 fn concerns(ev: &Event, key: &ListKey) -> bool {
     match ev {
-        Event::TodoChanged { key: k, .. } | Event::TodoDeleted { key: k, .. } => k == key,
+        Event::TodoChanged { key: k, .. }
+        | Event::TodoDeleted { key: k, .. }
+        | Event::NotesChanged { key: k } => k == key,
         Event::ListMoved { from, to } => from == key || to == key,
         Event::Restarting => true,
     }
@@ -329,12 +332,25 @@ fn execute(
             let hits = store.search(&key, &query, all_lists, include_done, limit)?;
             (Response::SearchResults { hits }, None)
         }
+        Request::GetNotes { key } => (notes_response(store.get_notes(&key)?), None),
+        Request::SetNotes { key, body } => {
+            let notes = store.set_notes(&key, &body, actor, Utc::now())?;
+            (notes_response(notes), Some(Event::NotesChanged { key }))
+        }
         Request::Subscribe { .. } => {
             return Err(ServiceError::Invalid(
                 "Subscribe is handled per connection".into(),
             ));
         }
     })
+}
+
+fn notes_response(n: Notes) -> Response {
+    Response::Notes {
+        body: n.body,
+        updated_at: n.updated_at,
+        updated_by: n.updated_by,
+    }
 }
 
 fn changed(key: ListKey, todo: tuido_core::model::Todo) -> (Response, Option<Event>) {

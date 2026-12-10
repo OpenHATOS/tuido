@@ -31,7 +31,7 @@ Every request except `Ping` carries a `ListKey`
 | `type` | Fields | `ok` response |
 |---|---|---|
 | `Ping` | — | `Pong` |
-| `Version` | — | `Version { protocol }` (currently 2). Services before protocol 2 answer with an error; `ensure_running` then refuses the service, because an older service silently drops fields it doesn't know |
+| `Version` | — | `Version { protocol }` (currently 3). Services before protocol 2 answer with an error; `ensure_running` then refuses the service, because an older service silently drops fields it doesn't know |
 | `GetList` | `key` | `List { list: TodoList\|null, todos: [Todo] }`: flat, ordered by parent then position |
 | `AddTodo` | `key, parent_id?, title, note?, url?, description?, blocks?` | `Todo { todo }`; with `blocks`, that existing todo now waits on the new one (one transaction: if the link is refused, nothing is created) |
 | `UpdateTodo` | `key, id, title?, note?, status?, url?, description?` | `Todo { todo }`; `""` clears `note`, `url`, `description`; `status: blocked` is refused |
@@ -43,6 +43,8 @@ Every request except `Ping` carries a `ListKey`
 | `AddLink` | `key, id, blocker_id` | `Todo { todo }`: the todo that now waits |
 | `RemoveLink` | `key, id, blocker_id` | `Todo { todo }`; `not_found` if there was no such link |
 | `Search` | `key, query, all_lists?, include_done?, limit?` | `SearchResults { hits: [{key, id, title, status, snippet}] }`; default 20, max 100 |
+| `GetNotes` | `key` | `Notes { body, updated_at?, updated_by? }`; empty `body` and null `updated_*` before the first write. Never creates the list |
+| `SetNotes` | `key, body` | `Notes { … }` as saved; replaces the whole document, creating the list if needed. `body` over 256 KiB (262144 bytes) is `invalid` |
 
 Every `Todo` in a response carries `blocked_by` and `waiting_on` (see
 [data-model.md](data-model.md#blocked)); its `status` is the stored one, and
@@ -66,8 +68,11 @@ ignored, and closing the connection ends the subscription.
 {"event":{"type":"TodoChanged","key":{…},"todo":{…}}}
 {"event":{"type":"TodoDeleted","key":{…},"id":"…"}}
 {"event":{"type":"ListMoved","from":{…},"to":{…}}}
+{"event":{"type":"NotesChanged","key":{…}}}
 {"event":{"type":"Restarting"}}
 ```
+
+`NotesChanged` carries only the key; clients refetch with `GetNotes`.
 
 Link changes emit `TodoChanged` for the todo that waits. A status change can
 change other todos' effective status too; since clients refetch on any
@@ -87,7 +92,7 @@ A slow subscriber can miss events. Clients therefore treat any event as
 | `code` | Meaning |
 |---|---|
 | `not_found` | list or todo doesn't exist (or isn't in that list) |
-| `invalid` | bad input: blank title, cycle or link loop, target list exists, bad url, oversized description, setting `blocked`, starting a blocked todo, empty search, malformed line |
+| `invalid` | bad input: blank title, cycle or link loop, target list exists, bad url, oversized description or notes, setting `blocked`, starting a blocked todo, empty search, malformed line |
 | `already_running` | reserved (a second service exits rather than replying) |
 | `not_implemented` | reserved for requests a service version doesn't support |
 | `internal` | database or other unexpected failure |

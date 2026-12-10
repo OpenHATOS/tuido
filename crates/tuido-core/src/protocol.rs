@@ -5,6 +5,7 @@
 //! [`Request::Subscribe`] the connection carries [`EventFrame`] lines instead.
 //! See `docs/protocol.md`.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Activity, ListKey, Status, Todo, TodoList};
@@ -12,8 +13,8 @@ use crate::model::{Activity, ListKey, Status, Todo, TodoList};
 /// Bumped whenever a request gains a field or variant a client relies on.
 /// A service older than this drops new fields silently (serde ignores
 /// unknown fields), so clients refuse it; see `client::ensure_running`.
-/// 1: the MVP (no `Version` request). 2: links, url, description, search.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// 1: the MVP (no `Version` request). 2: links, url, description, search. 3: notes.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// A client request with its correlation id and the acting identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,6 +103,15 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u32>,
     },
+    /// The list's notes document; answered with `Response::Notes`.
+    GetNotes {
+        key: ListKey,
+    },
+    /// Replace the list's notes document (at most 256 KiB).
+    SetNotes {
+        key: ListKey,
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +139,14 @@ pub enum Response {
     Subscribed,
     SearchResults {
         hits: Vec<SearchHit>,
+    },
+    /// `body` is empty and the rest `None` when the list has no notes yet.
+    Notes {
+        body: String,
+        #[serde(default)]
+        updated_at: Option<DateTime<Utc>>,
+        #[serde(default)]
+        updated_by: Option<String>,
     },
 }
 
@@ -202,6 +220,9 @@ pub enum Event {
     ListMoved {
         from: ListKey,
         to: ListKey,
+    },
+    NotesChanged {
+        key: ListKey,
     },
     /// A new service binary was installed; the service is about to restart.
     Restarting,
@@ -308,5 +329,31 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn notes_wire() {
+        let set = Request::SetNotes {
+            key: key(),
+            body: "x".into(),
+        };
+        let json = serde_json::to_value(&set).unwrap();
+        assert_eq!(json["type"], "SetNotes");
+        assert_eq!(json["body"], "x");
+        let r: Response = serde_json::from_str(r#"{"type":"Notes","body":""}"#).unwrap();
+        assert_eq!(
+            r,
+            Response::Notes {
+                body: String::new(),
+                updated_at: None,
+                updated_by: None
+            }
+        );
+        let f = EventFrame {
+            event: Event::NotesChanged { key: key() },
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert!(s.contains(r#""type":"NotesChanged""#));
+        assert_eq!(serde_json::from_str::<EventFrame>(&s).unwrap(), f);
     }
 }
