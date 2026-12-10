@@ -68,8 +68,9 @@ Clients call `tuido_core::client::ensure_running`:
 3. Run it with `--daemon` and `TUIDO_HOME` set to the client's data
    directory. `--daemon` re-launches the service in its own process group
    with output appended to `tuido.log`, and returns at once.
-4. Retry connecting with backoff (25 ms doubling, capped at 400 ms; about 3 s
-   in total). Failure is `service unavailable: …` naming what was tried.
+4. Retry connecting with backoff (25 ms doubling, capped at 400 ms; up to 30 s
+   in total, since a fresh store can be slow to open under load; the CLI prints
+   `tuido: starting the service…` to stderr once after 3 s). Failure is `service unavailable: …` naming what was tried.
 
 Two clients racing to start it is safe: the loser's service exits with
 "already running" and both connect to the winner.

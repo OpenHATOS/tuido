@@ -37,7 +37,10 @@ position) picks another branch of the same repository.
 last 8 characters), or any unique prefix or suffix of an id. Changes from the
 CLI and TUI are attributed to `user`.
 
-Errors print `tuido: <message>` to stderr and exit 1.
+Errors print `tuido: <message>` to stderr and exit 1. The message is the
+service's own, without an `invalid request:` prefix (`not found:` and
+`conflict:` stay). Outside a git repository the TUI shows the list for the
+directory and says so when it is empty.
 
 ## TUI
 

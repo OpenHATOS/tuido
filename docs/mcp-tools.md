@@ -50,6 +50,10 @@ Statuses shown are effective: `pending`, `in_progress`, `done`, or `blocked`
 naming its blockers. Write tools return the same compact form as
 `list_todos`, not the full stored row.
 
+Every todo id argument (`id`, `parent_id`, `blocks`, `blocker_id`) accepts the
+8-character short id `tuido ls` prints, or any unique prefix or suffix of an
+id; an ambiguous one is refused with `ambiguous id`.
+
 ## Claims and notices
 
 Setting a todo `in_progress` **claims** it for the calling agent (one MCP
