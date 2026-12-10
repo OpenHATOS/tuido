@@ -491,11 +491,14 @@ impl App {
     }
 
     /// Notes from the service, as of `updated_at`. Ignored while a save is in
-    /// flight or when older than the text last confirmed (a stale read).
+    /// flight or when older than the text last confirmed (a stale read); an
+    /// answer with no `updated_at` (no notes on the service) is never stale.
     /// Clean (or first load): show them. Dirty: keep the local text and save
     /// it — local edits win.
     pub fn set_notes(&mut self, body: String, updated_at: Option<DateTime<Utc>>) -> Option<Action> {
-        if self.notes.saving.is_some() || (self.notes.loaded && updated_at < self.notes.version) {
+        // `None` is not stale: the service has no notes now (the list moved away).
+        let stale = self.notes.loaded && updated_at.is_some() && updated_at < self.notes.version;
+        if self.notes.saving.is_some() || stale {
             return None;
         }
         if self.notes.dirty() {
@@ -578,7 +581,11 @@ impl App {
     }
 
     /// Push the read-only detail of a todo from another list's snapshot.
+    /// Dropped if the search view is no longer on top (left before the answer came).
     pub fn show_other(&mut self, key: ListKey, id: String, todos: Vec<Todo>) {
+        if !matches!(self.stack.last(), Some(View::Search(_))) {
+            return;
+        }
         self.stack.push(View::Detail(Detail {
             key,
             id,
@@ -2045,7 +2052,6 @@ mod tests {
         let t0 = Instant::now();
         let mut app = saving_a(t0);
         assert_eq!(app.notes_saved("a".into(), ts(10)), None);
-        assert_eq!(app.set_notes(String::new(), None), None);
         assert_eq!(app.set_notes(String::new(), ts(9)), None);
         assert_eq!(app.notes.text(), "a");
         assert!(!app.notes.dirty());
@@ -2319,5 +2325,41 @@ mod tests {
         app.notes.editor.cursor = edtui::Index2::new(0, 0);
         click_editor(&mut app);
         assert_eq!(app.notes.editor.cursor, edtui::Index2::new(0, 0));
+    }
+
+    #[test]
+    fn notes_gone_from_service_replace_clean_editor() {
+        // The list moved away: GetNotes answers updated_at None.
+        let t0 = Instant::now();
+        let mut app = saving_a(t0);
+        assert_eq!(app.notes_saved("a".into(), ts(10)), None);
+        assert_eq!(app.set_notes(String::new(), None), None);
+        assert_eq!(app.notes.text(), "");
+        assert!(!app.notes.dirty());
+        // Later notes are accepted again.
+        assert_eq!(app.set_notes("new".into(), ts(1)), None);
+        assert_eq!(app.notes.text(), "new");
+    }
+
+    #[test]
+    fn notes_gone_from_service_dirty_editor_wins() {
+        let mut app = on_notes("x");
+        app.notes_saved("x".into(), ts(10));
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.set_notes(String::new(), None), save("xz"));
+        assert_eq!(app.notes.text(), "xz");
+    }
+
+    #[test]
+    fn other_hit_after_leaving_search_is_dropped() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        app.set_hits(1, vec![hit(other_key(), "x", "Elsewhere")]);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        let todos = vec![todo("x", None, 0, Status::Pending, "Elsewhere")];
+        app.show_other(other_key(), "x".into(), todos);
+        assert!(app.stack.is_empty());
     }
 }

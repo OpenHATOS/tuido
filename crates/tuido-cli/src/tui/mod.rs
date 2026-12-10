@@ -170,7 +170,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                             }
                         }
                     }
-                    let save = save_unsaved(&saves, &app).await;
+                    let save = save_before_restart(&saves, &app).await;
                     if !restart_after_save(&mut app, save) {
                         continue;
                     }
@@ -245,7 +245,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
             Msg::NotesSaveFailed(err) => app.notes_save_failed(err, Instant::now()),
             Msg::Restart => {
                 if let Some(Action::Restart) = app.restart_requested() {
-                    let save = save_unsaved(&saves, &app).await;
+                    let save = save_before_restart(&saves, &app).await;
                     if !restart_after_save(&mut app, save) {
                         continue;
                     }
@@ -373,6 +373,42 @@ async fn save_notes(
         })
         .map_err(|_| "save task gone".to_string())?;
     wait.await.map_err(|_| "save task gone".to_string())?
+}
+
+/// Retry `save` with backoff (100, 200, 400 ms…) while the next try still
+/// starts within `budget`; the last error otherwise.
+async fn save_with_retry<F, Fut>(mut save: F, budget: Duration) -> std::result::Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<(), String>>,
+{
+    let start = Instant::now();
+    let mut delay = Duration::from_millis(100);
+    loop {
+        let err = match save().await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        if start.elapsed() + delay > budget {
+            return Err(err);
+        }
+        tokio::time::sleep(delay).await;
+        delay *= 2;
+    }
+}
+
+/// Save the unsaved notes, if any, before a re-exec. The service is in its
+/// own restart window (it stops accepting, then drops the listener), so the
+/// first tries are often reset: retry for up to `RESTART_QUIET`, still
+/// through the FIFO save worker.
+async fn save_before_restart(
+    saves: &UnboundedSender<SaveJob>,
+    app: &App,
+) -> std::result::Result<(), String> {
+    match app.unsaved_notes() {
+        Some(body) => save_with_retry(|| save_notes(saves, body.clone()), RESTART_QUIET).await,
+        None => Ok(()),
+    }
 }
 
 /// Save the unsaved notes, if any, before a re-exec.
@@ -859,5 +895,48 @@ mod tests {
         assert_eq!(wait.await.unwrap(), Ok(()));
         assert_eq!(*order.lock().unwrap(), ["a", "ab"]);
         assert!(matches!(rx.recv().await, Some(Msg::NotesSaved { body, .. }) if body == "a"));
+    }
+
+    /// A fake save failing `fails` times, then Ok; counts its calls.
+    fn flaky(
+        fails: usize,
+        calls: &std::cell::Cell<usize>,
+    ) -> impl FnMut() -> std::future::Ready<std::result::Result<(), String>> + '_ {
+        move || {
+            calls.set(calls.get() + 1);
+            std::future::ready(if calls.get() <= fails {
+                Err("Connection reset by peer".into())
+            } else {
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_save_retries_through_the_service_restart() {
+        let calls = std::cell::Cell::new(0);
+        let r = save_with_retry(flaky(2, &calls), Duration::from_secs(1)).await;
+        assert_eq!(r, Ok(()));
+        assert_eq!(calls.get(), 3);
+        let mut app = with_unsaved_notes();
+        assert!(restart_after_save(&mut app, r));
+    }
+
+    #[tokio::test]
+    async fn restart_save_gives_up_after_the_budget() {
+        let calls = std::cell::Cell::new(0);
+        let start = Instant::now();
+        let r = save_with_retry(flaky(usize::MAX, &calls), Duration::from_millis(350)).await;
+        assert_eq!(r, Err("Connection reset by peer".into()));
+        assert!(start.elapsed() <= Duration::from_millis(350) + Duration::from_millis(100));
+        assert_eq!(calls.get(), 3, "tries at 0, 100 and 300 ms");
+        let mut app = with_unsaved_notes();
+        assert_eq!(app.restart_requested(), Some(Action::Restart));
+        assert!(!restart_after_save(&mut app, r));
+        assert!(app.restart_pending);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("notes not saved: Connection reset by peer")
+        );
     }
 }
