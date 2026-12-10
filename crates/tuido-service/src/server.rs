@@ -377,8 +377,9 @@ fn spawn_lookup(state: &Arc<State>, agent_id: String, terminal: String) {
         // live is left to the watcher.
         if let Ok(Some(info)) = herdr.get(&terminal).await
             && info.state == "live"
+            && crate::watcher::record(&st, &agent_id, &info, Utc::now())
         {
-            crate::watcher::record(&st, &agent_id, &info, Utc::now());
+            crate::watcher::try_nudge(&st, &*herdr, &agent_id).await;
         }
     });
 }
@@ -401,22 +402,37 @@ fn run(
     );
     let agent = agent.filter(|_| !lifecycle);
     if let Some(a) = agent {
-        // Unknown agents are fine here: the request still runs.
-        let outcome = store.heartbeat(a, actor, Utc::now())?;
-        returned(&store, a, outcome, fx)?;
+        // Unknown agents are fine here: the request still runs. A returning
+        // agent's release notices stay pending for the footer below, so an
+        // error reply doesn't lose them. Never fails the request.
+        let r = store
+            .revive(a, actor, Utc::now())
+            .and_then(|outcome| returned(&store, a, outcome, fx));
+        if let Err(e) = r {
+            tracing::warn!(agent = %a, code = e.code().as_str(), "request heartbeat failed");
+        }
     }
     let caller = Caller { actor, agent };
     let (resp, event) = execute(&mut store, caller, req, state.herdr.is_some(), fx)?;
     fx.events.extend(event);
     if let Some(a) = agent {
-        // Only on success: clients drop the notices of an error reply.
-        for (nid, text) in store.pending_nudges_for(a)? {
-            if store.deliver_nudge(&nid, a, Utc::now())? {
-                fx.notices.push(text);
-            }
+        // Only on success: clients drop the notices of an error reply. The
+        // request has committed, so a failure here only skips notices.
+        if let Err(e) = footer(&mut store, a, &mut fx.notices) {
+            tracing::warn!(agent = %a, code = e.code().as_str(), "notices skipped");
         }
     }
     Ok(resp)
+}
+
+/// Deliver `agent`'s pending nudges into `notices`.
+fn footer(store: &mut Store, agent: &str, notices: &mut Vec<String>) -> Result<(), ServiceError> {
+    for (nid, text) in store.pending_nudges_for(agent)? {
+        if store.deliver_nudge(&nid, agent, Utc::now())? {
+            notices.push(text);
+        }
+    }
+    Ok(())
 }
 
 /// A heartbeat brought a gone agent back: hand over its release notices.
@@ -1029,6 +1045,76 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Event::AgentsChanged { .. })));
         let r = handle(&state, as_agent(Request::GetList { key: key() }, "a1"));
         assert!(r.notices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_notice_survives_an_error_reply() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let id = added_id(handle(&state, env(add("Fix the parser", None), None)));
+        handle(&state, as_agent(start(&id), "a1"));
+        state
+            .store
+            .lock()
+            .unwrap()
+            .mark_gone("a1", "timed out", Utc::now())
+            .unwrap();
+        // The returning agent's first request fails: no notices, none lost.
+        let r = handle(&state, as_agent(start("no-such-todo"), "a1"));
+        assert_eq!(err_code(&r), ErrorCode::NotFound);
+        assert!(r.notices.is_empty(), "{r:?}");
+        let r = handle(&state, as_agent(Request::GetList { key: key() }, "a1"));
+        assert_eq!(r.notices.len(), 1, "{r:?}");
+        assert!(r.notices[0].contains("Fix the parser"));
+    }
+
+    #[tokio::test]
+    async fn register_on_idle_terminal_types_pending_nudge() {
+        use crate::herdr::{FakeHerdr, TerminalInfo};
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(&t.path().join("tuido.db")).unwrap();
+        let fake = Arc::new(FakeHerdr::new());
+        fake.set(
+            "t1",
+            Some(TerminalInfo {
+                address: "t1".into(),
+                state: "live".into(),
+                status: Some("idle".into()),
+                ..Default::default()
+            }),
+        );
+        let herdr: Arc<dyn Herdr> = fake.clone();
+        let state = Arc::new(State::with_herdr(store, Some(herdr)));
+        state
+            .store
+            .lock()
+            .unwrap()
+            .add_nudge(
+                crate::agents::NudgeTarget::List(&key()),
+                "tuido: waiting",
+                Utc::now(),
+            )
+            .unwrap();
+        let reg = Request::RegisterAgent {
+            agent_id: "a1".into(),
+            key: key(),
+            pid: 1,
+            host_pid: std::process::id(),
+            hc_terminal: Some("t1".into()),
+            idea_batch: None,
+        };
+        let r = handle(&state, as_agent(reg, "a1"));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok));
+        for _ in 0..200 {
+            if !fake.sends().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            fake.sends(),
+            [("t1".to_string(), "tuido: waiting".to_string())]
+        );
     }
 
     #[tokio::test]

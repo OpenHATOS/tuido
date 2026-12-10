@@ -221,11 +221,34 @@ impl Store {
         Ok(())
     }
 
+    /// The explicit `Heartbeat`: a gone agent comes back and its release
+    /// notices are handed over (marked delivered) in `Returned`.
     pub fn heartbeat(
         &mut self,
         id: &str,
         actor: &str,
         now: DateTime<Utc>,
+    ) -> Result<HeartbeatOutcome> {
+        self.heartbeat_inner(id, actor, now, true)
+    }
+
+    /// Like `heartbeat`, but a returning agent's release notices stay pending
+    /// (`Returned { released }` is empty), for a successful reply's notices.
+    pub fn revive(
+        &mut self,
+        id: &str,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<HeartbeatOutcome> {
+        self.heartbeat_inner(id, actor, now, false)
+    }
+
+    fn heartbeat_inner(
+        &mut self,
+        id: &str,
+        actor: &str,
+        now: DateTime<Utc>,
+        consume: bool,
     ) -> Result<HeartbeatOutcome> {
         let tx = self.conn.transaction()?;
         let live = tx.execute(
@@ -242,7 +265,7 @@ impl Store {
         // Gone: the release notices were stored at `gone_at`; hand them over
         // now (marking them delivered) and bring the agent back.
         let mut released = Vec::new();
-        if let Some(gone_at) = agent.gone_at {
+        if let (Some(gone_at), true) = (agent.gone_at, consume) {
             let mut stmt = tx.prepare(
                 "SELECT id, text FROM nudges WHERE agent_id = ? AND delivered_at IS NULL \
                  AND created_at = ? ORDER BY created_at, id",
@@ -433,13 +456,14 @@ impl Store {
         Ok(id)
     }
 
-    /// Undelivered nudges for `agent_id` (its own, plus its list's), oldest first.
+    /// Undelivered nudges for `agent_id`: its own, plus its list's unless it is a
+    /// helper (list-level nudges go to non-helper agents only). Oldest first.
     pub fn pending_nudges_for(&self, agent_id: &str) -> Result<Vec<(String, String)>> {
         let mut stmt = self.conn.prepare(
             "SELECT n.id, n.text FROM nudges n, agents a \
              WHERE a.id = ?1 AND n.delivered_at IS NULL \
-               AND (n.agent_id = a.id OR (n.agent_id IS NULL AND n.project = a.project \
-                                          AND n.branch IS a.branch)) \
+               AND (n.agent_id = a.id OR (n.agent_id IS NULL AND a.idea_batch IS NULL \
+                                          AND n.project = a.project AND n.branch IS a.branch)) \
              ORDER BY n.created_at, n.id",
         )?;
         Ok(stmt
@@ -808,6 +832,51 @@ mod tests {
         assert!(s.deliver_nudge(&id, "a1", t0()).unwrap());
         assert!(!s.deliver_nudge(&id, "a2", t0()).unwrap());
         assert!(s.pending_nudges_for("a2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_nudge_is_not_offered_to_helpers() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        let mut r = reg("helper", &k);
+        r.idea_batch = Some("b1");
+        s.register_agent(r, "c", t0()).unwrap();
+        s.add_nudge(NudgeTarget::List(&k), "tuido: list", t0())
+            .unwrap();
+        s.add_nudge(NudgeTarget::Agent("helper"), "tuido: own", t0())
+            .unwrap();
+        let texts: Vec<String> = s
+            .pending_nudges_for("helper")
+            .unwrap()
+            .into_iter()
+            .map(|n| n.1)
+            .collect();
+        assert_eq!(texts, ["tuido: own"]);
+    }
+
+    #[test]
+    fn revive_keeps_release_notice_pending() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("a1", &k), "claude", t0()).unwrap();
+        claimed(&mut s, &k, "Fix the parser", "a1", t0());
+        s.mark_gone("a1", "timed out", t0()).unwrap();
+        assert_eq!(
+            s.revive("a1", "claude", t0()).unwrap(),
+            HeartbeatOutcome::Returned { released: vec![] }
+        );
+        assert_eq!(s.list_agents(Some(&k)).unwrap().len(), 1);
+        let p = s.pending_nudges_for("a1").unwrap();
+        assert_eq!(p.len(), 1);
+        assert!(p[0].1.contains("Fix the parser"));
+        assert_eq!(
+            s.revive("a1", "claude", t0()).unwrap(),
+            HeartbeatOutcome::Alive
+        );
+        assert_eq!(
+            s.revive("nope", "claude", t0()).unwrap(),
+            HeartbeatOutcome::Unknown
+        );
     }
 
     #[test]

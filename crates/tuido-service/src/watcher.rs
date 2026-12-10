@@ -172,10 +172,12 @@ pub(crate) fn record(
     }
 }
 
-/// Type `agent_id`'s pending nudges into its terminal with
-/// `hc send --if idle`, oldest first, until one is refused. Each nudge is
-/// marked delivered before sending (so no one else types or shows it too)
-/// and put back if hc refuses. Returns how many were sent.
+/// Type `agent_id`'s pending nudges into its terminal: all of them as one
+/// line (`tuido: a · b`), with one `send_if_idle`, so at most one send per
+/// idle transition (never type mid-turn). They are marked delivered before
+/// sending, so no one else types or shows them too, and put back if hc
+/// refuses, fails, or the task is aborted mid-send. Returns how many nudges
+/// went out.
 pub async fn try_nudge(state: &State, herdr: &dyn Herdr, agent_id: &str) -> usize {
     let found = with_store(state, "pending_nudges", |s| {
         let Some(t) = s
@@ -190,30 +192,62 @@ pub async fn try_nudge(state: &State, herdr: &dyn Herdr, agent_id: &str) -> usiz
     let Some((terminal, pending)) = found.flatten() else {
         return 0;
     };
-    let mut sent = 0;
+    let mut guard = Undeliver {
+        state,
+        ids: Vec::new(),
+    };
+    let mut texts = Vec::new();
     for (nid, text) in pending {
-        match with_store(state, "deliver_nudge", |s| {
+        // false: someone else (a footer, another agent) delivered it.
+        let mine = with_store(state, "deliver_nudge", |s| {
             s.deliver_nudge(&nid, agent_id, Utc::now())
-        }) {
-            Some(true) => {}
-            // Someone else (a footer, another agent) delivered it.
-            Some(false) => continue,
-            None => break,
-        }
-        match herdr.send_if_idle(&terminal, &text).await {
-            Ok(SendOutcome::Sent) => sent += 1,
-            // Not idle (`done` is refused by hc too), or hc failed: keep it
-            // pending for the next idle transition or the footer.
-            Ok(SendOutcome::NotIdle) | Err(_) => {
-                with_store(state, "undeliver_nudge", |s| s.undeliver_nudge(&nid));
-                break;
-            }
+        });
+        if mine == Some(true) {
+            guard.ids.push(nid);
+            texts.push(text);
         }
     }
-    if sent > 0 {
-        tracing::info!(agent = %agent_id, terminal = %terminal, sent, "nudged");
+    if texts.is_empty() {
+        return 0;
     }
-    sent
+    // Not idle, or hc failed: the guard puts them back for the next idle
+    // transition or the footer. A send that timed out may already have
+    // typed the text, so the footer can repeat it; better than losing it.
+    let line = join_nudges(&texts);
+    if let Ok(SendOutcome::Sent) = herdr.send_if_idle(&terminal, &line).await {
+        guard.ids.clear();
+        tracing::info!(agent = %agent_id, terminal = %terminal, sent = texts.len(), "nudged");
+        return texts.len();
+    }
+    0
+}
+
+/// Puts nudges back to pending when dropped still holding ids: on a refused
+/// send, and when the task is aborted mid-send (serve stop, upgrade).
+struct Undeliver<'a> {
+    state: &'a State,
+    ids: Vec<String>,
+}
+
+impl Drop for Undeliver<'_> {
+    fn drop(&mut self) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let ids = std::mem::take(&mut self.ids);
+        with_store(self.state, "undeliver_nudge", |s| {
+            ids.iter().try_for_each(|id| s.undeliver_nudge(id))
+        });
+    }
+}
+
+/// Join nudge texts the way the MCP footer does: `tuido: a · b`, one prefix.
+pub(crate) fn join_nudges(texts: &[String]) -> String {
+    let parts: Vec<&str> = texts
+        .iter()
+        .map(|t| t.strip_prefix("tuido: ").unwrap_or(t))
+        .collect();
+    format!("tuido: {}", parts.join(" · "))
 }
 
 /// Store a nudge, then try to type it now. An agent-level nudge is tried if
@@ -483,6 +517,8 @@ mod tests {
         agent(&state, &fake, "a1", "t1", "working");
         agent(&state, &fake, "a2", "t2", "working");
         // a2 turned idle first, then a1.
+        fake.set("t2", Some(info("t2", "live", Some("idle"))));
+        fake.set("t1", Some(info("t1", "live", Some("done"))));
         assert!(on_terminal(
             &state,
             "a2",
@@ -503,6 +539,71 @@ mod tests {
             [("t2".to_string(), "tuido: for one".to_string())]
         );
         assert_eq!(pending(&state, "a1"), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_nudges_go_in_one_send() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "idle");
+        {
+            let mut s = state.store.lock().unwrap();
+            s.add_nudge(NudgeTarget::Agent("a1"), "tuido: first", t0())
+                .unwrap();
+            s.add_nudge(
+                NudgeTarget::Agent("a1"),
+                "tuido: second",
+                t0() + chrono::Duration::seconds(1),
+            )
+            .unwrap();
+        }
+        assert_eq!(try_nudge(&state, &*fake, "a1").await, 2);
+        assert_eq!(
+            fake.sends(),
+            [("t1".to_string(), "tuido: first · second".to_string())]
+        );
+        assert_eq!(pending(&state, "a1"), 0);
+
+        // Refused: both stay pending, still one call.
+        {
+            let mut s = state.store.lock().unwrap();
+            s.add_nudge(NudgeTarget::Agent("a1"), "tuido: third", t0())
+                .unwrap();
+            s.add_nudge(NudgeTarget::Agent("a1"), "tuido: fourth", t0())
+                .unwrap();
+        }
+        fake.set_not_idle(true);
+        assert_eq!(try_nudge(&state, &*fake, "a1").await, 0);
+        assert_eq!(fake.sends().len(), 2);
+        assert_eq!(pending(&state, "a1"), 2);
+    }
+
+    #[test]
+    fn join_keeps_one_prefix() {
+        assert_eq!(join_nudges(&["tuido: a".into()]), "tuido: a");
+        assert_eq!(
+            join_nudges(&["tuido: a".into(), "tuido: b".into(), "c".into()]),
+            "tuido: a · b · c"
+        );
+    }
+
+    #[tokio::test]
+    async fn abort_mid_send_undelivers() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "idle");
+        state
+            .store
+            .lock()
+            .unwrap()
+            .add_nudge(NudgeTarget::Agent("a1"), "tuido: x", t0())
+            .unwrap();
+        fake.hang_sends(true);
+        let (st, h) = (state.clone(), fake.clone());
+        let task = tokio::spawn(async move { try_nudge(&st, &*h, "a1").await });
+        eventually("a send in flight", || fake.sends().len() == 1).await;
+        assert_eq!(pending(&state, "a1"), 0, "delivered before sending");
+        task.abort();
+        let _ = task.await;
+        assert_eq!(pending(&state, "a1"), 1);
     }
 
     #[tokio::test]

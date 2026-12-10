@@ -224,14 +224,20 @@ impl HcCli {
         }
     }
 
+    /// Idle means status `idle` or `done`, but `hc send --if` only accepts
+    /// `idle|working`. So read the status first: `idle` sends with
+    /// `--if idle` (hc re-checks atomically); `done` sends without `--if`.
+    /// Race: a `done` terminal can start a turn between our `get` and the
+    /// send. hc send still waits for a person's unfinished draft and won't
+    /// type into a blocked terminal without `--force`, which narrows it.
+    /// A send that times out may already have typed the text.
     async fn send_inner(&self, t: &str, text: &str) -> Result<SendOutcome, HcError> {
-        let f = self
-            .exec(
-                &["send", "--if", "idle", t, "--", text],
-                &[],
-                self.call_timeout,
-            )
-            .await?;
+        let args: &[&str] = match self.get_inner(t).await?.and_then(|i| i.status).as_deref() {
+            Some("idle") => &["send", "--if", "idle", t, "--", text],
+            Some("done") => &["send", t, "--", text],
+            _ => return Ok(SendOutcome::NotIdle),
+        };
+        let f = self.exec(args, &[], self.call_timeout).await?;
         match f.code {
             Some(0) => Ok(SendOutcome::Sent),
             Some(EXIT_STATUS_MISMATCH) => Ok(SendOutcome::NotIdle),
@@ -351,6 +357,7 @@ struct FakeState {
     terminals: HashMap<String, TerminalInfo>,
     fail_get: bool,
     not_idle: bool,
+    hang: bool,
     sends: Vec<(String, String)>,
     runs: Vec<RunSpec>,
     subscribers: Vec<mpsc::Sender<String>>,
@@ -389,6 +396,11 @@ impl FakeHerdr {
         self.st().not_idle = not_idle;
     }
 
+    /// While set, `send_if_idle` records the call and then never completes.
+    pub fn hang_sends(&self, hang: bool) {
+        self.st().hang = hang;
+    }
+
     /// Every `send_if_idle` call so far: (terminal, text).
     pub fn sends(&self) -> Vec<(String, String)> {
         self.st().sends.clone()
@@ -419,15 +431,28 @@ impl Herdr for FakeHerdr {
         Box::pin(async move { r })
     }
 
+    /// Like [`HcCli`]: `Sent` only when the terminal's status is `idle` or
+    /// `done` (and `set_not_idle` is off).
     fn send_if_idle(&self, t: &str, text: &str) -> BoxFut<'_, Result<SendOutcome, HcError>> {
         let mut s = self.st();
         s.sends.push((t.to_owned(), text.to_owned()));
-        let r = if s.not_idle {
+        let idle = s
+            .terminals
+            .get(t)
+            .and_then(|i| i.status.as_deref())
+            .is_some_and(|st| matches!(st, "idle" | "done"));
+        let r = if s.not_idle || !idle {
             SendOutcome::NotIdle
         } else {
             SendOutcome::Sent
         };
-        Box::pin(async move { Ok(r) })
+        let hang = s.hang;
+        Box::pin(async move {
+            if hang {
+                std::future::pending::<()>().await;
+            }
+            Ok(r)
+        })
     }
 
     fn run(&self, spec: RunSpec) -> BoxFut<'_, Result<String, HcError>> {
@@ -532,7 +557,7 @@ mod tests {
             r#"case "$1" in
 server) exit 0;;
 get) if [ "$2" = gone ]; then echo '{"error":{"kind":"not_found"}}' >&2; exit 3; fi
-     echo '{"address":"t9","state":"live","status":null,"labels":{}}';;
+     echo '{"address":"t9","state":"live","status":{"state":"idle"},"labels":{}}';;
 send) if [ "$4" = busy ]; then exit 10; fi; exit 0;;
 run) echo '{"address":"t7"}';;
 esac"#,
@@ -562,6 +587,67 @@ esac"#,
             .await
             .unwrap();
         assert_eq!(a, "t7");
+    }
+
+    #[tokio::test]
+    async fn send_if_idle_checks_status_first() {
+        let d = tempfile::tempdir().unwrap();
+        let log = d.path().join("log");
+        let p = fake_hc(
+            d.path(),
+            &format!(
+                r#"case "$1" in
+server) exit 0;;
+get) echo "{{\"address\":\"$2\",\"state\":\"live\",\"status\":{{\"state\":\"$2\"}},\"labels\":{{}}}}";;
+send) echo "$*" >> {log:?}; exit 0;;
+esac"#
+            ),
+        );
+        let cfg = HcConfig {
+            enabled: None,
+            path: Some(p),
+        };
+        let cli = HcCli::detect(&cfg).await.unwrap();
+        for (t, want) in [
+            ("idle", SendOutcome::Sent),
+            ("done", SendOutcome::Sent),
+            ("working", SendOutcome::NotIdle),
+            ("blocked", SendOutcome::NotIdle),
+        ] {
+            assert_eq!(cli.send_if_idle(t, "tuido: x").await.unwrap(), want, "{t}");
+        }
+        let sent = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            sent.lines().collect::<Vec<_>>(),
+            ["send --if idle idle -- tuido: x", "send done -- tuido: x"]
+        );
+    }
+
+    #[tokio::test]
+    async fn fake_send_follows_status() {
+        let f = FakeHerdr::new();
+        for (t, st) in [("i", "idle"), ("d", "done"), ("w", "working")] {
+            f.set(
+                t,
+                Some(TerminalInfo {
+                    address: t.into(),
+                    state: "live".into(),
+                    status: Some(st.into()),
+                    ..Default::default()
+                }),
+            );
+        }
+        assert_eq!(f.send_if_idle("i", "x").await.unwrap(), SendOutcome::Sent);
+        assert_eq!(f.send_if_idle("d", "x").await.unwrap(), SendOutcome::Sent);
+        assert_eq!(
+            f.send_if_idle("w", "x").await.unwrap(),
+            SendOutcome::NotIdle
+        );
+        assert_eq!(
+            f.send_if_idle("nope", "x").await.unwrap(),
+            SendOutcome::NotIdle
+        );
+        assert_eq!(f.sends().len(), 4);
     }
 
     #[cfg(target_os = "linux")]

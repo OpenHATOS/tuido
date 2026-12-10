@@ -65,10 +65,12 @@ Requests carrying `agent`:
 
 - Any request other than `RegisterAgent`, `Heartbeat` and `DeregisterAgent`
   also counts as a heartbeat for that agent (an unknown agent is ignored; a
-  gone one comes back, with its release notices in `notices`).
+  gone one comes back).
 - On success, the reply's `notices` carry the agent's pending nudges (its
-  own and its list's), each starting `tuido: `; they are then delivered and
-  not sent again, nor typed into its terminal.
+  own, including any "claims released" notice, and its list's unless it is
+  an ideas helper), each starting `tuido: `; they are then delivered and not
+  sent again, nor typed into its terminal. An error reply carries none, and
+  they stay pending.
 - Setting a todo `in_progress` claims it for the agent; for an agent the
   service doesn't know this is `not_found` (`not found: agent`), so the
   client registers again.
