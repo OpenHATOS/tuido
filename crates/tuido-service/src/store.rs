@@ -8,7 +8,7 @@ use tuido_core::model::{Activity, ListKey, Status, Todo, TodoList, new_id};
 use tuido_core::protocol::SearchHit;
 
 use crate::ServiceError;
-use crate::agents::check_claim;
+use crate::agents::{check_claim, check_claim_subtree};
 
 type Result<T> = std::result::Result<T, ServiceError>;
 
@@ -280,7 +280,6 @@ impl Store {
         }
         let list = require_list(&self.conn, key)?;
         let mut todo = get_todo(&self.conn, &list.id, id)?;
-        check_claim(&self.conn, id, caller)?;
         hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
         if matches!(status, Some(Status::InProgress | Status::Done)) && !todo.waiting_on.is_empty()
         {
@@ -318,6 +317,7 @@ impl Store {
         todo.updated_at = Utc::now();
         todo.updated_by = actor.to_string();
         let tx = self.conn.transaction()?;
+        check_claim(&tx, id, caller)?;
         tx.execute(
             "UPDATE todos SET title = ?, note = ?, status = ?, url = ?, description = ?, updated_at = ?, updated_by = ? WHERE id = ?",
             params![todo.title, todo.note, status_str(todo.status), todo.url, todo.description, todo.updated_at, todo.updated_by, todo.id],
@@ -366,7 +366,6 @@ impl Store {
         let actor = caller.actor;
         let list = require_list(&self.conn, key)?;
         let mut todo = get_todo(&self.conn, &list.id, id)?;
-        check_claim(&self.conn, id, caller)?;
         if let Some(p) = parent_id {
             get_todo(&self.conn, &list.id, p)?;
             let mut cur = Some(p.to_string());
@@ -380,6 +379,7 @@ impl Store {
             }
         }
         let tx = self.conn.transaction()?;
+        check_claim(&tx, id, caller)?;
         let old_parent = todo.parent_id.clone();
         let mut siblings: Vec<String> = sibling_ids(&tx, &list.id, parent_id)?
             .into_iter()
@@ -420,8 +420,8 @@ impl Store {
         let actor = caller.actor;
         let list = require_list(&self.conn, key)?;
         let todo = get_todo(&self.conn, &list.id, id)?;
-        check_claim(&self.conn, id, caller)?;
         let tx = self.conn.transaction()?;
+        check_claim_subtree(&tx, id, caller)?;
         tx.execute("DELETE FROM todos WHERE id = ?", [id])?;
         renumber(&tx, &sibling_ids(&tx, &list.id, todo.parent_id.as_deref())?)?;
         log(
@@ -2366,5 +2366,80 @@ mod tests {
             .unwrap();
         assert_eq!(at, at2);
         assert_eq!(claim_rows(&s), 1);
+    }
+    #[test]
+    fn other_agent_cannot_delete_ancestor_of_claim() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let k = key("main");
+        let parent = mk(&mut s, "P");
+        let mid = s
+            .add_todo(
+                &k,
+                NewTodo {
+                    parent_id: Some(&parent.id),
+                    title: "mid",
+                    ..NewTodo::default()
+                },
+                "u",
+            )
+            .unwrap();
+        let leaf = s
+            .add_todo(
+                &k,
+                NewTodo {
+                    parent_id: Some(&mid.id),
+                    title: "leaf",
+                    ..NewTodo::default()
+                },
+                "u",
+            )
+            .unwrap();
+        set(&mut s, &leaf.id, Status::InProgress, as_agent("A")).unwrap();
+        assert!(matches!(
+            s.delete_todo(&k, &parent.id, as_agent("B")),
+            Err(ServiceError::Conflict(_))
+        ));
+        assert_eq!(count_todos(&s), 3);
+        assert_eq!(claim_rows(&s), 1);
+        // the claimer, and the user, may delete it
+        s.delete_todo(&k, &parent.id, as_agent("A")).unwrap();
+        assert_eq!(count_todos(&s), 0);
+    }
+
+    #[test]
+    fn other_agent_refused_non_status_edit() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        for ch in [
+            TodoChanges {
+                title: Some("renamed"),
+                ..Default::default()
+            },
+            TodoChanges {
+                note: Some("n"),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                s.update_todo(&key("main"), &a.id, ch, as_agent("B")),
+                Err(ServiceError::Conflict(_))
+            ));
+        }
+        assert_eq!(find(&s, &a.id).title, "A");
+    }
+
+    #[test]
+    fn user_in_progress_releases_claim() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let t = set(&mut s, &a.id, Status::InProgress, user()).unwrap();
+        assert_eq!(t.status, Status::InProgress);
+        assert_eq!(t.claimed_by, None);
+        assert_eq!(claim_rows(&s), 0);
     }
 }

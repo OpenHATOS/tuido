@@ -2,11 +2,10 @@
 
 use chrono::{DateTime, Local, Utc};
 use rusqlite::{OptionalExtension, Row, params};
-use tuido_core::model::{Agent, ListKey, new_id};
+use tuido_core::model::{Agent, ListKey, Todo, new_id};
 
 use crate::ServiceError;
 use crate::store::{Caller, Store, find_list, get_todo, hydrate, log, log_at, require_list};
-use tuido_core::model::Todo;
 
 type Result<T> = std::result::Result<T, ServiceError>;
 
@@ -125,6 +124,32 @@ pub(crate) fn check_claim(
             since.with_timezone(&Local).format("%H:%M")
         ))),
         _ => Ok(()),
+    }
+}
+
+/// Like `check_claim`, but for `todo_id` and every descendant: deleting an
+/// ancestor would destroy another agent's claimed work.
+pub(crate) fn check_claim_subtree(
+    conn: &rusqlite::Connection,
+    todo_id: &str,
+    caller: Caller<'_>,
+) -> Result<()> {
+    let Some(me) = caller.agent else {
+        return Ok(());
+    };
+    let ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION ALL \
+               SELECT t.id FROM todos t JOIN sub ON t.parent_id = sub.id) \
+             SELECT c.todo_id FROM claims c JOIN sub ON sub.id = c.todo_id \
+             WHERE c.agent_id <> ?2 ORDER BY c.claimed_at, c.todo_id",
+        )?;
+        stmt.query_map(params![todo_id, me], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    match ids.first() {
+        Some(id) => check_claim(conn, id, caller),
+        None => Ok(()),
     }
 }
 
