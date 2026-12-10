@@ -51,6 +51,7 @@ async fn run(paths: paths::Paths, cfg: config::Config) -> anyhow::Result<()> {
     let running = server.clone().serve(rmcp::transport::stdio()).await?;
     let waited = running.waiting().await;
     heartbeat.abort();
+    let _ = heartbeat.await;
     lifecycle::deregister(&server, std::time::Duration::from_secs(1)).await;
     waited?;
     Ok(())

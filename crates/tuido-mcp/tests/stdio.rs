@@ -604,3 +604,42 @@ fn claim_conflict_between_two_mcp_processes() {
     a.close();
     b.close();
 }
+
+#[test]
+fn heartbeat_keeps_the_actor_from_tool_calls() {
+    let home = Home::new();
+    let key = work_key(&home);
+    let mut mcp = Mcp::spawn(&home, "t97", Some("100"));
+    let reply = mcp.tool("list_agents", serde_json::json!({}));
+    assert!(reply["result"]["isError"] != true, "{reply}");
+    assert!(home.wait_agents(&key, Duration::from_secs(3), |a| a.len() == 1));
+    // Let several heartbeats pass.
+    std::thread::sleep(Duration::from_millis(600));
+    let agents = home.agents(&key);
+    assert_eq!(agents.len(), 1);
+    assert!(agents[0].actor.starts_with("test:"), "{}", agents[0].actor);
+    mcp.close();
+}
+
+#[test]
+fn tool_call_recovers_when_the_service_forgot_the_agent() {
+    let home = Home::new();
+    let mut mcp = Mcp::spawn(&home, "t96", None);
+    let first = mcp.tool("add_todo", serde_json::json!({"title": "one"}));
+    assert!(first["result"]["isError"] != true, "{first}");
+    home.stop_service();
+    for f in ["tuido.db", "tuido.db-wal", "tuido.db-shm"] {
+        let _ = std::fs::remove_file(home.paths.home.join(f));
+    }
+    home.start_service();
+    let added = mcp.tool("add_todo", serde_json::json!({"title": "two"}));
+    assert!(added["result"]["isError"] != true, "{added}");
+    let v: Value = serde_json::from_str(&text_of(&added)).unwrap();
+    let id = v["todo"]["id"].as_str().unwrap().to_string();
+    let started = mcp.tool(
+        "update_todo",
+        serde_json::json!({"id": id, "status": "in_progress"}),
+    );
+    assert!(started["result"]["isError"] != true, "{started}");
+    mcp.close();
+}
