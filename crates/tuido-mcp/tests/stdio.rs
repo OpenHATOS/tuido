@@ -89,6 +89,7 @@ fn lists_tools_without_service() {
             "get_activity",
             "get_notes",
             "get_todo",
+            "list_agents",
             "list_todos",
             "move_todo",
             "remove_blocker",
@@ -281,4 +282,325 @@ fn unknown_tool_names_are_not_exported() {
         c.spans()
     );
     assert!(!c.any_body_contains("zz_unknown_tool_9f3"));
+}
+
+// ---- real service + real tuido-mcp processes ----
+
+use std::path::{Path, PathBuf};
+use std::process::Child;
+use std::time::Instant;
+use tuido_core::client::ServiceClient;
+use tuido_core::model::{Agent, ListKey};
+use tuido_core::paths::Paths;
+use tuido_core::protocol::{Request, Response};
+
+/// The real `tuido-service`, next to `tuido-mcp`; built on demand because
+/// `cargo test -p tuido-mcp` doesn't build other packages' binaries.
+fn service_bin() -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_tuido-mcp")).with_file_name("tuido-service");
+    if !bin.exists() {
+        let ok = Command::new(env!("CARGO"))
+            .args(["build", "-p", "tuido-service"])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "building tuido-service failed");
+    }
+    bin
+}
+
+/// A temp home with a config that never runs a real hc. Stops any service
+/// started in it on drop.
+struct Home {
+    tmp: tempfile::TempDir,
+    paths: Paths,
+}
+
+impl Home {
+    fn new() -> Home {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(tmp.path().join("home"));
+        std::fs::create_dir_all(&paths.home).unwrap();
+        std::fs::write(
+            &paths.config,
+            format!(
+                "[service]\npath = {:?}\n[hc]\nenabled = false\n",
+                service_bin().display().to_string()
+            ),
+        )
+        .unwrap();
+        Home { tmp, paths }
+    }
+
+    fn workdir(&self) -> PathBuf {
+        let d = self.tmp.path().join("work");
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn start_service(&self) {
+        let st = Command::new(service_bin())
+            .arg("--daemon")
+            .env("TUIDO_HOME", &self.paths.home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "{st:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.paths.socket.metadata().is_err() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn stop_service(&self) {
+        let pid = std::fs::read_to_string(&self.paths.lock).unwrap_or_default();
+        let pid = pid.trim();
+        if pid.parse::<u32>().is_ok() {
+            let _ = Command::new("kill").args(["-TERM", pid]).status();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self.paths.socket.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// `ListAgents` for `key` over a fresh connection; empty if unreachable.
+    fn agents(&self, key: &ListKey) -> Vec<Agent> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let Ok(mut c) = ServiceClient::connect(&self.paths).await else {
+                return Vec::new();
+            };
+            match c
+                .call(
+                    "test",
+                    Request::ListAgents {
+                        key: key.clone(),
+                        all: false,
+                    },
+                )
+                .await
+            {
+                Ok(Response::Agents { agents }) => agents,
+                _ => Vec::new(),
+            }
+        })
+    }
+
+    fn wait_agents(
+        &self,
+        key: &ListKey,
+        within: Duration,
+        want: impl Fn(&[Agent]) -> bool,
+    ) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if want(&self.agents(key)) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        self.stop_service();
+    }
+}
+
+/// One live `tuido-mcp` child with its JSON-RPC pipes.
+struct Mcp {
+    child: Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: mpsc::Receiver<Value>,
+    next_id: u64,
+}
+
+impl Mcp {
+    fn spawn(home: &Home, terminal: &str, heartbeat_ms: Option<&str>) -> Mcp {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuido-mcp"));
+        cmd.env("TUIDO_HOME", &home.paths.home)
+            .env("HC_TERMINAL_ID", terminal)
+            .env_remove("TUIDO_IDEA_BATCH")
+            .env_remove("TUIDO_LOG")
+            .current_dir(home.workdir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(ms) = heartbeat_ms {
+            cmd.env("TUIDO_HEARTBEAT_MS", ms);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel::<Value>();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                let v: Value =
+                    serde_json::from_str(&line).expect("stdout must carry only JSON-RPC");
+                if tx.send(v).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut m = Mcp {
+            child,
+            stdin,
+            rx,
+            next_id: 1,
+        };
+        m.raw(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#);
+        m.wait_for(1);
+        m.raw(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+        m.next_id = 2;
+        m
+    }
+
+    fn raw(&mut self, v: &str) {
+        let stdin = self.stdin.as_mut().unwrap();
+        stdin.write_all(v.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn wait_for(&self, id: u64) -> Value {
+        loop {
+            let v = self
+                .rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("timed out waiting for reply");
+            if v["id"] == id {
+                return v;
+            }
+        }
+    }
+
+    fn tool(&mut self, name: &str, args: Value) -> Value {
+        let id = self.next_id;
+        self.next_id += 1;
+        let call = serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        });
+        self.raw(&call.to_string());
+        self.wait_for(id)
+    }
+
+    /// Close stdin and wait (bounded) for the process to exit.
+    fn close(&mut self) {
+        self.stdin = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if self.child.try_wait().unwrap().is_some() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        panic!("tuido-mcp did not exit after stdin closed");
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn text_of(reply: &Value) -> String {
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// The list key a child started in `home.workdir()` resolves to.
+fn work_key(home: &Home) -> ListKey {
+    tuido_core::context::resolve(&home.workdir())
+}
+
+#[test]
+fn registers_and_deregisters_with_real_service() {
+    let home = Home::new();
+    let key = work_key(&home);
+    let mut mcp = Mcp::spawn(&home, "t99", None);
+    // The first tool call also starts the service.
+    let reply = mcp.tool("list_agents", serde_json::json!({}));
+    assert!(reply["result"]["isError"] != true, "{reply}");
+    assert!(
+        home.wait_agents(&key, Duration::from_secs(3), |a| a.len() == 1),
+        "agent never registered"
+    );
+    let reply = mcp.tool("list_agents", serde_json::json!({}));
+    let rows: Value = serde_json::from_str(&text_of(&reply)).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["you"], true, "{rows}");
+    assert!(rows[0]["agent"].as_str().unwrap().contains("t99"), "{rows}");
+
+    mcp.close();
+    assert!(
+        home.wait_agents(&key, Duration::from_secs(2), |a| a.is_empty()),
+        "agent still listed after exit"
+    );
+}
+
+#[test]
+fn heartbeat_reregisters_when_unknown() {
+    let home = Home::new();
+    let key = work_key(&home);
+    home.start_service();
+    let mut mcp = Mcp::spawn(&home, "t98", Some("200"));
+    assert!(
+        home.wait_agents(&key, Duration::from_secs(3), |a| a.len() == 1),
+        "agent never registered"
+    );
+
+    home.stop_service();
+    for f in ["tuido.db", "tuido.db-wal", "tuido.db-shm"] {
+        let _ = std::fs::remove_file(home.paths.home.join(f));
+    }
+    assert!(!home.paths.db.exists());
+    home.start_service();
+    assert!(
+        home.wait_agents(&key, Duration::from_secs(1), |a| a.len() == 1),
+        "agent did not re-register"
+    );
+    mcp.close();
+}
+
+#[test]
+fn claim_conflict_between_two_mcp_processes() {
+    let home = Home::new();
+    let mut a = Mcp::spawn(&home, "ta", None);
+    let mut b = Mcp::spawn(&home, "tb", None);
+    let added = a.tool("add_todo", serde_json::json!({"title": "shared work"}));
+    assert!(added["result"]["isError"] != true, "{added}");
+    let v: Value = serde_json::from_str(&text_of(&added)).unwrap();
+    let id = v["todo"]["id"].as_str().unwrap().to_string();
+    let started = a.tool(
+        "update_todo",
+        serde_json::json!({"id": id, "status": "in_progress"}),
+    );
+    assert!(started["result"]["isError"] != true, "{started}");
+
+    let refused = b.tool(
+        "update_todo",
+        serde_json::json!({"id": id, "status": "done"}),
+    );
+    assert_eq!(refused["result"]["isError"], true, "{refused}");
+    assert!(text_of(&refused).contains("claimed by"), "{refused}");
+    a.close();
+    b.close();
 }

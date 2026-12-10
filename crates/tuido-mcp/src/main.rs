@@ -5,6 +5,7 @@ use rmcp::ServiceExt;
 use tuido_core::telemetry::{self, LocalLog};
 use tuido_core::{config, context, paths};
 use tuido_mcp::actor::new_proc_id;
+use tuido_mcp::lifecycle;
 use tuido_mcp::server::TuidoMcp;
 
 fn main() {
@@ -43,8 +44,14 @@ async fn run(paths: paths::Paths, cfg: config::Config) -> anyhow::Result<()> {
     tracing::info!(project = %key.project, branch = ?key.branch, "tuido-mcp starting");
 
     // The service is not contacted here: each tool call connects on demand.
+    let every = lifecycle::heartbeat_override(std::env::var("TUIDO_HEARTBEAT_MS").ok().as_deref())
+        .unwrap_or_else(|| cfg.agents.heartbeat());
     let server = TuidoMcp::new(key, paths, cfg, new_proc_id());
-    let running = server.serve(rmcp::transport::stdio()).await?;
-    running.waiting().await?;
+    let heartbeat = tokio::spawn(lifecycle::heartbeat_loop(server.clone(), every));
+    let running = server.clone().serve(rmcp::transport::stdio()).await?;
+    let waited = running.waiting().await;
+    heartbeat.abort();
+    lifecycle::deregister(&server, std::time::Duration::from_secs(1)).await;
+    waited?;
     Ok(())
 }

@@ -1,5 +1,8 @@
 //! MCP tools over the tuido service.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -17,7 +20,7 @@ use tracing::Instrument as _;
 use tracing::field::Empty;
 use tuido_core::client::ensure_running;
 use tuido_core::config::Config;
-use tuido_core::model::{ListKey, Status, Todo, dependents};
+use tuido_core::model::{Agent, ListKey, Status, Todo, dependents};
 use tuido_core::paths::Paths;
 use tuido_core::protocol::{Request, Response, SearchHit};
 use tuido_core::tree::{TodoNode, build_tree};
@@ -33,7 +36,9 @@ what would unblock it, with blocks set to the stuck todo's id; blocked status co
 these links, and a blocked todo can't be started. Put a todo's detail in description and keep \
 note to one line. Use search_todos before adding a todo that may already exist. Keep the list \
 current; it is how progress is reported. Read get_notes when you start; the user leaves ideas \
-there. Turn one into a todo when you act on it; don't expect to edit notes.";
+there. Turn one into a todo when you act on it; don't expect to edit notes. Starting a todo \
+(in_progress) claims it for you until you finish it or set it back to pending; other agents can't \
+change a todo you've claimed. Lines starting 'tuido:' at the end of a reply are notices for you.";
 
 /// Status values accepted by the tools.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -173,12 +178,21 @@ pub struct SearchArgs {
     pub branch: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AgentsArgs {
+    /// Include agents that are gone.
+    pub all: Option<bool>,
+}
+
 #[derive(Clone)]
 pub struct TuidoMcp {
     key: ListKey,
     paths: Paths,
     config: Config,
     proc_id: String,
+    /// Whether the service has been told about this agent; shared with the
+    /// heartbeat loop.
+    registered: Arc<AtomicBool>,
     tool_router: ToolRouter<Self>,
     /// `tuido.mcp.tool_calls{tool, outcome}`; a no-op unless `[otel]` is on.
     tool_calls: Counter<u64>,
@@ -191,12 +205,44 @@ impl TuidoMcp {
             paths,
             config,
             proc_id,
+            registered: Arc::new(AtomicBool::new(false)),
             tool_router: Self::tool_router(),
             tool_calls: opentelemetry::global::meter("tuido-mcp")
                 .u64_counter("tuido.mcp.tool_calls")
                 .with_description("MCP tool calls, by tool and outcome")
                 .build(),
         }
+    }
+
+    pub fn proc_id(&self) -> &str {
+        &self.proc_id
+    }
+
+    pub fn list_key(&self) -> &ListKey {
+        &self.key
+    }
+
+    pub fn registered(&self) -> bool {
+        self.registered.load(Ordering::Relaxed)
+    }
+
+    pub fn set_registered(&self, v: bool) {
+        self.registered.store(v, Ordering::Relaxed);
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    /// The actor string for lifecycle requests (no client name is known yet).
+    pub fn agent_actor(&self) -> String {
+        let env_value = self
+            .config
+            .mcp
+            .actor_env
+            .as_ref()
+            .and_then(|v| std::env::var(v).ok());
+        resolve_actor(None, env_value, None, &self.proc_id)
     }
 
     fn key_for(&self, branch: Option<String>) -> ListKey {
@@ -223,15 +269,26 @@ impl TuidoMcp {
     /// Send one request, connecting (and starting the service) on demand.
     /// Failures become tool-level errors so the agent sees them as text.
     async fn send(&self, actor: &str, req: Request) -> CallToolResult {
-        match self.call(actor, req).await {
-            Ok(resp) => render(resp),
-            Err(e) => error(e.to_string()),
-        }
+        let (result, notices) = match self.call(actor, req).await {
+            Ok((resp, notices)) => (render(resp), notices),
+            Err(e) => (error(e.to_string()), Vec::new()),
+        };
+        with_footer(result, &notices)
     }
 
-    async fn call(&self, actor: &str, req: Request) -> tuido_core::Result<Response> {
+    /// One request as this agent; the reply's notices come back with it.
+    async fn call(&self, actor: &str, req: Request) -> tuido_core::Result<(Response, Vec<String>)> {
         let mut client = ensure_running(&self.paths, &self.config).await?;
-        client.call(actor, req).await
+        if !self.registered() {
+            // The service may have just been started by this call; don't
+            // wait for the next heartbeat to become known to it.
+            let reg = crate::lifecycle::registration(self);
+            client
+                .call_as(&self.agent_actor(), Some(&self.proc_id), reg)
+                .await?;
+            self.set_registered(true);
+        }
+        client.call_as(actor, Some(&self.proc_id), req).await
     }
 }
 
@@ -242,6 +299,42 @@ fn tool_outcome(r: &Result<CallToolResponse, ErrorData>) -> &'static str {
         Ok(CallToolResponse::Complete(_)) | Err(_) => "error",
         Ok(_) => "ok",
     }
+}
+
+const NOTICE_PREFIX: &str = "tuido: ";
+
+/// Notices joined with " · ", keeping only the first `tuido: ` prefix.
+pub fn footer(notices: &[String]) -> Option<String> {
+    let mut parts = notices.iter().map(|n| n.trim()).filter(|n| !n.is_empty());
+    let first = parts.next()?;
+    let mut out = first.to_string();
+    for n in parts {
+        out.push_str(" · ");
+        out.push_str(n.strip_prefix(NOTICE_PREFIX).unwrap_or(n));
+    }
+    Some(out)
+}
+
+fn with_footer(mut result: CallToolResult, notices: &[String]) -> CallToolResult {
+    if let Some(f) = footer(notices) {
+        result.content.push(ContentBlock::text(f));
+    }
+    result
+}
+
+fn render_agents(agents: &[Agent], me: &str) -> serde_json::Value {
+    let rows: Vec<_> = agents
+        .iter()
+        .map(|a| {
+            serde_json::json!({
+                "agent": a.label(),
+                "actor": a.actor,
+                "state": a.hc_state,
+                "you": a.id == me,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(rows)
 }
 
 fn error(msg: String) -> CallToolResult {
@@ -516,14 +609,18 @@ impl TuidoMcp {
         Parameters(a): Parameters<GetArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let key = self.key_for(a.branch);
-        Ok(match self.call("reader", Request::GetList { key }).await {
-            Ok(Response::List { todos, .. }) => match todo_detail(&todos, &a.id) {
-                Some(v) => json(serde_json::json!({ "todo": v })),
-                None => error(format!("no todo {} in this list", a.id)),
-            },
-            Ok(other) => error(format!("unexpected reply: {other:?}")),
-            Err(e) => error(e.to_string()),
-        })
+        let (result, notices) = match self.call("reader", Request::GetList { key }).await {
+            Ok((Response::List { todos, .. }, n)) => (
+                match todo_detail(&todos, &a.id) {
+                    Some(v) => json(serde_json::json!({ "todo": v })),
+                    None => error(format!("no todo {} in this list", a.id)),
+                },
+                n,
+            ),
+            Ok((other, n)) => (error(format!("unexpected reply: {other:?}")), n),
+            Err(e) => (error(e.to_string()), Vec::new()),
+        };
+        Ok(with_footer(result, &notices))
     }
 
     #[tool(
@@ -534,16 +631,23 @@ impl TuidoMcp {
         Parameters(a): Parameters<NotesArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let key = self.key_for(a.branch);
-        Ok(match self.call("reader", Request::GetNotes { key }).await {
-            Ok(Response::Notes {
-                body, updated_at, ..
-            }) => json(serde_json::json!({
-                "body": body,
-                "updated_at": updated_at.map(|t| t.to_rfc3339()),
-            })),
-            Ok(other) => error(format!("unexpected reply: {other:?}")),
-            Err(e) => error(e.to_string()),
-        })
+        let (result, notices) = match self.call("reader", Request::GetNotes { key }).await {
+            Ok((
+                Response::Notes {
+                    body, updated_at, ..
+                },
+                n,
+            )) => (
+                json(serde_json::json!({
+                    "body": body,
+                    "updated_at": updated_at.map(|t| t.to_rfc3339()),
+                })),
+                n,
+            ),
+            Ok((other, n)) => (error(format!("unexpected reply: {other:?}")), n),
+            Err(e) => (error(e.to_string()), Vec::new()),
+        };
+        Ok(with_footer(result, &notices))
     }
 
     #[tool(
@@ -561,11 +665,33 @@ impl TuidoMcp {
             include_done: a.include_done.unwrap_or(false),
             limit: a.limit,
         };
-        Ok(match self.call("reader", req).await {
-            Ok(Response::SearchResults { hits }) => json(render_hits(&hits, &key)),
-            Ok(other) => render(other),
-            Err(e) => error(e.to_string()),
-        })
+        let (result, notices) = match self.call("reader", req).await {
+            Ok((Response::SearchResults { hits }, n)) => (json(render_hits(&hits, &key)), n),
+            Ok((other, n)) => (render(other), n),
+            Err(e) => (error(e.to_string()), Vec::new()),
+        };
+        Ok(with_footer(result, &notices))
+    }
+
+    #[tool(
+        description = "Agents working in this list: agent (where it runs), actor, state (hc state, if known) and you (true for this session). Gone agents are hidden unless all is true."
+    )]
+    async fn list_agents(
+        &self,
+        Parameters(a): Parameters<AgentsArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let req = Request::ListAgents {
+            key: self.key.clone(),
+            all: a.all.unwrap_or(false),
+        };
+        let (result, notices) = match self.call("reader", req).await {
+            Ok((Response::Agents { agents }, n)) => {
+                (json(render_agents(&agents, &self.proc_id)), n)
+            }
+            Ok((other, n)) => (error(format!("unexpected reply: {other:?}")), n),
+            Err(e) => (error(e.to_string()), Vec::new()),
+        };
+        Ok(with_footer(result, &notices))
     }
 }
 
@@ -616,6 +742,20 @@ impl ServerHandler for TuidoMcp {
 mod tests {
     use super::*;
     use chrono::Utc;
+
+    #[test]
+    fn footer_joins_notices() {
+        assert_eq!(footer(&[]), None);
+        assert_eq!(
+            footer(&["tuido: one".into()]).as_deref(),
+            Some("tuido: one")
+        );
+        assert_eq!(
+            footer(&["tuido: one".into(), "tuido: two".into(), "other".into()]).as_deref(),
+            Some("tuido: one · two · other")
+        );
+    }
+
     use tuido_core::model::Todo;
 
     fn todo(id: &str, parent: Option<&str>) -> Todo {

@@ -2,4 +2,5 @@
 //! the repository and branch it was started in.
 
 pub mod actor;
+pub mod lifecycle;
 pub mod server;
