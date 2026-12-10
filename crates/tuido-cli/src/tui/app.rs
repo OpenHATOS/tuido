@@ -860,6 +860,8 @@ impl App {
     }
 
     /// A mouse event over the last frame's `hits`. Ignored while a prompt is open.
+    /// Unlike keys, mouse input deliberately does not clear `message` or
+    /// `restart_held`: only a key releases a held restart.
     pub fn on_mouse(&mut self, ev: MouseEvent, now: Instant) -> Option<Action> {
         if self.mode != Mode::Normal {
             return None;
@@ -926,6 +928,9 @@ impl App {
 
     fn click(&mut self, target: Target, double: bool, ev: MouseEvent) -> Option<Action> {
         match target {
+            // While the editor is in insert, visual or search mode, `1` and `/`
+            // are text, so these clicks are ignored too.
+            Target::Tab(Tab::Todos) | Target::SearchButton if self.notes.editing() => {}
             Target::Tab(Tab::Todos) => {
                 self.tab = Tab::Todos;
                 return self.take_save();
@@ -2280,5 +2285,39 @@ mod tests {
                 url: "https://github.com/o/r/issues/7".into()
             })
         );
+    }
+
+    #[test]
+    fn clicks_ignored_in_notes_insert_mode() {
+        let mut app = on_notes("");
+        press(&mut app, KeyCode::Char('i'));
+        assert!(app.notes.editing());
+        area(&mut app, 0, Target::Tab(Tab::Todos));
+        area(&mut app, 1, Target::SearchButton);
+        click(&mut app, 1, 0, Instant::now());
+        click(&mut app, 1, 1, Instant::now());
+        assert_eq!(app.tab, Tab::Notes);
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn editor_click_forwarded_only_when_loaded() {
+        let click_editor = |app: &mut App| {
+            // edtui learns its screen area from a render.
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, 10)).unwrap();
+            term.draw(|f| crate::tui::ui::render(f, app)).unwrap();
+            click(app, 3, 2, Instant::now());
+        };
+        let mut app = on_notes("abcdef\nabcdef");
+        app.notes.editor.cursor = edtui::Index2::new(0, 0);
+        click_editor(&mut app);
+        assert_ne!(app.notes.editor.cursor, edtui::Index2::new(0, 0));
+
+        let mut app = loaded();
+        app.tab = Tab::Notes;
+        app.notes.editor.cursor = edtui::Index2::new(0, 0);
+        click_editor(&mut app);
+        assert_eq!(app.notes.editor.cursor, edtui::Index2::new(0, 0));
     }
 }

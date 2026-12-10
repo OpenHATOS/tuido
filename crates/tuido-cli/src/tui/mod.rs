@@ -267,6 +267,15 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
 /// The terminal in raw mode on the alternate screen, with mouse capture.
 fn enter_terminal() -> DefaultTerminal {
     let terminal = ratatui::init();
+    // ratatui's panic hook restores the terminal but doesn't release the mouse.
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            previous(info);
+        }));
+    });
     let _ = execute!(std::io::stdout(), EnableMouseCapture);
     terminal
 }
