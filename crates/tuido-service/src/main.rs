@@ -9,6 +9,7 @@ use std::time::Duration;
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
 use tuido_core::exec::check_exec_format;
+use tuido_core::telemetry::{self, LocalLog};
 use tuido_core::{config, paths};
 use tuido_service::ServiceError;
 use tuido_service::server::{Stop, acquire_lock, bind, serve};
@@ -61,14 +62,16 @@ fn run(args: Args) -> Result<(), ServiceError> {
         return Ok(());
     }
 
-    let filter = tracing_subscriber::EnvFilter::try_from_env("TUIDO_LOG").unwrap_or_else(|_| {
-        tracing_subscriber::EnvFilter::new(cfg.log.level.as_deref().unwrap_or("info"))
-    });
-    tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-        .init();
+    // Outside any runtime; dropped when `run` returns (after the serve
+    // runtime is gone), which flushes and shuts the exporters down.
+    let _telemetry = telemetry::init(
+        &cfg,
+        "tuido-service",
+        LocalLog::Stderr {
+            default_level: "info",
+            ansi: std::io::IsTerminal::is_terminal(&std::io::stderr()),
+        },
+    )?;
 
     // No fingerprint (no execute bit, or the file is gone): never watch.
     let mut watcher = fingerprint(&exe).map(Watcher::new);
@@ -117,6 +120,9 @@ fn run(args: Args) -> Result<(), ServiceError> {
         match result {
             Ok(Stop::Upgrade(fp)) => {
                 tracing::info!("upgrading: exec {}", exe.display());
+                // Batched spans and metrics would die with this image. Flush,
+                // not shutdown: a failed exec keeps exporting.
+                telemetry::flush();
                 // `exec` runs non-ELF files with /bin/sh (execvp's ENOEXEC
                 // fallback), so refuse those rather than become a shell.
                 let err = match check_exec_format(&exe) {

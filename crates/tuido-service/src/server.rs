@@ -4,19 +4,21 @@ use std::fs::File;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
+use tracing::field::Empty;
 use tuido_core::model::ListKey;
 use tuido_core::protocol::{
     Envelope, ErrorBody, ErrorCode, Event, EventFrame, Reply, ReplyBody, Request, Response,
 };
 
 use crate::ServiceError;
+use crate::metrics::Metrics;
 use crate::store::{NewTodo, Notes, Store, TodoChanges};
 use crate::upgrade;
 
@@ -31,6 +33,7 @@ pub const ACTIVITY_MAX: u32 = 500;
 pub struct State {
     store: Mutex<Store>,
     events: broadcast::Sender<Event>,
+    metrics: Metrics,
 }
 
 impl State {
@@ -38,6 +41,7 @@ impl State {
         State {
             store: Mutex::new(store),
             events: broadcast::channel(256).0,
+            metrics: Metrics::new(&opentelemetry::global::meter("tuido-service")),
         }
     }
 }
@@ -118,6 +122,7 @@ pub async fn serve(
 }
 
 async fn connection(state: Arc<State>, stream: UnixStream) -> Result<(), ServiceError> {
+    let _live = state.metrics.connection();
     let (r, mut w) = stream.into_split();
     let mut lines = BufReader::new(r).lines();
     while let Some(line) = lines.next_line().await? {
@@ -141,16 +146,15 @@ async fn connection(state: Arc<State>, stream: UnixStream) -> Result<(), Service
         };
         if let Request::Subscribe { key } = &env.req {
             let key = key.clone();
+            // The span covers subscribing, not the stream that follows.
+            let span = request_span(&env);
+            let start = Instant::now();
             let rx = state.events.subscribe();
-            write_json(
-                &mut w,
-                &Reply {
-                    id: env.id,
-                    body: ReplyBody::Ok(Response::Subscribed),
-                },
-            )
-            .await?;
-            return stream_events(rx, key, lines, w).await;
+            let body = ReplyBody::Ok(Response::Subscribed);
+            finish(&state.metrics, &span, env.req.kind(), None, &body, start);
+            drop(span);
+            write_json(&mut w, &Reply { id: env.id, body }).await?;
+            return stream_events(&state.metrics, rx, key, lines, w).await;
         }
         let reply = handle(&state, env);
         write_json(&mut w, &reply).await?;
@@ -160,11 +164,13 @@ async fn connection(state: Arc<State>, stream: UnixStream) -> Result<(), Service
 
 /// Forward events for `key` until the client hangs up.
 async fn stream_events(
+    metrics: &Metrics,
     mut rx: broadcast::Receiver<Event>,
     key: ListKey,
     mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     mut w: OwnedWriteHalf,
 ) -> Result<(), ServiceError> {
+    let _live = metrics.subscriber();
     loop {
         tokio::select! {
             line = lines.next_line() => {
@@ -203,7 +209,12 @@ async fn write_json(w: &mut OwnedWriteHalf, v: &impl serde::Serialize) -> Result
 
 /// Execute one request against the store and publish any resulting event.
 pub fn handle(state: &State, env: Envelope) -> Reply {
-    let body = match execute(state, &env.actor, env.req) {
+    let span = request_span(&env);
+    let _enter = span.enter();
+    let start = Instant::now();
+    let Envelope { id, actor, req, .. } = env;
+    let (kind, action) = (req.kind(), change_action(&req));
+    let body = match execute(state, &actor, req) {
         Ok((resp, event)) => {
             if let Some(ev) = event {
                 // No subscribers is fine.
@@ -213,7 +224,83 @@ pub fn handle(state: &State, env: Envelope) -> Reply {
         }
         Err(e) => ReplyBody::Err(e.to_body()),
     };
-    Reply { id: env.id, body }
+    finish(&state.metrics, &span, kind, action, &body, start);
+    Reply { id, body }
+}
+
+/// The span of one request, named by its type. Carries ids, the actor and
+/// the list key only: never todo text, queries, notes or error messages.
+/// A child of the caller's span when the envelope has a `traceparent`.
+fn request_span(env: &Envelope) -> tracing::Span {
+    let kind = env.req.kind();
+    let span = tracing::info_span!(
+        "request",
+        otel.name = kind,
+        request.type = kind,
+        actor = env.actor.as_str(),
+        list.project = Empty,
+        list.branch = Empty,
+        outcome = Empty,
+        error.code = Empty,
+        otel.status_code = Empty,
+    );
+    if let Some(key) = env.req.list_key() {
+        span.record("list.project", key.project.as_str());
+        if let Some(b) = &key.branch {
+            span.record("list.branch", b.as_str());
+        }
+    }
+    if let Some(tp) = env.traceparent.as_deref() {
+        tuido_core::telemetry::set_remote_parent(&span, tp);
+    }
+    span
+}
+
+/// Record the outcome on the span (the error code, never its message) and
+/// count the request and any change.
+fn finish(
+    metrics: &Metrics,
+    span: &tracing::Span,
+    kind: &'static str,
+    action: Option<&'static str>,
+    body: &ReplyBody,
+    start: Instant,
+) {
+    let outcome = match body {
+        ReplyBody::Ok(_) => "ok",
+        ReplyBody::Err(e) => {
+            let code = e.code.as_str();
+            span.record("error.code", code);
+            span.record("otel.status_code", "ERROR");
+            code
+        }
+    };
+    span.record("outcome", outcome);
+    metrics.request(kind, outcome, start.elapsed().as_secs_f64() * 1000.0);
+    if let (Some(action), ReplyBody::Ok(resp)) = (action, body) {
+        let status = match resp {
+            Response::Todo { todo } => Some(todo.effective_status()),
+            _ => None,
+        };
+        metrics.todo_changed(action, status);
+    }
+}
+
+/// The `tuido.todos.changed` action of a request that changes a todo:
+/// "added" | "status" (UpdateTodo with status set) | "moved" | "deleted" |
+/// "linked" | "unlinked". `None` otherwise.
+pub(crate) fn change_action(req: &Request) -> Option<&'static str> {
+    match req {
+        Request::AddTodo { .. } => Some("added"),
+        Request::UpdateTodo {
+            status: Some(_), ..
+        } => Some("status"),
+        Request::MoveTodo { .. } => Some("moved"),
+        Request::DeleteTodo { .. } => Some("deleted"),
+        Request::AddLink { .. } => Some("linked"),
+        Request::RemoveLink { .. } => Some("unlinked"),
+        _ => None,
+    }
 }
 
 fn execute(
@@ -359,4 +446,199 @@ fn changed(key: ListKey, todo: tuido_core::model::Todo) -> (Response, Option<Eve
         todo: todo.clone(),
     };
     (Response::Todo { todo }, Some(ev))
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry::trace::Status as SpanStatus;
+    use opentelemetry_sdk::trace::SpanData;
+    use tuido_core::model::Status;
+    use tuido_core::telemetry::current_traceparent;
+    use tuido_core::telemetry::test_support::SpanCapture;
+
+    use super::*;
+
+    fn state() -> (tempfile::TempDir, State) {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(&t.path().join("tuido.db")).unwrap();
+        (t, State::new(store))
+    }
+
+    fn key() -> ListKey {
+        ListKey {
+            project: "/r/.git".into(),
+            branch: Some("main".into()),
+        }
+    }
+
+    fn env(req: Request, traceparent: Option<String>) -> Envelope {
+        Envelope {
+            id: 1,
+            actor: "agent-a".into(),
+            req,
+            traceparent,
+        }
+    }
+
+    fn add(title: &str, blocks: Option<String>) -> Request {
+        Request::AddTodo {
+            key: key(),
+            parent_id: None,
+            title: title.into(),
+            note: None,
+            url: None,
+            description: None,
+            blocks,
+        }
+    }
+
+    fn update(status: Option<Status>, title: Option<&str>) -> Request {
+        Request::UpdateTodo {
+            key: key(),
+            id: "x".into(),
+            title: title.map(Into::into),
+            note: None,
+            status,
+            url: None,
+            description: None,
+        }
+    }
+
+    fn added_id(reply: Reply) -> String {
+        match reply.body {
+            ReplyBody::Ok(Response::Todo { todo }) => todo.id,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn attr(span: &SpanData, k: &str) -> Option<String> {
+        span.attributes
+            .iter()
+            .find(|kv| kv.key.as_str() == k)
+            .map(|kv| kv.value.to_string())
+    }
+
+    /// Whether `needle` appears in any attribute, event or status of `span`.
+    fn leaks(span: &SpanData, needle: &str) -> bool {
+        let in_attrs = span
+            .attributes
+            .iter()
+            .any(|kv| kv.value.to_string().contains(needle));
+        let in_events = span.events.events.iter().any(|e| {
+            e.name.contains(needle)
+                || e.attributes
+                    .iter()
+                    .any(|kv| kv.value.to_string().contains(needle))
+        });
+        let in_status = matches!(&span.status, SpanStatus::Error { description } if description.contains(needle));
+        in_attrs || in_events || in_status
+    }
+
+    #[test]
+    fn change_action_by_request() {
+        let k = key();
+        let id = || "x".to_string();
+        assert_eq!(change_action(&add("t", None)), Some("added"));
+        assert_eq!(
+            change_action(&update(Some(Status::Done), None)),
+            Some("status")
+        );
+        assert_eq!(change_action(&update(None, Some("new title"))), None);
+        let moved = Request::MoveTodo {
+            key: k.clone(),
+            id: id(),
+            parent_id: None,
+            position: Some(0),
+        };
+        assert_eq!(change_action(&moved), Some("moved"));
+        let deleted = Request::DeleteTodo {
+            key: k.clone(),
+            id: id(),
+        };
+        assert_eq!(change_action(&deleted), Some("deleted"));
+        let linked = Request::AddLink {
+            key: k.clone(),
+            id: id(),
+            blocker_id: "y".into(),
+        };
+        assert_eq!(change_action(&linked), Some("linked"));
+        let unlinked = Request::RemoveLink {
+            key: k.clone(),
+            id: id(),
+            blocker_id: "y".into(),
+        };
+        assert_eq!(change_action(&unlinked), Some("unlinked"));
+        assert_eq!(change_action(&Request::GetList { key: k }), None);
+    }
+
+    #[tokio::test]
+    async fn request_span_has_type_outcome_and_parent() {
+        let (_t, state) = state();
+        let cap = SpanCapture::start();
+        let client = tracing::info_span!(target: "tuido_core", "client");
+        let tp = client.in_scope(|| current_traceparent().expect("traceparent"));
+        let reply = handle(&state, env(add("Secret plan 7f3", None), Some(tp)));
+        assert!(matches!(reply.body, ReplyBody::Ok(_)), "{reply:?}");
+        drop(client);
+        let spans = cap.finish();
+
+        let c = spans.iter().find(|s| s.name == "client").unwrap();
+        let reqs: Vec<&SpanData> = spans.iter().filter(|s| s.name == "AddTodo").collect();
+        assert_eq!(reqs.len(), 1, "{spans:?}");
+        let s = reqs[0];
+        assert_eq!(attr(s, "request.type").as_deref(), Some("AddTodo"));
+        assert_eq!(attr(s, "actor").as_deref(), Some("agent-a"));
+        assert_eq!(attr(s, "list.project").as_deref(), Some("/r/.git"));
+        assert_eq!(attr(s, "list.branch").as_deref(), Some("main"));
+        assert_eq!(attr(s, "outcome").as_deref(), Some("ok"));
+        assert_eq!(attr(s, "error.code"), None);
+        assert_eq!(s.parent_span_id, c.span_context.span_id());
+        assert_eq!(s.span_context.trace_id(), c.span_context.trace_id());
+        for span in &spans {
+            assert!(!leaks(span, "Secret plan 7f3"), "{span:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_request_records_code_not_message() {
+        let (_t, state) = state();
+        let a = added_id(handle(&state, env(add("first", None), None)));
+        let _b = added_id(handle(
+            &state,
+            env(add("Blocker title 9c1", Some(a.clone())), None),
+        ));
+
+        let cap = SpanCapture::start();
+        let start = Request::UpdateTodo {
+            key: key(),
+            id: a,
+            title: None,
+            note: None,
+            status: Some(Status::InProgress),
+            url: None,
+            description: None,
+        };
+        let reply = handle(&state, env(start, None));
+        let spans = cap.finish();
+
+        match &reply.body {
+            ReplyBody::Err(e) => {
+                assert_eq!(e.code, ErrorCode::Invalid);
+                // The refusal names the blocker, which is why it stays off the span.
+                assert!(e.message.contains("Blocker title 9c1"), "{e:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let s = spans.iter().find(|s| s.name == "UpdateTodo").unwrap();
+        assert_eq!(attr(s, "outcome").as_deref(), Some("invalid"));
+        assert_eq!(attr(s, "error.code").as_deref(), Some("invalid"));
+        assert!(
+            matches!(s.status, SpanStatus::Error { .. }),
+            "{:?}",
+            s.status
+        );
+        for span in &spans {
+            assert!(!leaks(span, "Blocker title 9c1"), "{span:?}");
+        }
+    }
 }
