@@ -32,8 +32,54 @@ pub enum Error {
     #[error("protocol error: {0}")]
     Protocol(String),
     /// The service answered a request with an error.
-    #[error("service error ({:?}): {}", .0.code, .0.message)]
+    /// Shown as the message alone: the service's `not found:` and `conflict:`
+    /// prefixes carry meaning, `invalid request:` doesn't and is dropped.
+    #[error("{}", service_message(.0))]
     Service(ErrorBody),
 }
 
+fn service_message(e: &ErrorBody) -> &str {
+    e.message
+        .strip_prefix("invalid request: ")
+        .unwrap_or(&e.message)
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ErrorCode;
+
+    fn svc(code: ErrorCode, message: &str) -> String {
+        Error::Service(ErrorBody {
+            code,
+            message: message.into(),
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn service_errors_show_only_the_message() {
+        assert_eq!(
+            svc(ErrorCode::Invalid, "invalid request: title is empty"),
+            "title is empty"
+        );
+        assert_eq!(
+            svc(ErrorCode::Invalid, "ambiguous id \"ab\""),
+            "ambiguous id \"ab\""
+        );
+    }
+
+    #[test]
+    fn meaningful_prefixes_stay() {
+        assert_eq!(
+            svc(ErrorCode::Conflict, "conflict: claimed by x"),
+            "conflict: claimed by x"
+        );
+        assert_eq!(
+            svc(ErrorCode::NotFound, "not found: todo 7"),
+            "not found: todo 7"
+        );
+    }
+}
