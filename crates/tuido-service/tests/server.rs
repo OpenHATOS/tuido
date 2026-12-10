@@ -501,6 +501,7 @@ async fn gc_releases_agent_whose_host_exits() {
     server.await.unwrap();
 }
 
+#[cfg(target_os = "linux")]
 /// Open file descriptors of this process that point at `path`.
 fn open_fds_on(path: &std::path::Path) -> usize {
     std::fs::read_dir("/proc/self/fd")
@@ -510,6 +511,7 @@ fn open_fds_on(path: &std::path::Path) -> usize {
         .count()
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn serve_has_closed_the_store_when_it_returns() {
     let tmp = tempfile::tempdir().unwrap();
