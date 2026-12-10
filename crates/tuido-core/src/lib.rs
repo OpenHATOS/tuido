@@ -4,6 +4,7 @@ pub mod client;
 pub mod config;
 pub mod context;
 pub mod error;
+pub mod exec;
 pub mod model;
 pub mod paths;
 pub mod protocol;

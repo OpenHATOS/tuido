@@ -7,7 +7,7 @@ use tuido_core::model::ListKey;
 use tuido_core::paths::Paths;
 use tuido_core::protocol::{ErrorCode, Event, Request, Response};
 use tuido_service::ServiceError;
-use tuido_service::server::{acquire_lock, bind, serve};
+use tuido_service::server::{Stop, acquire_lock, bind, serve};
 use tuido_service::store::Store;
 
 struct Running {
@@ -25,6 +25,7 @@ async fn start() -> Running {
     tokio::spawn(async move {
         serve(listener, store, async {
             let _ = rx.await;
+            Stop::Shutdown
         })
         .await
         .unwrap();

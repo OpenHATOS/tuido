@@ -4,6 +4,7 @@ use std::fs::File;
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
@@ -16,6 +17,7 @@ use tuido_core::protocol::{
 
 use crate::ServiceError;
 use crate::store::{NewTodo, Store, TodoChanges};
+use crate::upgrade;
 
 /// Default and maximum number of hits returned by `Search`.
 const SEARCH_DEFAULT: u32 = 20;
@@ -70,17 +72,37 @@ pub async fn bind(socket: &Path) -> Result<UnixListener, ServiceError> {
     Ok(UnixListener::bind(socket)?)
 }
 
-/// Accept connections until `shutdown` resolves.
+/// Why [`serve`] stopped accepting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    /// A signal asked the service to exit.
+    Shutdown,
+    /// A new binary was installed; the caller re-execs it.
+    Upgrade(upgrade::Fingerprint),
+}
+
+/// How long subscriber tasks get to write `Restarting` before `serve` returns.
+const RESTART_NOTICE: Duration = Duration::from_millis(200);
+
+/// Accept until `stop` resolves. On `Stop::Upgrade`, first broadcast
+/// `Event::Restarting`, then wait 200 ms so subscriber tasks can write it.
 pub async fn serve(
     listener: UnixListener,
     store: Store,
-    shutdown: impl Future<Output = ()>,
-) -> Result<(), ServiceError> {
+    stop: impl Future<Output = Stop>,
+) -> Result<Stop, ServiceError> {
     let state = Arc::new(State::new(store));
-    tokio::pin!(shutdown);
+    tokio::pin!(stop);
     loop {
         tokio::select! {
-            _ = &mut shutdown => return Ok(()),
+            why = &mut stop => {
+                if let Stop::Upgrade(_) = why {
+                    // No subscribers is fine.
+                    let _ = state.events.send(Event::Restarting);
+                    tokio::time::sleep(RESTART_NOTICE).await;
+                }
+                return Ok(why);
+            }
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 let state = state.clone();

@@ -1,15 +1,19 @@
 //! `tuido-service`: owns `~/.tuido/tuido.db` and serves clients on `~/.tuido/tuido.sock`.
 
+use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
+use std::time::Duration;
 
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
+use tuido_core::exec::check_exec_format;
 use tuido_core::{config, paths};
 use tuido_service::ServiceError;
-use tuido_service::server::{acquire_lock, bind, serve};
+use tuido_service::server::{Stop, acquire_lock, bind, serve};
 use tuido_service::store::Store;
+use tuido_service::upgrade::{SETTLE, Watcher, fingerprint, wait_for_upgrade};
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +38,10 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Args) -> Result<(), ServiceError> {
+    // Captured first: once an upgrade replaces the file, /proc/self/exe
+    // names the deleted inode, not the new binary.
+    let exe = std::env::current_exe()?;
+    let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let paths = paths::Paths::resolve()?;
     paths::bootstrap(&paths)?;
     let cfg = config::load(&paths.config)?;
@@ -43,7 +51,7 @@ fn run(args: Args) -> Result<(), ServiceError> {
             .create(true)
             .append(true)
             .open(&paths.log)?;
-        Command::new(std::env::current_exe()?)
+        Command::new(&exe)
             .env("TUIDO_HOME", &paths.home)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
@@ -62,25 +70,67 @@ fn run(args: Args) -> Result<(), ServiceError> {
         .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .init();
 
+    // No fingerprint (no execute bit, or the file is gone): never watch.
+    let mut watcher = fingerprint(&exe).map(Watcher::new);
+    let interval = cfg.service.upgrade_check();
+    // Held across iterations. `File` is O_CLOEXEC, so a successful exec
+    // releases the flock and the new image re-acquires it with the same pid.
     let lock = acquire_lock(&paths.lock)?;
-    let store = Store::open(&paths.db)?;
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
-        let listener = bind(&paths.socket).await?;
-        tracing::info!(socket = %paths.socket.display(), "tuido-service listening");
-        let mut term = signal(SignalKind::terminate())?;
-        let shutdown = async move {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
-            }
-        };
-        let result = serve(listener, store, shutdown).await;
+    loop {
+        let store = Store::open(&paths.db)?;
+        let rt = tokio::runtime::Runtime::new()?;
+        let result = rt.block_on(async {
+            let listener = bind(&paths.socket).await?;
+            tracing::info!(socket = %paths.socket.display(), "tuido-service listening");
+            let mut term = signal(SignalKind::terminate())?;
+            let signalled = async move {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+                Stop::Shutdown
+            };
+            let upgraded = async {
+                match (&watcher, interval) {
+                    (Some(w), Some(every)) => {
+                        Stop::Upgrade(wait_for_upgrade(&exe, w, every, SETTLE).await)
+                    }
+                    _ => std::future::pending().await,
+                }
+            };
+            let stop = async {
+                tokio::select! {
+                    why = signalled => why,
+                    why = upgraded => why,
+                }
+            };
+            serve(listener, store, stop).await
+        });
         let _ = std::fs::remove_file(&paths.socket);
-        // Clear the pid while still holding the lock, so a stale pid never
-        // outlives a clean shutdown.
-        let _ = lock.set_len(0);
-        tracing::info!("tuido-service stopped");
-        result
-    })
+        // Let in-flight requests finish and the store drop before exec.
+        rt.shutdown_timeout(Duration::from_secs(2));
+        match result {
+            Ok(Stop::Upgrade(fp)) => {
+                tracing::info!("upgrading: exec {}", exe.display());
+                // `exec` runs non-ELF files with /bin/sh (execvp's ENOEXEC
+                // fallback), so refuse those rather than become a shell.
+                let err = match check_exec_format(&exe) {
+                    Ok(()) => Command::new(&exe).args(&argv).exec(),
+                    Err(e) => e,
+                };
+                // Still the same process, still holding the lock: keep serving.
+                tracing::error!("upgrade failed: {err}");
+                if let Some(w) = watcher.as_mut() {
+                    w.reject(fp);
+                }
+            }
+            other => {
+                // Clear the pid while still holding the lock, so a stale pid
+                // never outlives a clean shutdown.
+                let _ = lock.set_len(0);
+                tracing::info!("tuido-service stopped");
+                return other.map(|_| ());
+            }
+        }
+    }
 }

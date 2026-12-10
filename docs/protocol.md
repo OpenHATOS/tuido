@@ -77,9 +77,10 @@ event, no separate event is sent for them.
 to restart. Every subscriber receives it. Clients reconnect, and the TUI
 re-execs itself.
 
-A subscriber receives events whose `key` equals its own (for `ListMoved`:
-`from` or `to`). A slow subscriber can miss events. Clients therefore treat
-any event as "refetch", as the TUI does, rather than applying deltas.
+Apart from `Restarting`, which every subscriber receives, a subscriber
+receives events whose `key` equals its own (for `ListMoved`: `from` or `to`).
+A slow subscriber can miss events. Clients therefore treat any event as
+"refetch", as the TUI does, rather than applying deltas.
 
 ## Error codes
 
