@@ -546,7 +546,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<SearchHit>> {
         let Some(fts) = fts_query(query) else {
-            return Err(ServiceError::Invalid("search query is empty".into()));
+            return Err(ServiceError::Invalid("search needs a word (letters or digits)".into()));
         };
         let cols = TODO_COLS
             .split(", ")
@@ -2123,6 +2123,19 @@ mod tests {
             s.search(&key("main"), "  ", false, false, 20),
             Err(ServiceError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn search_without_a_word_says_so() {
+        let (_t, s) = store();
+        for q in ["", "  ", "?!", "\" * -", "()"] {
+            let e = s.search(&key("main"), q, false, false, 20).unwrap_err();
+            assert_eq!(
+                e.to_string(),
+                "invalid request: search needs a word (letters or digits)",
+                "{q:?}"
+            );
+        }
     }
 
     #[test]
