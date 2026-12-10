@@ -123,11 +123,23 @@ pub async fn serve(
 ) -> Result<Stop, ServiceError> {
     let state = Arc::new(State::new(store));
     // Aborted on every way out, so the GC never outlives `serve`.
-    let _gc = AbortOnDrop(tokio::spawn(crate::liveness::gc_loop(
+    let mut gc = AbortOnDrop(Some(tokio::spawn(crate::liveness::gc_loop(
         state.clone(),
         options.gc_tick,
         options.timeout,
-    )));
+    ))));
+    // The GC task holds an Arc<State>: join it before returning so the store
+    // closes here, not later on a worker thread (the next Store::open races it).
+    let result = accept_until(&listener, &state, stop).await;
+    gc.stop().await;
+    result
+}
+
+async fn accept_until(
+    listener: &UnixListener,
+    state: &Arc<State>,
+    stop: impl Future<Output = Stop>,
+) -> Result<Stop, ServiceError> {
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -154,11 +166,23 @@ pub async fn serve(
     }
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// Aborts the task if dropped; `stop` aborts and waits for it.
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    async fn stop(&mut self) {
+        if let Some(h) = self.0.take() {
+            h.abort();
+            let _ = h.await;
+        }
+    }
+}
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(h) = &self.0 {
+            h.abort();
+        }
     }
 }
 

@@ -500,3 +500,31 @@ async fn gc_releases_agent_whose_host_exits() {
     tx.send(()).unwrap();
     server.await.unwrap();
 }
+
+/// Open file descriptors of this process that point at `path`.
+fn open_fds_on(path: &std::path::Path) -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::read_link(e.ok()?.path()).ok())
+        .filter(|t| t == path)
+        .count()
+}
+
+#[tokio::test]
+async fn serve_has_closed_the_store_when_it_returns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(tmp.path().to_path_buf());
+    let db = paths.db.canonicalize().unwrap_or(paths.db.clone());
+    let store = Store::open(&paths.db).unwrap();
+    let db = db.canonicalize().unwrap_or(db);
+    assert!(open_fds_on(&db) > 0, "sanity: the store holds the db open");
+    let listener = bind(&paths.socket).await.unwrap();
+    let opts = ServeOptions {
+        gc_tick: Duration::from_millis(10),
+        ..ServeOptions::default()
+    };
+    serve(listener, store, opts, async { Stop::Shutdown })
+        .await
+        .unwrap();
+    assert_eq!(open_fds_on(&db), 0, "the store outlived serve");
+}

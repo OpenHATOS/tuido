@@ -61,16 +61,20 @@ pub struct GcPlan {
     pub touch_all: bool,
 }
 
-/// Decide a tick. If the previous tick was more than `timeout` ago the whole
-/// machine slept and no heartbeat could have arrived: release nobody.
+/// Decide a tick. If the previous tick was more than two `tick`s ago the
+/// machine slept and no heartbeat could have arrived: release nobody. On the
+/// first tick (`prev_tick` is `None`) the service may just have been down, so
+/// only dead hosts are released, never timeouts.
 pub fn plan_gc(
     now: DateTime<Utc>,
     prev_tick: Option<DateTime<Utc>>,
+    tick: Duration,
     timeout: Duration,
     agents: &[AgentLiveness],
 ) -> GcPlan {
     let timeout = chrono::Duration::from_std(timeout).unwrap_or(chrono::Duration::MAX);
-    if prev_tick.is_some_and(|p| now - p > timeout) {
+    let gap = chrono::Duration::from_std(tick).map_or(chrono::Duration::MAX, |t| t * 2);
+    if prev_tick.is_some_and(|p| now - p > gap) {
         return GcPlan {
             gone: Vec::new(),
             touch_all: true,
@@ -81,7 +85,7 @@ pub fn plan_gc(
         .filter_map(|a| {
             if !a.host_alive {
                 Some((a.id.clone(), "exited"))
-            } else if a.last_seen < now - timeout {
+            } else if prev_tick.is_some() && a.last_seen < now - timeout {
                 Some((a.id.clone(), "timed out"))
             } else {
                 None
@@ -104,11 +108,11 @@ pub async fn gc_loop(state: Arc<State>, tick: Duration, timeout: Duration) {
     let mut interval = tokio::time::interval(tick);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut prev: Option<DateTime<Utc>> = None;
-    let mut last_prune = Utc::now();
+    let mut last_prune: Option<DateTime<Utc>> = None;
     loop {
         interval.tick().await;
         let now = Utc::now();
-        let events = gc_once(&state, now, prev, timeout, &mut last_prune);
+        let events = gc_once(&state, now, prev, tick, timeout, &mut last_prune);
         prev = Some(now);
         for ev in events {
             // No subscribers is fine.
@@ -122,11 +126,13 @@ fn gc_once(
     state: &State,
     now: DateTime<Utc>,
     prev: Option<DateTime<Utc>>,
+    tick: Duration,
     timeout: Duration,
-    last_prune: &mut DateTime<Utc>,
+    last_prune: &mut Option<DateTime<Utc>>,
 ) -> Vec<Event> {
     let mut events = Vec::new();
     let Ok(mut store) = state.store.lock() else {
+        tracing::warn!("agent gc: store lock poisoned");
         return events;
     };
     let hosts = match store.agent_hosts() {
@@ -144,7 +150,7 @@ fn gc_once(
             last_seen: h.last_seen,
         })
         .collect();
-    let plan = plan_gc(now, prev, timeout, &agents);
+    let plan = plan_gc(now, prev, tick, timeout, &agents);
     if plan.touch_all {
         tracing::warn!("agent gc: clock gap, refreshing all agents");
         if let Err(e) = store.touch_all(now) {
@@ -172,8 +178,8 @@ fn gc_once(
         }
     }
     events.extend(keys.into_iter().map(|key| Event::AgentsChanged { key }));
-    if now - *last_prune >= PRUNE_EVERY {
-        *last_prune = now;
+    if last_prune.is_none_or(|p| now - p >= PRUNE_EVERY) {
+        *last_prune = Some(now);
         match store.prune_gone(now - KEEP_GONE) {
             Ok(n) if n > 0 => tracing::debug!(pruned = n, "pruned gone agents"),
             Ok(_) => {}
@@ -200,15 +206,20 @@ mod tests {
     }
 
     const T: Duration = Duration::from_secs(300);
+    const TICK: Duration = Duration::from_secs(30);
+
+    fn secs(n: i64) -> chrono::Duration {
+        chrono::Duration::seconds(n)
+    }
 
     #[test]
     fn plan_gc_times_out_stale() {
         let now = t0() + chrono::Duration::minutes(10);
         let agents = [
             agent("old", t0(), true),
-            agent("fresh", now - chrono::Duration::seconds(30), true),
+            agent("fresh", now - secs(30), true),
         ];
-        let plan = plan_gc(now, Some(now - chrono::Duration::seconds(30)), T, &agents);
+        let plan = plan_gc(now, Some(now - secs(30)), TICK, T, &agents);
         assert_eq!(plan.gone, vec![("old".to_string(), "timed out")]);
         assert!(!plan.touch_all);
     }
@@ -216,7 +227,7 @@ mod tests {
     #[test]
     fn plan_gc_releases_dead_host() {
         let agents = [agent("a", t0(), false), agent("b", t0(), true)];
-        let plan = plan_gc(t0(), Some(t0()), T, &agents);
+        let plan = plan_gc(t0(), Some(t0() - secs(30)), TICK, T, &agents);
         assert_eq!(plan.gone, vec![("a".to_string(), "exited")]);
     }
 
@@ -224,11 +235,37 @@ mod tests {
     fn gc_skips_release_after_clock_gap() {
         let now = t0() + chrono::Duration::minutes(30);
         let agents = [agent("a", t0(), false), agent("b", t0(), true)];
-        let plan = plan_gc(now, Some(now - chrono::Duration::minutes(20)), T, &agents);
+        let plan = plan_gc(
+            now,
+            Some(now - chrono::Duration::minutes(20)),
+            TICK,
+            T,
+            &agents,
+        );
         assert!(plan.touch_all);
         assert!(plan.gone.is_empty());
-        // the first tick has no previous tick to compare with
-        assert!(!plan_gc(now, None, T, &[]).touch_all);
+    }
+
+    #[test]
+    fn gc_treats_a_gap_over_two_ticks_as_suspend() {
+        let now = t0() + chrono::Duration::minutes(30);
+        let agents = [agent("a", t0(), false)];
+        let gap = chrono::Duration::seconds(270);
+        let plan = plan_gc(now, Some(now - gap), TICK, T, &agents);
+        assert!(plan.touch_all && plan.gone.is_empty());
+        // exactly two ticks is still normal
+        let plan = plan_gc(now, Some(now - secs(60)), TICK, T, &agents);
+        assert!(!plan.touch_all);
+        assert_eq!(plan.gone.len(), 1);
+    }
+
+    #[test]
+    fn first_tick_releases_dead_hosts_but_never_times_out() {
+        let now = t0() + chrono::Duration::minutes(30);
+        let agents = [agent("dead", now, false), agent("stale", t0(), true)];
+        let plan = plan_gc(now, None, TICK, T, &agents);
+        assert!(!plan.touch_all);
+        assert_eq!(plan.gone, vec![("dead".to_string(), "exited")]);
     }
 
     #[test]
