@@ -883,3 +883,20 @@ fn write_tools_reply_with_the_compact_todo_only() {
     }
     mcp.close();
 }
+
+#[test]
+fn get_todo_accepts_a_short_id() {
+    let home = Home::new();
+    let mut mcp = Mcp::spawn(&home, "t93", None);
+    let added = mcp.tool("add_todo", serde_json::json!({"title": "findme"}));
+    let v: Value = serde_json::from_str(&text_of(&added)).unwrap();
+    let id = v["todo"]["id"].as_str().unwrap().to_string();
+    let short = &id[id.len() - 8..];
+    let got = mcp.tool("get_todo", serde_json::json!({"id": short}));
+    assert!(got["result"]["isError"] != true, "{got}");
+    let v: Value = serde_json::from_str(&text_of(&got)).unwrap();
+    assert_eq!(v["todo"]["id"], id.as_str());
+    let missing = mcp.tool("get_todo", serde_json::json!({"id": "zzzzzzzz"}));
+    assert_eq!(missing["result"]["isError"], true, "{missing}");
+    mcp.close();
+}

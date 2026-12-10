@@ -819,10 +819,20 @@ impl TuidoMcp {
         let key = self.key_for(a.branch);
         let r = self.call("reader", Request::GetList { key }).await;
         Ok(finish(r, |resp| match resp {
-            Response::List { todos, .. } => match todo_detail(&todos, &a.id) {
-                Some(v) => json(serde_json::json!({ "todo": v })),
-                None => error(format!("no todo {} in this list", a.id)),
-            },
+            Response::List { todos, .. } => {
+                match tuido_core::model::match_id(todos.iter().map(|t| t.id.as_str()), &a.id) {
+                    tuido_core::model::IdMatch::Found(id) => match todo_detail(&todos, &id) {
+                        Some(v) => json(serde_json::json!({ "todo": v })),
+                        None => error(format!("no todo {} in this list", a.id)),
+                    },
+                    tuido_core::model::IdMatch::NoMatch => {
+                        error(format!("no todo {} in this list", a.id))
+                    }
+                    tuido_core::model::IdMatch::Ambiguous(n) => {
+                        error(format!("ambiguous id {:?}: {n} todos match", a.id))
+                    }
+                }
+            }
             other => error(format!("unexpected reply: {other:?}")),
         }))
     }
@@ -1009,7 +1019,9 @@ impl ServerHandler for TuidoMcp {
     }
 
     /// Records the client's name (for the actor of lifecycle requests) as
-    /// soon as it is known, then answers as the default does.
+    /// soon as it is known, then answers as the default does: mirrors
+    /// rmcp's `ServerHandler::initialize` (set the peer info, then negotiate
+    /// the protocol version).
     async fn initialize(
         &self,
         request: rmcp::model::InitializeRequestParams,

@@ -1502,6 +1502,114 @@ mod tests {
         }
     }
 
+    fn err_of(r: Reply) -> tuido_core::protocol::ErrorBody {
+        match r.body {
+            ReplyBody::Err(e) => e,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn too_short_ids_do_not_match() {
+        use tuido_core::protocol::ErrorCode;
+        let (_t, state) = state();
+        let a = added_id(handle(&state, env(add("first", None), None)));
+        let last = &a[a.len() - 1..];
+        let del = Request::DeleteTodo {
+            key: key(),
+            id: last.into(),
+        };
+        assert_eq!(
+            err_of(handle(&state, env(del, None))).code,
+            ErrorCode::NotFound
+        );
+        let del3 = Request::DeleteTodo {
+            key: key(),
+            id: a[a.len() - 3..].into(),
+        };
+        assert_eq!(
+            err_of(handle(&state, env(del3, None))).code,
+            ErrorCode::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn suffix_of_one_prefix_of_another_is_ambiguous() {
+        use tuido_core::protocol::ErrorCode;
+        let (_t, state) = state();
+        let a = added_id(handle(&state, env(add("first", None), None)));
+        let b = added_id(handle(&state, env(add("second", None), None)));
+        // Craft a string that is a's prefix and b's suffix is not possible
+        // with real ids; the shared rule is unit-tested in tuido-core. Here:
+        // two prefix hits are refused.
+        let e = err_of(handle(&state, env(upd(&a[..5]), None)));
+        assert_eq!(e.code, ErrorCode::Invalid);
+        assert!(e.message.contains("ambiguous id"), "{}", e.message);
+        let _ = b;
+    }
+
+    #[tokio::test]
+    async fn short_ids_in_links_and_moves_and_other_lists() {
+        use tuido_core::protocol::ErrorCode;
+        let (_t, state) = state();
+        let a = added_id(handle(&state, env(add("a", None), None)));
+        let b = added_id(handle(&state, env(add("b", None), None)));
+        let sa = a[a.len() - 8..].to_string();
+        let sb = b[b.len() - 8..].to_string();
+        let link = Request::AddLink {
+            key: key(),
+            id: sa.clone(),
+            blocker_id: sb.clone(),
+        };
+        match handle(&state, env(link, None)).body {
+            ReplyBody::Ok(Response::Todo { todo }) => assert_eq!(todo.blocked_by, vec![b.clone()]),
+            other => panic!("{other:?}"),
+        }
+        let unlink = Request::RemoveLink {
+            key: key(),
+            id: sa.clone(),
+            blocker_id: sb.clone(),
+        };
+        match handle(&state, env(unlink, None)).body {
+            ReplyBody::Ok(Response::Todo { todo }) => assert!(todo.blocked_by.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        let mv = Request::MoveTodo {
+            key: key(),
+            id: sa,
+            parent_id: Some(sb),
+            position: None,
+        };
+        match handle(&state, env(mv, None)).body {
+            ReplyBody::Ok(Response::Todo { todo }) => assert_eq!(todo.parent_id, Some(b)),
+            other => panic!("{other:?}"),
+        }
+        // An id from another list is not found here.
+        let other_key = ListKey {
+            project: "/r/.git".into(),
+            branch: Some("other".into()),
+        };
+        let c = added_id(handle(
+            &state,
+            env(
+                Request::AddTodo {
+                    key: other_key,
+                    parent_id: None,
+                    title: "c".into(),
+                    note: None,
+                    url: None,
+                    description: None,
+                    blocks: None,
+                },
+                None,
+            ),
+        ));
+        let e = err_of(handle(&state, env(upd(&c), None)));
+        assert_eq!(e.code, ErrorCode::NotFound);
+        let e = err_of(handle(&state, env(upd(&c[c.len() - 8..]), None)));
+        assert_eq!(e.code, ErrorCode::NotFound);
+    }
+
     #[test]
     fn change_action_by_request() {
         let k = key();

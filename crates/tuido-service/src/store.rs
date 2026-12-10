@@ -96,13 +96,13 @@ impl Store {
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
-    /// The list for `key` (None before its first write) and all its todos,
-    /// ordered by parent then position. Clients build the tree.
-    /// See [`resolve_todo_id`].
+    /// See [`resolve_todo_id`](fn@resolve_todo_id).
     pub fn resolve_todo_id(&self, key: &ListKey, given: &str) -> Result<String> {
         resolve_todo_id(&self.conn, key, given)
     }
 
+    /// The list for `key` (None before its first write) and all its todos,
+    /// ordered by parent then position. Clients build the tree.
     pub fn get_list(&self, key: &ListKey) -> Result<(Option<TodoList>, Vec<Todo>)> {
         let Some(list) = find_list(&self.conn, key)? else {
             return Ok((None, Vec::new()));
@@ -655,41 +655,39 @@ pub(crate) fn ensure_list(conn: &Connection, key: &ListKey) -> Result<TodoList> 
     Ok(list)
 }
 
-/// Match `given` against the ids in the list for `key`: exact, then a unique
-/// suffix (what `tuido ls` shows), then a unique prefix. No match returns
-/// `given` unchanged so the caller's own lookup reports NotFound; several
-/// matches are `Invalid("ambiguous id")`.
+/// Match `given` against the ids in the list for `key`: exact, else a unique
+/// suffix (what `tuido ls` shows) or prefix of at least four characters (see
+/// `tuido_core::model::match_id`). No match returns `given` unchanged so the
+/// caller's own lookup reports NotFound; several are `Invalid("ambiguous id")`.
 pub(crate) fn resolve_todo_id(conn: &Connection, key: &ListKey, given: &str) -> Result<String> {
-    let given_trim = given.trim();
+    let trimmed = given.trim();
     let Some(list) = find_list(conn, key)? else {
         return Ok(given.to_string());
     };
-    if given_trim.is_empty() {
+    if trimmed.is_empty() {
         return Ok(given.to_string());
+    }
+    let exact = conn
+        .query_row(
+            "SELECT 1 FROM todos WHERE list_id = ? AND id = ?",
+            params![list.id, trimmed],
+            |_| Ok(()),
+        )
+        .optional()?;
+    if exact.is_some() {
+        return Ok(trimmed.to_string());
     }
     let mut stmt = conn.prepare("SELECT id FROM todos WHERE list_id = ?")?;
     let ids = stmt
         .query_map([&list.id], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    if ids.iter().any(|i| i == given) {
-        return Ok(given.to_string());
+    match tuido_core::model::match_id(ids.iter().map(String::as_str), trimmed) {
+        tuido_core::model::IdMatch::Found(id) => Ok(id),
+        tuido_core::model::IdMatch::NoMatch => Ok(given.to_string()),
+        tuido_core::model::IdMatch::Ambiguous(n) => Err(ServiceError::Invalid(format!(
+            "ambiguous id {trimmed:?}: {n} todos match"
+        ))),
     }
-    for matches in [
-        (|i: &str, g: &str| i.ends_with(g)) as fn(&str, &str) -> bool,
-        |i: &str, g: &str| i.starts_with(g),
-    ] {
-        let hits: Vec<&String> = ids.iter().filter(|i| matches(i, given_trim)).collect();
-        match hits.len() {
-            0 => continue,
-            1 => return Ok(hits[0].clone()),
-            n => {
-                return Err(ServiceError::Invalid(format!(
-                    "ambiguous id {given_trim:?}: {n} todos match"
-                )));
-            }
-        }
-    }
-    Ok(given.to_string())
 }
 
 pub(crate) fn require_list(conn: &Connection, key: &ListKey) -> Result<TodoList> {
