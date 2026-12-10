@@ -530,3 +530,212 @@ async fn serve_has_closed_the_store_when_it_returns() {
         .unwrap();
     assert_eq!(open_fds_on(&db), 0, "the store outlived serve");
 }
+
+/// Serve `store` at `paths` with `opts` until the returned sender fires.
+async fn start_with(
+    paths: &Paths,
+    store: Store,
+    opts: ServeOptions,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = bind(&paths.socket).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let h = tokio::spawn(async move {
+        serve(listener, store, opts, async {
+            let _ = rx.await;
+            Stop::Shutdown
+        })
+        .await
+        .unwrap();
+    });
+    (tx, h)
+}
+
+fn agent_reg<'a>(id: &'a str, k: &'a ListKey) -> tuido_service::agents::AgentReg<'a> {
+    tuido_service::agents::AgentReg {
+        id,
+        key: k,
+        pid: 1,
+        host_pid: std::process::id(),
+        host_start: None,
+        hc_terminal: None,
+        idea_batch: None,
+    }
+}
+
+#[tokio::test]
+async fn notices_ride_on_next_reply() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(tmp.path().to_path_buf());
+    let k = key("main");
+    let mut store = Store::open(&paths.db).unwrap();
+    store
+        .register_agent(agent_reg("a1", &k), "claude", chrono::Utc::now())
+        .unwrap();
+    store
+        .add_nudge(
+            tuido_service::agents::NudgeTarget::Agent("a1"),
+            "tuido: hello",
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    let (stop, server) = start_with(&paths, store, ServeOptions::default()).await;
+
+    let mut c = ServiceClient::connect(&paths).await.unwrap();
+    let get = || Request::GetList { key: k.clone() };
+    // Another caller (the user) doesn't take the agent's notices.
+    let (_, n) = c.call_as("user", None, get()).await.unwrap();
+    assert!(n.is_empty(), "{n:?}");
+    let (_, n) = c.call_as("claude", Some("a1"), get()).await.unwrap();
+    assert_eq!(n, ["tuido: hello"]);
+    let (_, n) = c.call_as("claude", Some("a1"), get()).await.unwrap();
+    assert!(n.is_empty(), "{n:?}");
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn register_fills_hc_where() {
+    use std::sync::Arc;
+    use tuido_service::herdr::{FakeHerdr, Herdr, TerminalInfo};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(tmp.path().to_path_buf());
+    let store = Store::open(&paths.db).unwrap();
+    let fake = Arc::new(FakeHerdr::new());
+    fake.set(
+        "t1",
+        Some(TerminalInfo {
+            address: "t1".into(),
+            state: "live".into(),
+            status: Some("working".into()),
+            r#where: Some("tuido / 3".into()),
+            ..Default::default()
+        }),
+    );
+    let herdr: Arc<dyn Herdr> = fake.clone();
+    let opts = ServeOptions {
+        herdr: Some(herdr),
+        ..ServeOptions::default()
+    };
+    let (stop, server) = start_with(&paths, store, opts).await;
+
+    let k = key("main");
+    let mut c = ServiceClient::connect(&paths).await.unwrap();
+    let r = c
+        .call_as(
+            "claude",
+            Some("a1"),
+            Request::RegisterAgent {
+                agent_id: "a1".into(),
+                key: k.clone(),
+                pid: 1,
+                host_pid: std::process::id(),
+                hc_terminal: Some("t1".into()),
+                idea_batch: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.0, Response::Ok);
+    let filled = async {
+        loop {
+            let r = c
+                .call(
+                    "user",
+                    Request::ListAgents {
+                        key: k.clone(),
+                        all: false,
+                    },
+                )
+                .await
+                .unwrap();
+            if let Response::Agents { agents } = r
+                && agents.len() == 1
+                && agents[0].hc_where.is_some()
+            {
+                return agents;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let agents = tokio::time::timeout(Duration::from_secs(2), filled)
+        .await
+        .expect("hc_where filled within 2 s");
+    assert_eq!(agents[0].hc_where.as_deref(), Some("tuido / 3"));
+    assert_eq!(agents[0].label(), "tuido / 3");
+    assert_eq!(agents[0].hc_state.as_deref(), Some("working"));
+
+    stop.send(()).unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn agent_lifecycle_over_the_wire() {
+    let r = start().await;
+    let k = key("main");
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    // Unknown agent: heartbeat is not_found so tuido-mcp re-registers.
+    let e = c
+        .call_as(
+            "claude",
+            Some("a1"),
+            Request::Heartbeat {
+                agent_id: "a1".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&e, tuido_core::Error::Service(b) if b.code == ErrorCode::NotFound),
+        "{e:?}"
+    );
+    let reg = Request::RegisterAgent {
+        agent_id: "a1".into(),
+        key: k.clone(),
+        pid: 1,
+        host_pid: std::process::id(),
+        hc_terminal: None,
+        idea_batch: None,
+    };
+    assert_eq!(
+        c.call_as("claude", Some("a1"), reg).await.unwrap().0,
+        Response::Ok
+    );
+    let hb = Request::Heartbeat {
+        agent_id: "a1".into(),
+    };
+    assert_eq!(
+        c.call_as("claude", Some("a1"), hb).await.unwrap().0,
+        Response::Ok
+    );
+    let list = |all| Request::ListAgents {
+        key: k.clone(),
+        all,
+    };
+    match c.call("user", list(false)).await.unwrap() {
+        Response::Agents { agents } => assert_eq!(agents.len(), 1),
+        other => panic!("{other:?}"),
+    }
+    let de = Request::DeregisterAgent {
+        agent_id: "a1".into(),
+    };
+    assert_eq!(
+        c.call_as("claude", Some("a1"), de).await.unwrap().0,
+        Response::Ok
+    );
+    match c.call("user", list(false)).await.unwrap() {
+        Response::Agents { agents } => assert!(agents.is_empty()),
+        other => panic!("{other:?}"),
+    }
+    match c.call("user", list(true)).await.unwrap() {
+        Response::Agents { agents } => {
+            assert_eq!(agents.len(), 1);
+            assert!(agents[0].gone_at.is_some());
+        }
+        other => panic!("{other:?}"),
+    }
+}

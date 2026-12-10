@@ -8,5 +8,6 @@ pub mod metrics;
 pub mod server;
 pub mod store;
 pub mod upgrade;
+pub mod watcher;
 
 pub use error::ServiceError;

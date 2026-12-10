@@ -11,6 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
+use tokio::task::JoinSet;
 use tracing::field::Empty;
 use tuido_core::model::ListKey;
 use tuido_core::protocol::{
@@ -18,6 +19,7 @@ use tuido_core::protocol::{
 };
 
 use crate::ServiceError;
+use crate::agents::{AgentReg, HeartbeatOutcome};
 use crate::herdr::Herdr;
 use crate::metrics::Metrics;
 use crate::store::{Caller, NewTodo, Notes, Store, TodoChanges};
@@ -34,16 +36,50 @@ pub const ACTIVITY_MAX: u32 = 500;
 pub struct State {
     pub(crate) store: Mutex<Store>,
     pub(crate) events: broadcast::Sender<Event>,
+    pub(crate) herdr: Option<Arc<dyn Herdr>>,
+    /// Short-lived helper tasks (hc lookups, nudge attempts); `serve` stops
+    /// them before it returns so none keeps the store open.
+    tasks: Mutex<JoinSet<()>>,
     metrics: Metrics,
 }
 
 impl State {
     pub fn new(store: Store) -> State {
+        State::with_herdr(store, None)
+    }
+
+    pub fn with_herdr(store: Store, herdr: Option<Arc<dyn Herdr>>) -> State {
         State {
             store: Mutex::new(store),
             events: broadcast::channel(256).0,
+            herdr,
+            tasks: Mutex::new(JoinSet::new()),
             metrics: Metrics::new(&opentelemetry::global::meter("tuido-service")),
         }
+    }
+
+    /// Run `f` as a helper task. Outside a runtime it is dropped (nudges
+    /// stay pending; hc facts arrive with the next watcher event).
+    pub(crate) fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(mut tasks) = self.tasks.lock() else {
+            return;
+        };
+        // Reap finished ones so the set doesn't grow.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn_on(f, &rt);
+    }
+
+    /// Abort helper tasks and wait for them.
+    async fn stop_tasks(&self) {
+        let tasks = match self.tasks.lock() {
+            Ok(mut t) => std::mem::take(&mut *t),
+            Err(_) => return,
+        };
+        let mut tasks = tasks;
+        tasks.shutdown().await;
     }
 }
 
@@ -118,17 +154,24 @@ pub async fn serve(
     options: ServeOptions,
     stop: impl Future<Output = Stop>,
 ) -> Result<Stop, ServiceError> {
-    let state = Arc::new(State::new(store));
-    // Aborted on every way out, so the GC never outlives `serve`.
+    let state = Arc::new(State::with_herdr(store, options.herdr.clone()));
+    // Aborted on every way out, so the GC and watcher never outlive `serve`.
     let mut gc = AbortOnDrop(Some(tokio::spawn(crate::liveness::gc_loop(
         state.clone(),
         options.gc_tick,
         options.timeout,
     ))));
-    // The GC task holds an Arc<State>: join it before returning so the store
+    let mut watcher = AbortOnDrop(
+        options
+            .herdr
+            .map(|h| tokio::spawn(crate::watcher::watch(state.clone(), h))),
+    );
+    // These tasks hold an Arc<State>: join them before returning so the store
     // closes here, not later on a worker thread (the next Store::open races it).
     let result = accept_until(&listener, &state, stop).await;
     gc.stop().await;
+    watcher.stop().await;
+    state.stop_tasks().await;
     result
 }
 
@@ -279,29 +322,118 @@ async fn write_json(w: &mut OwnedWriteHalf, v: &impl serde::Serialize) -> Result
     Ok(())
 }
 
+/// What a request produced besides its response.
+#[derive(Default)]
+struct Effects {
+    events: Vec<Event>,
+    notices: Vec<String>,
+    /// (agent id, terminal) to look up with `hc get` after replying.
+    lookup: Option<(String, String)>,
+}
+
 /// Execute one request against the store and publish any resulting event.
-pub fn handle(state: &State, env: Envelope) -> Reply {
+/// A request carrying `agent` counts as a heartbeat for it, and its reply
+/// carries the agent's pending nudges as `notices`.
+pub fn handle(state: &Arc<State>, env: Envelope) -> Reply {
     let span = request_span(&env);
     let _enter = span.enter();
     let start = Instant::now();
-    let Envelope { id, actor, req, .. } = env;
+    let Envelope {
+        id,
+        actor,
+        req,
+        agent,
+        ..
+    } = env;
     let (kind, action) = (req.kind(), change_action(&req));
-    let body = match execute(state, &actor, req) {
-        Ok((resp, event)) => {
-            if let Some(ev) = event {
-                // No subscribers is fine.
-                let _ = state.events.send(ev);
-            }
-            ReplyBody::Ok(resp)
-        }
+    let mut fx = Effects::default();
+    let body = match run(state, &actor, agent.as_deref(), req, &mut fx) {
+        Ok(resp) => ReplyBody::Ok(resp),
         Err(e) => ReplyBody::Err(e.to_body()),
     };
+    for ev in fx.events {
+        // No subscribers is fine.
+        let _ = state.events.send(ev);
+    }
+    if let Some((agent_id, terminal)) = fx.lookup {
+        spawn_lookup(state, agent_id, terminal);
+    }
     finish(&state.metrics, &span, kind, action, &body, start);
     Reply {
         id,
         body,
-        notices: Vec::new(),
+        notices: fx.notices,
     }
+}
+
+/// Fill a just-registered agent's hc facts in the background.
+fn spawn_lookup(state: &Arc<State>, agent_id: String, terminal: String) {
+    let Some(herdr) = state.herdr.clone() else {
+        return;
+    };
+    let st = state.clone();
+    state.spawn(async move {
+        // hc failures were logged by the adapter; a terminal that isn't
+        // live is left to the watcher.
+        if let Ok(Some(info)) = herdr.get(&terminal).await
+            && info.state == "live"
+        {
+            crate::watcher::record(&st, &agent_id, &info, Utc::now());
+        }
+    });
+}
+
+fn run(
+    state: &State,
+    actor: &str,
+    agent: Option<&str>,
+    req: Request,
+    fx: &mut Effects,
+) -> Result<Response, ServiceError> {
+    let mut store = state
+        .store
+        .lock()
+        .map_err(|_| ServiceError::Invalid("store lock poisoned".into()))?;
+    // The lifecycle requests manage the agent themselves.
+    let lifecycle = matches!(
+        req,
+        Request::RegisterAgent { .. } | Request::Heartbeat { .. } | Request::DeregisterAgent { .. }
+    );
+    let agent = agent.filter(|_| !lifecycle);
+    if let Some(a) = agent {
+        // Unknown agents are fine here: the request still runs.
+        let outcome = store.heartbeat(a, actor, Utc::now())?;
+        returned(&store, a, outcome, fx)?;
+    }
+    let caller = Caller { actor, agent };
+    let (resp, event) = execute(&mut store, caller, req, state.herdr.is_some(), fx)?;
+    fx.events.extend(event);
+    if let Some(a) = agent {
+        // Only on success: clients drop the notices of an error reply.
+        for (nid, text) in store.pending_nudges_for(a)? {
+            if store.deliver_nudge(&nid, a, Utc::now())? {
+                fx.notices.push(text);
+            }
+        }
+    }
+    Ok(resp)
+}
+
+/// A heartbeat brought a gone agent back: hand over its release notices.
+fn returned(
+    store: &Store,
+    agent_id: &str,
+    outcome: HeartbeatOutcome,
+    fx: &mut Effects,
+) -> Result<(), ServiceError> {
+    if let HeartbeatOutcome::Returned { released } = outcome {
+        tracing::info!(agent = %agent_id, notices = released.len(), "agent returned");
+        fx.notices.extend(released);
+        if let Some(a) = store.agent(agent_id)? {
+            fx.events.push(Event::AgentsChanged { key: a.key });
+        }
+    }
+    Ok(())
 }
 
 /// The span of one request, named by its type. Carries ids, the actor and
@@ -380,16 +512,13 @@ pub(crate) fn change_action(req: &Request) -> Option<&'static str> {
 }
 
 fn execute(
-    state: &State,
-    actor: &str,
+    store: &mut Store,
+    caller: Caller<'_>,
     req: Request,
+    has_hc: bool,
+    fx: &mut Effects,
 ) -> Result<(Response, Option<Event>), ServiceError> {
-    let mut store = state
-        .store
-        .lock()
-        .map_err(|_| ServiceError::Invalid("store lock poisoned".into()))?;
-    // Task 6 wires the envelope's agent through; until then everyone is the user.
-    let caller = Caller { actor, agent: None };
+    let actor = caller.actor;
     Ok(match req {
         Request::Ping => (Response::Pong, None),
         Request::Version => (
@@ -502,13 +631,61 @@ fn execute(
             let notes = store.set_notes(&key, &body, actor, Utc::now())?;
             (notes_response(notes), Some(Event::NotesChanged { key }))
         }
-        // TEMPORARY (plan D task 1): task 6 implements the agent requests.
-        Request::RegisterAgent { .. }
-        | Request::Heartbeat { .. }
-        | Request::DeregisterAgent { .. }
-        | Request::ListAgents { .. }
-        | Request::Unclaim { .. } => {
-            return Err(tuido_core::Error::NotImplemented("agents").into());
+        Request::RegisterAgent {
+            agent_id,
+            key,
+            pid,
+            host_pid,
+            hc_terminal,
+            idea_batch,
+        } => {
+            let host_start = crate::liveness::process_start(host_pid);
+            let reg = AgentReg {
+                id: &agent_id,
+                key: &key,
+                pid,
+                host_pid,
+                host_start: host_start.as_deref(),
+                hc_terminal: hc_terminal.as_deref(),
+                idea_batch: idea_batch.as_deref(),
+            };
+            store.register_agent(reg, actor, Utc::now())?;
+            tracing::info!(agent = %agent_id, terminal = ?hc_terminal, "agent registered");
+            if let (true, Some(t)) = (has_hc, hc_terminal) {
+                fx.lookup = Some((agent_id, t));
+            }
+            (Response::Ok, Some(Event::AgentsChanged { key }))
+        }
+        Request::Heartbeat { agent_id } => match store.heartbeat(&agent_id, actor, Utc::now())? {
+            HeartbeatOutcome::Unknown => return Err(ServiceError::NotFound("agent".into())),
+            outcome => {
+                returned(store, &agent_id, outcome, fx)?;
+                (Response::Ok, None)
+            }
+        },
+        Request::DeregisterAgent { agent_id } => {
+            let rel = store.deregister_agent(&agent_id, Utc::now())?;
+            tracing::info!(agent = %agent_id, released = rel.claims.len(), "agent deregistered");
+            fx.events
+                .extend(crate::liveness::released_events(store, rel));
+            (Response::Ok, None)
+        }
+        Request::ListAgents { key, all } => (
+            Response::Agents {
+                agents: store.agents_on(&key, all)?,
+            },
+            None,
+        ),
+        Request::Unclaim { key, id } => {
+            // The user override: agents release by setting done or pending.
+            if caller.agent.is_some() {
+                return Err(ServiceError::Invalid(
+                    "only the user can unclaim; set the todo done or pending to release your claim"
+                        .into(),
+                ));
+            }
+            let todo = store.unclaim(&key, &id, actor)?;
+            changed(key, todo)
         }
         Request::Subscribe { .. } => {
             return Err(ServiceError::Invalid(
@@ -544,10 +721,10 @@ mod tests {
 
     use super::*;
 
-    fn state() -> (tempfile::TempDir, State) {
+    fn state() -> (tempfile::TempDir, Arc<State>) {
         let t = tempfile::tempdir().unwrap();
         let store = Store::open(&t.path().join("tuido.db")).unwrap();
-        (t, State::new(store))
+        (t, Arc::new(State::new(store)))
     }
 
     fn key() -> ListKey {
@@ -726,6 +903,204 @@ mod tests {
         );
         for span in &spans {
             assert!(!leaks(span, "Blocker title 9c1"), "{span:?}");
+        }
+    }
+
+    fn as_agent(req: Request, agent: &str) -> Envelope {
+        Envelope {
+            agent: Some(agent.into()),
+            actor: "claude".into(),
+            ..env(req, None)
+        }
+    }
+
+    fn register(state: &Arc<State>, id: &str) {
+        let reg = Request::RegisterAgent {
+            agent_id: id.into(),
+            key: key(),
+            pid: 1,
+            host_pid: std::process::id(),
+            hc_terminal: None,
+            idea_batch: None,
+        };
+        let r = handle(state, as_agent(reg, id));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok), "{r:?}");
+    }
+
+    fn start(id: &str) -> Request {
+        Request::UpdateTodo {
+            key: key(),
+            id: id.into(),
+            title: None,
+            note: None,
+            status: Some(Status::InProgress),
+            url: None,
+            description: None,
+        }
+    }
+
+    fn err_code(r: &Reply) -> ErrorCode {
+        match &r.body {
+            ReplyBody::Err(e) => e.code,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn register_records_host_start() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let s = state.store.lock().unwrap();
+        let hosts = s.agent_hosts().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(
+            hosts[0].host_start,
+            crate::liveness::process_start(std::process::id())
+        );
+    }
+
+    #[tokio::test]
+    async fn envelope_agent_claims_and_refuses_others() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        register(&state, "a2");
+        let id = added_id(handle(&state, env(add("Work", None), None)));
+        let r = handle(&state, as_agent(start(&id), "a1"));
+        match &r.body {
+            ReplyBody::Ok(Response::Todo { todo }) => assert!(todo.claimed_by.is_some()),
+            other => panic!("{other:?}"),
+        }
+        let r = handle(&state, as_agent(start(&id), "a2"));
+        assert_eq!(err_code(&r), ErrorCode::Conflict);
+    }
+
+    #[tokio::test]
+    async fn unknown_agent_starting_is_not_found() {
+        let (_t, state) = state();
+        let id = added_id(handle(&state, env(add("Work", None), None)));
+        let r = handle(&state, as_agent(start(&id), "ghost"));
+        assert_eq!(err_code(&r), ErrorCode::NotFound);
+        // Other requests from an unknown agent still work.
+        let r = handle(&state, as_agent(Request::GetList { key: key() }, "ghost"));
+        assert!(matches!(r.body, ReplyBody::Ok(_)), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn unclaim_is_for_the_user_only() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let id = added_id(handle(&state, env(add("Work", None), None)));
+        handle(&state, as_agent(start(&id), "a1"));
+        let un = || Request::Unclaim {
+            key: key(),
+            id: id.clone(),
+        };
+        let r = handle(&state, as_agent(un(), "a1"));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+        let mut rx = state.events.subscribe();
+        let r = handle(&state, env(un(), None));
+        match &r.body {
+            ReplyBody::Ok(Response::Todo { todo }) => {
+                assert!(todo.claimed_by.is_none());
+                assert_eq!(todo.status, Status::InProgress);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::TodoChanged { .. })));
+    }
+
+    #[tokio::test]
+    async fn returning_agent_gets_release_notice_on_any_request() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let id = added_id(handle(&state, env(add("Fix the parser", None), None)));
+        handle(&state, as_agent(start(&id), "a1"));
+        state
+            .store
+            .lock()
+            .unwrap()
+            .mark_gone("a1", "timed out", Utc::now())
+            .unwrap();
+        let mut rx = state.events.subscribe();
+        let r = handle(&state, as_agent(Request::GetList { key: key() }, "a1"));
+        assert!(matches!(r.body, ReplyBody::Ok(_)), "{r:?}");
+        assert_eq!(r.notices.len(), 1, "{r:?}");
+        assert!(r.notices[0].contains("Fix the parser"));
+        assert!(matches!(rx.try_recv(), Ok(Event::AgentsChanged { .. })));
+        let r = handle(&state, as_agent(Request::GetList { key: key() }, "a1"));
+        assert!(r.notices.is_empty());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_returned_carries_released() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let id = added_id(handle(&state, env(add("Fix the parser", None), None)));
+        handle(&state, as_agent(start(&id), "a1"));
+        state
+            .store
+            .lock()
+            .unwrap()
+            .mark_gone("a1", "timed out", Utc::now())
+            .unwrap();
+        let hb = Request::Heartbeat {
+            agent_id: "a1".into(),
+        };
+        let r = handle(&state, as_agent(hb, "a1"));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok));
+        assert_eq!(r.notices.len(), 1, "{r:?}");
+        assert!(r.notices[0].contains("Fix the parser"));
+    }
+
+    #[tokio::test]
+    async fn deregister_releases_claims() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let id = added_id(handle(&state, env(add("Work", None), None)));
+        handle(&state, as_agent(start(&id), "a1"));
+        let mut rx = state.events.subscribe();
+        let de = Request::DeregisterAgent {
+            agent_id: "a1".into(),
+        };
+        let r = handle(&state, as_agent(de, "a1"));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok));
+        let mut evs = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            evs.push(e);
+        }
+        assert!(
+            evs.iter().any(
+                |e| matches!(e, Event::TodoChanged { todo, .. } if todo.status == Status::Pending)
+            ),
+            "{evs:?}"
+        );
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::AgentsChanged { .. })),
+            "{evs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn notices_stay_off_spans() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        state
+            .store
+            .lock()
+            .unwrap()
+            .add_nudge(
+                crate::agents::NudgeTarget::Agent("a1"),
+                "tuido: Secret nudge 4d2",
+                Utc::now(),
+            )
+            .unwrap();
+        let cap = SpanCapture::start();
+        let r = handle(&state, as_agent(Request::GetList { key: key() }, "a1"));
+        let spans = cap.finish();
+        assert_eq!(r.notices, ["tuido: Secret nudge 4d2"]);
+        assert!(!spans.is_empty());
+        for span in &spans {
+            assert!(!leaks(span, "Secret nudge 4d2"), "{span:?}");
         }
     }
 }

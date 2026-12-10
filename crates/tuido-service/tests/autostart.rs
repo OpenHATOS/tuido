@@ -9,6 +9,9 @@ async fn ensure_running_starts_the_real_service() {
     let paths = Paths::from_home(tmp.path().join("home"));
     let mut cfg = Config::default();
     cfg.service.path = Some(env!("CARGO_BIN_EXE_tuido-service").into());
+    // The service reads its own config: tests never run a real hc.
+    std::fs::create_dir_all(&paths.home).unwrap();
+    std::fs::write(&paths.config, "[hc]\nenabled = false\n").unwrap();
 
     let mut c = ensure_running(&paths, &cfg).await.unwrap();
     assert_eq!(c.call("t", Request::Ping).await.unwrap(), Response::Pong);

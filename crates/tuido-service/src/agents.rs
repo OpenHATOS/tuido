@@ -54,6 +54,7 @@ pub struct AgentHost {
     pub last_seen: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum NudgeTarget<'a> {
     Agent(&'a str),
     List(&'a ListKey),
@@ -462,6 +463,80 @@ impl Store {
     }
 }
 
+/// `hc_state` values that mean the agent is idle (apps differ).
+pub fn is_idle_state(s: &str) -> bool {
+    matches!(s, "idle" | "done")
+}
+
+/// Whether an agent row exists (live or gone).
+pub(crate) fn agent_exists(conn: &rusqlite::Connection, id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM agents WHERE id = ?", [id], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+impl Store {
+    /// One agent, live or gone.
+    pub fn agent(&self, id: &str) -> Result<Option<Agent>> {
+        get_agent(&self.conn, id)
+    }
+
+    /// Agents on `key`, oldest registration first; `all` includes gone ones.
+    pub fn agents_on(&self, key: &ListKey, all: bool) -> Result<Vec<Agent>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {AGENT_COLS} FROM agents WHERE project = ?1 AND branch IS ?2 \
+             AND (?3 OR gone_at IS NULL) ORDER BY registered_at, id"
+        ))?;
+        Ok(stmt
+            .query_map(params![key.project, key.branch, all], agent_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Live agents running in terminal `t`.
+    pub fn agents_on_terminal(&self, t: &str) -> Result<Vec<Agent>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {AGENT_COLS} FROM agents WHERE hc_terminal = ? AND gone_at IS NULL \
+             ORDER BY registered_at, id"
+        ))?;
+        Ok(stmt
+            .query_map([t], agent_from_row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Record when the agent last turned idle.
+    pub fn set_idle_since(&mut self, id: &str, at: DateTime<Utc>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE agents SET idle_since = ? WHERE id = ?",
+            params![at, id],
+        )?;
+        Ok(())
+    }
+
+    /// Ids of live, non-helper agents on `key` with a terminal whose
+    /// `hc_state` is idle, longest idle first.
+    pub fn idle_agents_on(&self, key: &ListKey) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM agents WHERE project = ?1 AND branch IS ?2 AND gone_at IS NULL \
+             AND idea_batch IS NULL AND hc_terminal IS NOT NULL \
+             AND hc_state IN ('idle', 'done') \
+             ORDER BY idle_since IS NULL, idle_since, registered_at, id",
+        )?;
+        Ok(stmt
+            .query_map(params![key.project, key.branch], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Undo `deliver_nudge`: the nudge is pending again.
+    pub fn undeliver_nudge(&mut self, id: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE nudges SET delivered_at = NULL, delivered_to = NULL WHERE id = ?",
+            [id],
+        )?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,6 +854,93 @@ mod tests {
         let a = &s.live_agents().unwrap()[0];
         assert_eq!(a.hc_state.as_deref(), Some("idle"));
         assert_eq!(a.label(), "sp/tb");
+    }
+
+    fn term(addr: &str, status: &str) -> TerminalInfo {
+        TerminalInfo {
+            address: addr.into(),
+            state: "live".into(),
+            status: Some(status.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn undeliver_nudge_makes_it_pending_again() {
+        let (_t, mut s) = store();
+        s.register_agent(reg("a1", &key("a")), "c", t0()).unwrap();
+        let id = s
+            .add_nudge(NudgeTarget::Agent("a1"), "tuido: x", t0())
+            .unwrap();
+        assert!(s.deliver_nudge(&id, "a1", t0()).unwrap());
+        assert!(s.pending_nudges_for("a1").unwrap().is_empty());
+        s.undeliver_nudge(&id).unwrap();
+        assert_eq!(s.pending_nudges_for("a1").unwrap().len(), 1);
+        assert!(s.deliver_nudge(&id, "a1", t0()).unwrap());
+    }
+
+    #[test]
+    fn agents_on_includes_gone_only_with_all() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("a1", &k), "c", t0()).unwrap();
+        s.register_agent(reg("a2", &k), "c", t0()).unwrap();
+        s.register_agent(reg("b", &key("b")), "c", t0()).unwrap();
+        s.mark_gone("a2", "exited", t0()).unwrap();
+        let ids = |v: Vec<Agent>| v.into_iter().map(|a| a.id).collect::<Vec<_>>();
+        assert_eq!(ids(s.agents_on(&k, false).unwrap()), ["a1"]);
+        assert_eq!(ids(s.agents_on(&k, true).unwrap()), ["a1", "a2"]);
+        assert_eq!(s.agent("a2").unwrap().unwrap().id, "a2");
+        assert!(s.agent("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn agents_on_terminal_is_live_only() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        let mut r = reg("a1", &k);
+        r.hc_terminal = Some("t1");
+        s.register_agent(r, "c", t0()).unwrap();
+        let mut r = reg("a2", &k);
+        r.hc_terminal = Some("t1");
+        s.register_agent(r, "c", t0()).unwrap();
+        s.mark_gone("a2", "exited", t0()).unwrap();
+        let on: Vec<String> = s
+            .agents_on_terminal("t1")
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(on, ["a1"]);
+        assert!(s.agents_on_terminal("t2").unwrap().is_empty());
+    }
+
+    #[test]
+    fn idle_agents_on_orders_by_idle_since_and_skips_helpers() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        for (id, t) in [
+            ("late", "t1"),
+            ("early", "t2"),
+            ("busy", "t3"),
+            ("helper", "t4"),
+        ] {
+            let mut r = reg(id, &k);
+            r.hc_terminal = Some(t);
+            if id == "helper" {
+                r.idea_batch = Some("b1");
+            }
+            s.register_agent(r, "c", t0()).unwrap();
+        }
+        s.register_agent(reg("noterm", &k), "c", t0()).unwrap();
+        s.set_agent_hc("late", &term("t1", "idle")).unwrap();
+        s.set_idle_since("late", t0() + Duration::seconds(10))
+            .unwrap();
+        s.set_agent_hc("early", &term("t2", "done")).unwrap();
+        s.set_idle_since("early", t0()).unwrap();
+        s.set_agent_hc("busy", &term("t3", "working")).unwrap();
+        s.set_agent_hc("helper", &term("t4", "idle")).unwrap();
+        assert_eq!(s.idle_agents_on(&k).unwrap(), ["early", "late"]);
     }
 
     #[test]

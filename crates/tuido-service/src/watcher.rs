@@ -1,0 +1,530 @@
+//! The `hc` watcher: follows agent terminals, marks agents gone when their
+//! terminal ends, and types pending nudges when an agent turns idle.
+//!
+//! Privacy: nudge texts name todos by title, so they never reach logs or
+//! spans. Log agent ids, terminal addresses and counts only.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use tuido_core::protocol::Event;
+
+use crate::ServiceError;
+use crate::agents::{NudgeTarget, is_idle_state};
+use crate::herdr::{HcError, Herdr, SendOutcome, TerminalInfo};
+use crate::liveness::released_events;
+use crate::server::State;
+use crate::store::Store;
+
+/// Restart backoff for `hc events`: 1 s, doubling, at most this.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const MIN_BACKOFF: Duration = Duration::from_secs(1);
+
+/// Follow `hc events` until aborted. On every (re)start, reconcile: check
+/// each live agent's terminal with `hc get`. When the stream ends, back off
+/// and restart.
+pub async fn watch(state: Arc<State>, herdr: Arc<dyn Herdr>) {
+    let mut backoff = MIN_BACKOFF;
+    loop {
+        let started = Instant::now();
+        match herdr.events().await {
+            Ok(mut rx) => {
+                reconcile(&state, &*herdr).await;
+                while let Some(addr) = rx.recv().await {
+                    on_address(&state, &*herdr, &addr).await;
+                }
+                tracing::warn!("hc events ended; restarting");
+            }
+            Err(e) => tracing::warn!(error = e.kind(), "hc events failed"),
+        }
+        // A stream that ran for a while was healthy: start over at 1 s.
+        if started.elapsed() >= MAX_BACKOFF {
+            backoff = MIN_BACKOFF;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// Run `f` on the store; errors are logged (ids only) and become `None`.
+/// The lock never outlives this call, so it is never held across an await.
+fn with_store<T>(
+    state: &State,
+    what: &str,
+    f: impl FnOnce(&mut Store) -> Result<T, ServiceError>,
+) -> Option<T> {
+    let Ok(mut store) = state.store.lock() else {
+        tracing::warn!("hc watcher: store lock poisoned");
+        return None;
+    };
+    match f(&mut store) {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!(
+                op = what,
+                code = e.code().as_str(),
+                "hc watcher: store error"
+            );
+            None
+        }
+    }
+}
+
+fn publish(state: &State, events: Vec<Event>) {
+    for ev in events {
+        // No subscribers is fine.
+        let _ = state.events.send(ev);
+    }
+}
+
+async fn reconcile(state: &State, herdr: &dyn Herdr) {
+    let agents = with_store(state, "live_agents", |s| s.live_agents()).unwrap_or_default();
+    let mut checked = 0;
+    for a in agents {
+        if let Some(t) = &a.hc_terminal {
+            checked += 1;
+            check(state, herdr, &a.id, t).await;
+        }
+    }
+    tracing::debug!(agents = checked, "hc watcher reconciled");
+}
+
+async fn on_address(state: &State, herdr: &dyn Herdr, addr: &str) {
+    let agents =
+        with_store(state, "agents_on_terminal", |s| s.agents_on_terminal(addr)).unwrap_or_default();
+    for a in agents {
+        check(state, herdr, &a.id, addr).await;
+    }
+}
+
+async fn check(state: &State, herdr: &dyn Herdr, agent_id: &str, terminal: &str) {
+    let got = herdr.get(terminal).await;
+    if on_terminal(state, agent_id, got, Utc::now()) {
+        try_nudge(state, herdr, agent_id).await;
+    }
+}
+
+/// Apply one `hc get` answer for `agent_id`. A missing terminal or one not
+/// `live` marks the agent gone; an hc error changes nothing. Otherwise the
+/// facts are stored. True when the agent just turned idle.
+pub(crate) fn on_terminal(
+    state: &State,
+    agent_id: &str,
+    got: Result<Option<TerminalInfo>, HcError>,
+    now: DateTime<Utc>,
+) -> bool {
+    match got {
+        // Already logged by the adapter; never release on an hc failure.
+        Err(_) => false,
+        Ok(Some(info)) if info.state == "live" => record(state, agent_id, &info, now),
+        Ok(_) => {
+            let events = with_store(state, "mark_gone", |s| {
+                let rel = s.mark_gone(agent_id, "terminal ended", now)?;
+                if !rel.keys.is_empty() {
+                    tracing::info!(
+                        agent = %agent_id,
+                        released = rel.claims.len(),
+                        "agent gone: terminal ended"
+                    );
+                }
+                Ok(released_events(s, rel))
+            });
+            publish(state, events.unwrap_or_default());
+            false
+        }
+    }
+}
+
+/// Store a live terminal's facts for `agent_id` (tell subscribers when they
+/// changed). True when the agent just turned idle; `idle_since` is then `now`.
+pub(crate) fn record(
+    state: &State,
+    agent_id: &str,
+    info: &TerminalInfo,
+    now: DateTime<Utc>,
+) -> bool {
+    let r = with_store(state, "set_agent_hc", |s| {
+        let Some(a) = s.agent(agent_id)?.filter(|a| a.gone_at.is_none()) else {
+            return Ok(None);
+        };
+        let new = info.stored_state();
+        let was_idle = a.hc_state.as_deref().is_some_and(is_idle_state);
+        let changed = a.hc_state.as_deref() != Some(new)
+            || a.hc_where != info.r#where
+            || a.hc_space != info.space
+            || a.hc_tab != info.tab;
+        s.set_agent_hc(agent_id, info)?;
+        let became_idle = is_idle_state(new) && !was_idle;
+        if became_idle {
+            s.set_idle_since(agent_id, now)?;
+        }
+        Ok(Some((a.key, changed, became_idle)))
+    });
+    match r.flatten() {
+        Some((key, changed, became_idle)) => {
+            if changed {
+                publish(state, vec![Event::AgentsChanged { key }]);
+            }
+            became_idle
+        }
+        None => false,
+    }
+}
+
+/// Type `agent_id`'s pending nudges into its terminal with
+/// `hc send --if idle`, oldest first, until one is refused. Each nudge is
+/// marked delivered before sending (so no one else types or shows it too)
+/// and put back if hc refuses. Returns how many were sent.
+pub async fn try_nudge(state: &State, herdr: &dyn Herdr, agent_id: &str) -> usize {
+    let found = with_store(state, "pending_nudges", |s| {
+        let Some(t) = s
+            .agent(agent_id)?
+            .filter(|a| a.gone_at.is_none())
+            .and_then(|a| a.hc_terminal)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((t, s.pending_nudges_for(agent_id)?)))
+    });
+    let Some((terminal, pending)) = found.flatten() else {
+        return 0;
+    };
+    let mut sent = 0;
+    for (nid, text) in pending {
+        match with_store(state, "deliver_nudge", |s| {
+            s.deliver_nudge(&nid, agent_id, Utc::now())
+        }) {
+            Some(true) => {}
+            // Someone else (a footer, another agent) delivered it.
+            Some(false) => continue,
+            None => break,
+        }
+        match herdr.send_if_idle(&terminal, &text).await {
+            Ok(SendOutcome::Sent) => sent += 1,
+            // Not idle (`done` is refused by hc too), or hc failed: keep it
+            // pending for the next idle transition or the footer.
+            Ok(SendOutcome::NotIdle) | Err(_) => {
+                with_store(state, "undeliver_nudge", |s| s.undeliver_nudge(&nid));
+                break;
+            }
+        }
+    }
+    if sent > 0 {
+        tracing::info!(agent = %agent_id, terminal = %terminal, sent, "nudged");
+    }
+    sent
+}
+
+/// Store a nudge, then try to type it now. An agent-level nudge is tried if
+/// that agent is idle; a list-level one goes to the live non-helper agents
+/// on the list that are idle, longest idle first, stopping at the first
+/// that takes it. Otherwise it waits for an idle transition or a footer.
+pub fn enqueue_nudge(
+    state: &Arc<State>,
+    target: NudgeTarget<'_>,
+    text: &str,
+) -> Result<String, ServiceError> {
+    let (id, candidates) = {
+        let mut store = state
+            .store
+            .lock()
+            .map_err(|_| ServiceError::Invalid("store lock poisoned".into()))?;
+        let id = store.add_nudge(target, text, Utc::now())?;
+        let candidates = match target {
+            NudgeTarget::Agent(a) => store
+                .agent(a)?
+                .filter(|a| {
+                    a.gone_at.is_none()
+                        && a.hc_terminal.is_some()
+                        && a.hc_state.as_deref().is_some_and(is_idle_state)
+                })
+                .map(|a| vec![a.id])
+                .unwrap_or_default(),
+            NudgeTarget::List(k) => store.idle_agents_on(k)?,
+        };
+        (id, candidates)
+    };
+    if let (Some(herdr), false) = (state.herdr.clone(), candidates.is_empty()) {
+        let st = state.clone();
+        state.spawn(async move {
+            for a in candidates {
+                if try_nudge(&st, &*herdr, &a).await > 0 {
+                    break;
+                }
+            }
+        });
+    }
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tuido_core::model::{ListKey, Status};
+
+    use super::*;
+    use crate::agents::AgentReg;
+    use crate::herdr::FakeHerdr;
+    use crate::store::{Caller, NewTodo, Store, TodoChanges};
+
+    fn key() -> ListKey {
+        ListKey {
+            project: "/r/.git".into(),
+            branch: Some("main".into()),
+        }
+    }
+
+    fn t0() -> DateTime<Utc> {
+        "2026-12-09T12:00:00Z".parse().unwrap()
+    }
+
+    fn setup() -> (tempfile::TempDir, Arc<FakeHerdr>, Arc<State>) {
+        let t = tempfile::tempdir().unwrap();
+        let store = Store::open(&t.path().join("tuido.db")).unwrap();
+        let fake = Arc::new(FakeHerdr::new());
+        let herdr: Arc<dyn Herdr> = fake.clone();
+        (t, fake, Arc::new(State::with_herdr(store, Some(herdr))))
+    }
+
+    fn info(addr: &str, state: &str, status: Option<&str>) -> TerminalInfo {
+        TerminalInfo {
+            address: addr.into(),
+            state: state.into(),
+            status: status.map(Into::into),
+            ..Default::default()
+        }
+    }
+
+    /// Register `id` on terminal `t`, with the terminal live and `status`.
+    fn agent(state: &State, fake: &FakeHerdr, id: &str, t: &str, status: &str) {
+        let mut s = state.store.lock().unwrap();
+        let k = key();
+        s.register_agent(
+            AgentReg {
+                id,
+                key: &k,
+                pid: 1,
+                host_pid: 1,
+                host_start: None,
+                hc_terminal: Some(t),
+                idea_batch: None,
+            },
+            "claude",
+            t0(),
+        )
+        .unwrap();
+        let i = info(t, "live", Some(status));
+        s.set_agent_hc(id, &i).unwrap();
+        fake.set(t, Some(i));
+    }
+
+    /// A todo started (claimed) by `agent`.
+    fn claimed(state: &State, agent: &str) -> String {
+        let mut s = state.store.lock().unwrap();
+        let k = key();
+        let todo = s
+            .add_todo(
+                &k,
+                NewTodo {
+                    title: "Claimed work",
+                    ..Default::default()
+                },
+                "u",
+            )
+            .unwrap();
+        s.update_todo(
+            &k,
+            &todo.id,
+            TodoChanges {
+                status: Some(Status::InProgress),
+                ..Default::default()
+            },
+            Caller {
+                actor: "claude",
+                agent: Some(agent),
+            },
+        )
+        .unwrap();
+        todo.id
+    }
+
+    fn status_of(state: &State, id: &str) -> Status {
+        let s = state.store.lock().unwrap();
+        s.get_todo_by_id(&key(), id).unwrap().status
+    }
+
+    fn is_live(state: &State, id: &str) -> bool {
+        let s = state.store.lock().unwrap();
+        s.live_agents().unwrap().iter().any(|a| a.id == id)
+    }
+
+    fn pending(state: &State, id: &str) -> usize {
+        state
+            .store
+            .lock()
+            .unwrap()
+            .pending_nudges_for(id)
+            .unwrap()
+            .len()
+    }
+
+    fn hc_state(state: &State, id: &str) -> Option<String> {
+        let s = state.store.lock().unwrap();
+        s.agent(id).unwrap().and_then(|a| a.hc_state)
+    }
+
+    async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if f() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn terminal_finished_marks_gone() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        let todo = claimed(&state, "a1");
+        on_terminal(&state, "a1", Ok(Some(info("t1", "finished", None))), t0());
+        assert!(!is_live(&state, "a1"));
+        assert_eq!(status_of(&state, &todo), Status::Pending);
+    }
+
+    #[tokio::test]
+    async fn missing_terminal_marks_gone() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        let todo = claimed(&state, "a1");
+        on_terminal(&state, "a1", Ok(None), t0());
+        assert!(!is_live(&state, "a1"));
+        assert_eq!(status_of(&state, &todo), Status::Pending);
+    }
+
+    #[tokio::test]
+    async fn hc_error_does_not_release() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        let todo = claimed(&state, "a1");
+        on_terminal(&state, "a1", Err(HcError::Timeout), t0());
+        assert!(is_live(&state, "a1"));
+        assert_eq!(status_of(&state, &todo), Status::InProgress);
+        assert_eq!(hc_state(&state, "a1").as_deref(), Some("working"));
+    }
+
+    #[tokio::test]
+    async fn idle_transition_sends_pending_nudge() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        let herdr: Arc<dyn Herdr> = fake.clone();
+        let w = tokio::spawn(watch(state.clone(), herdr));
+        state
+            .store
+            .lock()
+            .unwrap()
+            .add_nudge(NudgeTarget::Agent("a1"), "tuido: look", t0())
+            .unwrap();
+        // Wait for the watcher's reconcile to settle on `working`.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(fake.sends().is_empty());
+        fake.set("t1", Some(info("t1", "live", Some("done"))));
+        fake.emit("t1");
+        eventually("a send", || !fake.sends().is_empty()).await;
+        assert_eq!(
+            fake.sends(),
+            [("t1".to_string(), "tuido: look".to_string())]
+        );
+        eventually("delivery", || pending(&state, "a1") == 0).await;
+        w.abort();
+    }
+
+    #[tokio::test]
+    async fn not_idle_keeps_nudge_pending() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        let herdr: Arc<dyn Herdr> = fake.clone();
+        let w = tokio::spawn(watch(state.clone(), herdr));
+        state
+            .store
+            .lock()
+            .unwrap()
+            .add_nudge(NudgeTarget::Agent("a1"), "tuido: look", t0())
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        fake.set_not_idle(true);
+        fake.set("t1", Some(info("t1", "live", Some("idle"))));
+        fake.emit("t1");
+        eventually("a refused send", || fake.sends().len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(pending(&state, "a1"), 1);
+
+        // Back to working, then idle again: retried and sent.
+        fake.set_not_idle(false);
+        fake.set("t1", Some(info("t1", "live", Some("working"))));
+        fake.emit("t1");
+        eventually("working", || {
+            hc_state(&state, "a1").as_deref() == Some("working")
+        })
+        .await;
+        fake.set("t1", Some(info("t1", "live", Some("idle"))));
+        fake.emit("t1");
+        eventually("a second send", || fake.sends().len() == 2).await;
+        eventually("delivery", || pending(&state, "a1") == 0).await;
+        w.abort();
+    }
+
+    #[tokio::test]
+    async fn list_nudge_goes_to_longest_idle_only() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        agent(&state, &fake, "a2", "t2", "working");
+        // a2 turned idle first, then a1.
+        assert!(on_terminal(
+            &state,
+            "a2",
+            Ok(Some(info("t2", "live", Some("idle")))),
+            t0()
+        ));
+        assert!(on_terminal(
+            &state,
+            "a1",
+            Ok(Some(info("t1", "live", Some("done")))),
+            t0() + chrono::Duration::seconds(5)
+        ));
+        enqueue_nudge(&state, NudgeTarget::List(&key()), "tuido: for one").unwrap();
+        eventually("a send", || !fake.sends().is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            fake.sends(),
+            [("t2".to_string(), "tuido: for one".to_string())]
+        );
+        assert_eq!(pending(&state, "a1"), 0);
+    }
+
+    #[tokio::test]
+    async fn enqueue_for_busy_agent_waits() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        enqueue_nudge(&state, NudgeTarget::Agent("a1"), "tuido: later").unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(fake.sends().is_empty());
+        assert_eq!(pending(&state, "a1"), 1);
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_start_releases_dead() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        let todo = claimed(&state, "a1");
+        fake.set("t1", Some(info("t1", "finished", None)));
+        let herdr: Arc<dyn Herdr> = fake.clone();
+        let w = tokio::spawn(watch(state.clone(), herdr));
+        eventually("release", || !is_live(&state, "a1")).await;
+        assert_eq!(status_of(&state, &todo), Status::Pending);
+        w.abort();
+    }
+}

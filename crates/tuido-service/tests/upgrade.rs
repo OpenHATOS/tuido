@@ -39,7 +39,7 @@ impl Svc {
         fs::create_dir_all(&home).unwrap();
         fs::write(
             home.join("config.toml"),
-            "[service]\nupgrade_check_secs = 1\n",
+            "[service]\nupgrade_check_secs = 1\n[hc]\nenabled = false\n",
         )
         .unwrap();
         let paths = Paths::from_home(home.clone());

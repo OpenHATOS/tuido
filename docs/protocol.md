@@ -34,8 +34,9 @@ line, in order. One connection can carry any number of requests.
 
 ## Requests
 
-Every request except `Ping` carries a `ListKey`
-(`{"project":"…","branch":"…"|null}`, see [data-model.md](data-model.md)).
+Every request except `Ping`, `Version`, `Heartbeat` and `DeregisterAgent`
+carries a `ListKey` (`{"project":"…","branch":"…"|null}`, see
+[data-model.md](data-model.md)).
 
 | `type` | Fields | `ok` response |
 |---|---|---|
@@ -54,14 +55,23 @@ Every request except `Ping` carries a `ListKey`
 | `Search` | `key, query, all_lists?, include_done?, limit?` | `SearchResults { hits: [{key, id, title, status, snippet}] }`; default 20, max 100 |
 | `GetNotes` | `key` | `Notes { body, updated_at?, updated_by? }`; empty `body` and null `updated_*` before the first write. Never creates the list |
 | `SetNotes` | `key, body` | `Notes { … }` as saved; replaces the whole document, creating the list if needed. `body` over 256 KiB (262144 bytes) is `invalid` |
-| `RegisterAgent` | `key, agent_id, pid, host_pid, hc_terminal?, idea_batch?` | `Ok` |
-| `Heartbeat` | `agent_id` | `Ok` |
-| `DeregisterAgent` | `agent_id` | `Ok` |
+| `RegisterAgent` | `key, agent_id, pid, host_pid, hc_terminal?, idea_batch?` | `Ok`; re-registering updates the agent and brings a gone one back |
+| `Heartbeat` | `agent_id` | `Ok`; `not_found` for an agent the service doesn't know (register again). A gone agent comes back, and the reply's `notices` say which claims were released |
+| `DeregisterAgent` | `agent_id` | `Ok`; the agent is gone and its claims are released |
 | `ListAgents` | `key, all?` | `Agents { agents: [Agent] }`; `all` includes agents that are gone |
-| `Unclaim` | `key, id` | `Todo { todo }`; releases the claim on the todo |
+| `Unclaim` | `key, id` | `Todo { todo }`; releases the claim on the todo, leaving its status. The user override: refused (`invalid`) when the envelope carries `agent` |
 
-The agent requests are defined in protocol 4 and implemented by the service
-in a later step: until then it answers them with `not_implemented`.
+Requests carrying `agent`:
+
+- Any request other than `RegisterAgent`, `Heartbeat` and `DeregisterAgent`
+  also counts as a heartbeat for that agent (an unknown agent is ignored; a
+  gone one comes back, with its release notices in `notices`).
+- On success, the reply's `notices` carry the agent's pending nudges (its
+  own and its list's), each starting `tuido: `; they are then delivered and
+  not sent again, nor typed into its terminal.
+- Setting a todo `in_progress` claims it for the agent; for an agent the
+  service doesn't know this is `not_found` (`not found: agent`), so the
+  client registers again.
 
 A `Todo` may also carry `claimed_by` (the claiming agent's label; omitted when unclaimed).
 

@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -12,6 +13,7 @@ use tuido_core::exec::check_exec_format;
 use tuido_core::telemetry::{self, LocalLog};
 use tuido_core::{config, paths};
 use tuido_service::ServiceError;
+use tuido_service::herdr::{HcCli, Herdr};
 use tuido_service::server::{ServeOptions, Stop, acquire_lock, bind, serve};
 use tuido_service::store::Store;
 use tuido_service::upgrade::{SETTLE, Watcher, fingerprint, wait_for_upgrade};
@@ -112,11 +114,16 @@ fn run(args: Args) -> Result<(), ServiceError> {
                     why = upgraded => why,
                 }
             };
-            // Built per iteration: the GC task lives on this runtime and dies with it.
+            // Built per iteration: the GC and hc watcher tasks live on this
+            // runtime and die with it. hc is re-detected each time (2 s cap).
+            let herdr = HcCli::detect(&cfg.hc)
+                .await
+                .map(|h| Arc::new(h) as Arc<dyn Herdr>);
+            tracing::info!(hc = herdr.is_some(), "hc integration");
             let options = ServeOptions {
                 gc_tick: Duration::from_secs(30),
                 timeout: cfg.agents.timeout(),
-                herdr: None,
+                herdr,
             };
             serve(listener, store, options, stop).await
         });

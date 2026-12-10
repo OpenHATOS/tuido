@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use tuido_core::model::ListKey;
 use tuido_core::protocol::Event;
 
+use crate::agents::Released;
 use crate::server::State;
+use crate::store::Store;
 
 /// `starttime` (field 22 of `/proc/<pid>/stat`): identifies one incarnation of a pid.
 #[cfg(target_os = "linux")]
@@ -157,27 +158,22 @@ fn gc_once(
             tracing::warn!("agent gc: {e}");
         }
     }
-    let mut keys: Vec<ListKey> = Vec::new();
+    let mut released = Released::default();
     for (id, reason) in &plan.gone {
         match store.mark_gone(id, reason, now) {
             Ok(rel) => {
                 tracing::info!(agent = %id, reason, released = rel.claims.len(), "agent gone");
                 for k in rel.keys {
-                    if !keys.contains(&k) {
-                        keys.push(k);
+                    if !released.keys.contains(&k) {
+                        released.keys.push(k);
                     }
                 }
-                for (key, todo_id, _title) in rel.claims {
-                    // Titles stay out of logs; the event carries the todo itself.
-                    if let Ok(todo) = store.get_todo_by_id(&key, &todo_id) {
-                        events.push(Event::TodoChanged { key, todo });
-                    }
-                }
+                released.claims.extend(rel.claims);
             }
             Err(e) => tracing::warn!(agent = %id, "agent gc: {e}"),
         }
     }
-    events.extend(keys.into_iter().map(|key| Event::AgentsChanged { key }));
+    events.extend(released_events(&store, released));
     if last_prune.is_none_or(|p| now - p >= PRUNE_EVERY) {
         *last_prune = Some(now);
         match store.prune_gone(now - KEEP_GONE) {
@@ -186,6 +182,20 @@ fn gc_once(
             Err(e) => tracing::warn!("agent gc: {e}"),
         }
     }
+    events
+}
+
+/// The events telling subscribers what `mark_gone` released: each released
+/// todo, then `AgentsChanged` for every affected list.
+pub(crate) fn released_events(store: &Store, rel: Released) -> Vec<Event> {
+    let mut events = Vec::new();
+    for (key, todo_id, _title) in rel.claims {
+        // Titles stay out of logs; the event carries the todo itself.
+        if let Ok(todo) = store.get_todo_by_id(&key, &todo_id) {
+            events.push(Event::TodoChanged { key, todo });
+        }
+    }
+    events.extend(rel.keys.into_iter().map(|key| Event::AgentsChanged { key }));
     events
 }
 

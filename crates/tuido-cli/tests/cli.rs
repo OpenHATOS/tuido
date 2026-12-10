@@ -79,7 +79,7 @@ impl Home {
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "[service]\npath = {:?}\n{extra_config}",
+                "[service]\npath = {:?}\n[hc]\nenabled = false\n{extra_config}",
                 service_bin().display().to_string()
             ),
         )

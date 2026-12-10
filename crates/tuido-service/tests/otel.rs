@@ -112,7 +112,12 @@ impl Svc {
     fn start_bin(tmp: tempfile::TempDir, bin: &Path, config: &str, env: &[(&str, &str)]) -> Svc {
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
-        fs::write(home.join("config.toml"), config).unwrap();
+        // Tests never run a real hc.
+        fs::write(
+            home.join("config.toml"),
+            format!("{config}\n[hc]\nenabled = false\n"),
+        )
+        .unwrap();
         let paths = Paths::from_home(home.clone());
         let log = fs::File::create(tmp.path().join("svc.log")).unwrap();
         let mut cmd = Command::new(bin);

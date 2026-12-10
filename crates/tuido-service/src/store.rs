@@ -324,6 +324,11 @@ impl Store {
         )?;
         match (status, caller.agent) {
             (Some(Status::InProgress), Some(agent)) => {
+                // An agent the service doesn't know (never registered, or
+                // the db was wiped): tuido-mcp re-registers on not_found.
+                if !crate::agents::agent_exists(&tx, agent)? {
+                    return Err(ServiceError::NotFound("agent".into()));
+                }
                 tx.execute(
                     "INSERT INTO claims (todo_id, agent_id, claimed_at) VALUES (?, ?, ?) \
                      ON CONFLICT(todo_id) DO NOTHING",
@@ -2221,6 +2226,29 @@ mod tests {
         s.conn
             .query_row("SELECT count(*) FROM claims", [], |r| r.get(0))
             .unwrap()
+    }
+
+    #[test]
+    fn starting_with_unknown_agent_is_not_found() {
+        let (_t, mut s) = store();
+        let a = mk(&mut s, "A");
+        match set(&mut s, &a.id, Status::InProgress, as_agent("ghost")) {
+            Err(ServiceError::NotFound(m)) => assert_eq!(m, "agent"),
+            other => panic!("expected NotFound(agent), got {other:?}"),
+        }
+        assert_eq!(find(&s, &a.id).status, Status::Pending);
+        assert_eq!(claim_rows(&s), 0);
+        // other changes from an unknown agent still work
+        s.update_todo(
+            &key("main"),
+            &a.id,
+            TodoChanges {
+                note: Some("n"),
+                ..Default::default()
+            },
+            as_agent("ghost"),
+        )
+        .unwrap();
     }
 
     #[test]
