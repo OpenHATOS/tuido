@@ -4,7 +4,7 @@ use std::io::{IsTerminal, Read};
 
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use tuido_core::client::{ServiceClient, ensure_running};
+use tuido_core::client::{ServiceClient, ensure_running_notify};
 use tuido_core::config::Config;
 use tuido_core::model::{
     Agent, ListKey, Resource, ResourceActivity, ResourceHolder, Status, Todo, dependents,
@@ -45,7 +45,8 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
     if let Command::Init = command {
         return init(paths);
     }
-    let mut c = ensure_running(paths, config).await?;
+    let mut c =
+        ensure_running_notify(paths, config, || eprintln!("tuido: starting the service…")).await?;
     match command {
         Command::Init => unreachable!("handled above"),
         Command::Ls => print!("{}", render_ls(todos(&mut c, &key).await?)),

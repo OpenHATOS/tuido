@@ -138,11 +138,28 @@ async fn checked(mut c: ServiceClient, paths: &Paths) -> Result<ServiceClient> {
     Ok(c)
 }
 
+/// How long a client waits for the socket after starting the service. A fresh
+/// `Store::open` can take 20 s under writeback load.
+pub const START_WAIT: Duration = Duration::from_secs(30);
+
+/// After this long without a socket, `ensure_running_notify` tells its caller.
+pub const SLOW_START: Duration = Duration::from_secs(3);
+
 /// Connect to the service, starting it first if nothing is listening.
 ///
 /// Spawns `<service binary> --daemon` with `TUIDO_HOME` set to `paths.home`,
-/// then retries connecting with exponential backoff (about 3s in total).
+/// then retries connecting with exponential backoff for up to [`START_WAIT`].
 pub async fn ensure_running(paths: &Paths, config: &Config) -> Result<ServiceClient> {
+    ensure_running_notify(paths, config, || {}).await
+}
+
+/// [`ensure_running`], calling `on_slow` once if the socket takes longer than
+/// [`SLOW_START`] to appear.
+pub async fn ensure_running_notify(
+    paths: &Paths,
+    config: &Config,
+    on_slow: impl FnMut(),
+) -> Result<ServiceClient> {
     if let Ok(c) = ServiceClient::connect(paths).await {
         return checked(c, paths).await;
     }
@@ -166,22 +183,41 @@ pub async fn ensure_running(paths: &Paths, config: &Config) -> Result<ServiceCli
     // A non-zero exit usually means a concurrent start won the lock (already
     // running); the connect loop below decides either way.
     let _ = status;
+    match connect_within(paths, START_WAIT, SLOW_START, on_slow).await {
+        Some(c) => checked(c, paths).await,
+        None => Err(Error::ServiceUnavailable(format!(
+            "started {} but could not connect to {}; see {}",
+            bin.display(),
+            paths.socket.display(),
+            paths.log.display()
+        ))),
+    }
+}
+
+/// Poll for the socket (backoff up to 400 ms) until `limit` has passed,
+/// calling `on_slow` once when `slow_after` has.
+async fn connect_within(
+    paths: &Paths,
+    limit: Duration,
+    slow_after: Duration,
+    mut on_slow: impl FnMut(),
+) -> Option<ServiceClient> {
+    let start = tokio::time::Instant::now();
+    let mut told = false;
     let mut delay = Duration::from_millis(25);
-    let mut waited = Duration::ZERO;
     loop {
         if let Ok(c) = ServiceClient::connect(paths).await {
-            return checked(c, paths).await;
+            return Some(c);
         }
-        if waited >= Duration::from_secs(3) {
-            return Err(Error::ServiceUnavailable(format!(
-                "started {} but could not connect to {}; see {}",
-                bin.display(),
-                paths.socket.display(),
-                paths.log.display()
-            )));
+        let waited = start.elapsed();
+        if waited >= limit {
+            return None;
+        }
+        if !told && waited >= slow_after {
+            told = true;
+            on_slow();
         }
         tokio::time::sleep(delay).await;
-        waited += delay;
         delay = (delay * 2).min(Duration::from_millis(400));
     }
 }
@@ -335,6 +371,52 @@ mod tests {
                 }
             }
         })
+    }
+
+    #[tokio::test]
+    async fn autostart_waits_up_to_thirty_seconds() {
+        assert_eq!(START_WAIT, Duration::from_secs(30));
+        assert_eq!(SLOW_START, Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn connect_within_gives_up_and_says_slow_once() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(t.path().into());
+        let mut slow = 0;
+        let got = connect_within(
+            &paths,
+            Duration::from_millis(500),
+            Duration::from_millis(100),
+            || slow += 1,
+        )
+        .await;
+        assert!(got.is_none());
+        assert_eq!(slow, 1);
+    }
+
+    #[tokio::test]
+    async fn connect_within_is_quiet_when_quick_and_waits_for_a_late_socket() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(t.path().into());
+        fs::create_dir_all(&paths.home).unwrap();
+        let socket = paths.socket.clone();
+        let late = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let l = UnixListener::bind(&socket).unwrap();
+            let _ = l.accept().await;
+        });
+        let mut slow = 0;
+        let got = connect_within(
+            &paths,
+            Duration::from_secs(5),
+            Duration::from_secs(4),
+            || slow += 1,
+        )
+        .await;
+        assert!(got.is_some());
+        assert_eq!(slow, 0, "nothing extra unless it takes long");
+        late.abort();
     }
 
     #[tokio::test]

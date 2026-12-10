@@ -131,7 +131,11 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
             Connection::Offline => "No todos yet. Waiting for tuido-service…",
         };
         let mut lines = Vec::new();
-        if let Some(dir) = app.key.project.strip_prefix(tuido_core::context::PATH_PREFIX) {
+        if let Some(dir) = app
+            .key
+            .project
+            .strip_prefix(tuido_core::context::PATH_PREFIX)
+        {
             lines.push(Line::from(Span::styled(
                 format!("not in a git repository: showing the list for {dir}"),
                 dim,

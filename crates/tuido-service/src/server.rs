@@ -694,10 +694,7 @@ fn resolve_ids(store: &Store, mut req: Request) -> Result<Request, ServiceError>
         | Request::DeleteTodo { key, id }
         | Request::Unclaim { key, id } => fix(key, id)?,
         Request::MoveTodo {
-            key,
-            id,
-            parent_id,
-            ..
+            key, id, parent_id, ..
         } => {
             fix(key, id)?;
             fix_opt(key, parent_id)?;
