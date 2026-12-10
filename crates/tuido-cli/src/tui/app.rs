@@ -240,6 +240,7 @@ impl App {
             .and_then(|id| visible.iter().position(|(_, n)| n.todo.id == id))
             .unwrap_or(self.selected)
             .min(visible.len().saturating_sub(1));
+        self.clamp_link();
     }
 
     /// Rows currently shown: depth-first, children of folded nodes hidden.
@@ -319,6 +320,15 @@ impl App {
     /// Pop one view; nothing on the main view.
     pub fn back(&mut self) {
         self.stack.pop();
+        self.clamp_link();
+    }
+
+    /// Keep the top detail's link inside `detail_links()` after the data changed.
+    fn clamp_link(&mut self) {
+        let max = self.detail_links().len().saturating_sub(1);
+        if let Some(View::Detail(d)) = self.stack.last_mut() {
+            d.link = d.link.min(max);
+        }
     }
 
     fn top_detail(&self) -> Option<&Detail> {
@@ -1067,5 +1077,44 @@ mod tests {
         press(&mut app, KeyCode::PageUp);
         press(&mut app, KeyCode::PageUp);
         assert!(matches!(&app.stack[0], View::Detail(d) if d.scroll == 0));
+    }
+
+    #[test]
+    fn jk_move_link_clamped() {
+        let mut app = in_detail("p"); // blocks nothing, waits on nothing
+        press(&mut app, KeyCode::Char('j'));
+        assert!(matches!(&app.stack[0], View::Detail(d) if d.link == 0));
+        // "r" waits on nothing and blocks "o"; add a second dependent
+        let (mut todos, a) = sample();
+        let mut x = todo("x", None, 9, Status::Pending, "Extra");
+        x.blocked_by = vec!["r".into()];
+        todos.push(x);
+        app.set_snapshot(todos, a);
+        app.stack.clear();
+        app.open_detail("r".into());
+        assert_eq!(app.detail_links().len(), 2);
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Down);
+        assert!(matches!(&app.stack[0], View::Detail(d) if d.link == 1));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Up);
+        assert!(matches!(&app.stack[0], View::Detail(d) if d.link == 0));
+    }
+
+    #[test]
+    fn shrinking_links_clamps_selection() {
+        let mut app = in_detail("r");
+        let (mut todos, a) = sample();
+        let mut x = todo("x", None, 9, Status::Pending, "Extra");
+        x.blocked_by = vec!["r".into()];
+        todos.push(x);
+        app.set_snapshot(todos, a.clone());
+        press(&mut app, KeyCode::Char('j'));
+        assert!(matches!(&app.stack[0], View::Detail(d) if d.link == 1));
+        let (t, _) = sample();
+        app.set_snapshot(t, a);
+        assert!(matches!(&app.stack[0], View::Detail(d) if d.link == 0));
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert_eq!(shown_id(&app), "o");
     }
 }

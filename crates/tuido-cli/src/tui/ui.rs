@@ -95,11 +95,19 @@ pub fn render(frame: &mut Frame, app: &App) {
         .collect();
     frame.render_widget(Paragraph::new(lines), activity);
 
+    let foot = footer_line(app, KEYS);
+    frame.render_widget(Paragraph::new(foot), footer);
+}
+
+/// The footer every view shares: the open prompt, the delete confirmation, the
+/// last error or the pending-restart notice; otherwise `hint`.
+pub fn footer_line<'a>(app: &App, hint: &'a str) -> Line<'a> {
+    let dim = Style::new().fg(Color::DarkGray);
     // Derived from state, not kept in `message`, which every key clears.
     let pending = app
         .restart_pending
         .then(|| Span::styled(RESTART_PENDING, Style::new().fg(Color::Magenta)));
-    let foot = match (&app.mode, &app.message) {
+    match (&app.mode, &app.message) {
         (Mode::Input { purpose, buffer }, _) => {
             let verb = match purpose {
                 InputPurpose::Add { .. } => "add",
@@ -132,9 +140,8 @@ pub fn render(frame: &mut Frame, app: &App) {
             Line::from(spans)
         }
         _ if pending.is_some() => Line::from(pending.into_iter().collect::<Vec<_>>()),
-        (Mode::Normal, None) => Line::from(Span::styled(KEYS, dim)),
-    };
-    frame.render_widget(Paragraph::new(foot), footer);
+        (Mode::Normal, None) => Line::from(Span::styled(hint, dim)),
+    }
 }
 
 fn live_dot(app: &App) -> (&'static str, Color) {
@@ -232,35 +239,7 @@ fn render_detail(frame: &mut Frame, app: &App, d: &Detail) {
         Some(b) => format!("read-only · {} @ {b}", d.key.display_name()),
         None => format!("read-only · {}", d.key.display_name()),
     });
-    let pending = app
-        .restart_pending
-        .then(|| Span::styled(RESTART_PENDING, Style::new().fg(Color::Magenta)));
-    let foot = match (&app.mode, &app.message) {
-        (Mode::Input { purpose, buffer }, _) => {
-            let verb = match purpose {
-                InputPurpose::Add { .. } => "add",
-                InputPurpose::Rename { .. } => "edit",
-                InputPurpose::AddBlocker { .. } => "blocker",
-                InputPurpose::EditUrl { .. } => "url",
-            };
-            Line::from(vec![
-                Span::styled(format!("{verb}: "), Style::new().fg(Color::Yellow)),
-                Span::raw(format!("{buffer}▏  (⏎ save, esc cancel)")),
-            ])
-        }
-        (Mode::ConfirmDelete { title, .. }, _) => Line::from(Span::styled(
-            format!("delete \"{title}\" and its children? y/n"),
-            Style::new().fg(Color::Red),
-        )),
-        (Mode::Normal, Some(msg)) => {
-            Line::from(Span::styled(msg.clone(), Style::new().fg(Color::Red)))
-        }
-        _ if pending.is_some() => Line::from(pending.into_iter().collect::<Vec<_>>()),
-        (Mode::Normal, None) => Line::from(Span::styled(
-            read_only.unwrap_or_else(|| DETAIL_KEYS.to_string()),
-            dim,
-        )),
-    };
+    let foot = footer_line(app, read_only.as_deref().unwrap_or(DETAIL_KEYS));
     frame.render_widget(Paragraph::new(foot), footer);
 }
 
