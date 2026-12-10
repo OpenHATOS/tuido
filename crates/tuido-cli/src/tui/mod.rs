@@ -9,6 +9,7 @@ pub mod notes;
 pub mod ui;
 
 use std::ffi::OsString;
+use std::ops::ControlFlow;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -586,40 +587,34 @@ impl InputGate {
     }
 }
 
-/// What one poll of the terminal produced.
-enum Polled {
-    Nothing,
-    Msg(Msg),
-    Closed,
-}
-
 /// Forward terminal key presses and resizes. Ends when the UI is gone.
 /// While the gate is paused (an editor owns the terminal) it reads nothing.
 fn spawn_input(tx: UnboundedSender<Msg>, gate: Arc<InputGate>) {
     std::thread::spawn(move || {
         loop {
+            // Break: the terminal is gone. Continue(None): nothing to forward.
             let polled = gate.read(|| match event::poll(INPUT_POLL) {
                 Ok(true) => match event::read() {
                     Ok(TermEvent::Key(k)) if k.kind == KeyEventKind::Press => {
-                        Polled::Msg(Msg::Key(k))
+                        ControlFlow::Continue(Some(Msg::Key(k)))
                     }
-                    Ok(TermEvent::Mouse(m)) => Polled::Msg(Msg::Mouse(m)),
-                    Ok(TermEvent::Resize(..)) => Polled::Msg(Msg::Redraw),
-                    Ok(_) => Polled::Nothing,
-                    Err(_) => Polled::Closed,
+                    Ok(TermEvent::Mouse(m)) => ControlFlow::Continue(Some(Msg::Mouse(m))),
+                    Ok(TermEvent::Resize(..)) => ControlFlow::Continue(Some(Msg::Redraw)),
+                    Ok(_) => ControlFlow::Continue(None),
+                    Err(_) => ControlFlow::Break(()),
                 },
-                Ok(false) => Polled::Nothing,
-                Err(_) => Polled::Closed,
+                Ok(false) => ControlFlow::Continue(None),
+                Err(_) => ControlFlow::Break(()),
             });
             match polled {
                 None => std::thread::sleep(INPUT_POLL),
-                Some(Polled::Nothing) => {}
-                Some(Polled::Msg(msg)) => {
+                Some(ControlFlow::Continue(None)) => {}
+                Some(ControlFlow::Continue(Some(msg))) => {
                     if tx.send(msg).is_err() {
                         return;
                     }
                 }
-                Some(Polled::Closed) => return,
+                Some(ControlFlow::Break(())) => return,
             }
         }
     });
