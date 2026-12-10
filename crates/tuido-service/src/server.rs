@@ -1538,14 +1538,13 @@ mod tests {
         use tuido_core::protocol::ErrorCode;
         let (_t, state) = state();
         let a = added_id(handle(&state, env(add("first", None), None)));
-        let b = added_id(handle(&state, env(add("second", None), None)));
+        added_id(handle(&state, env(add("second", None), None)));
         // Craft a string that is a's prefix and b's suffix is not possible
         // with real ids; the shared rule is unit-tested in tuido-core. Here:
         // two prefix hits are refused.
         let e = err_of(handle(&state, env(upd(&a[..5]), None)));
         assert_eq!(e.code, ErrorCode::Invalid);
         assert!(e.message.contains("ambiguous id"), "{}", e.message);
-        let _ = b;
     }
 
     #[tokio::test]

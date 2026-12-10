@@ -217,6 +217,58 @@ pub struct IdeaBatch {
     pub todos: Vec<BatchTodo>,
 }
 
+/// Fewest characters a suffix or prefix id may have.
+pub const MIN_ID_MATCH: usize = 4;
+
+/// How `given` matched a set of todo ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdMatch {
+    Found(String),
+    NoMatch,
+    /// More than one todo matches; the count.
+    Ambiguous(usize),
+}
+
+/// Match `given` against `ids`: exact; else (at least [`MIN_ID_MATCH`]
+/// characters after trimming) the one id that ends or starts with it. Two
+/// different todos matching, by suffix or by prefix, is ambiguous.
+pub fn match_id<'a>(ids: impl IntoIterator<Item = &'a str>, given: &str) -> IdMatch {
+    let given = given.trim();
+    let mut hits: Vec<&str> = Vec::new();
+    for id in ids {
+        if id == given {
+            return IdMatch::Found(id.to_string());
+        }
+        if given.chars().count() >= MIN_ID_MATCH && (id.ends_with(given) || id.starts_with(given)) {
+            hits.push(id);
+        }
+    }
+    match hits.len() {
+        0 => IdMatch::NoMatch,
+        1 => IdMatch::Found(hits[0].to_string()),
+        n => IdMatch::Ambiguous(n),
+    }
+}
+
+#[cfg(test)]
+mod match_id_tests {
+    use super::*;
+
+    #[test]
+    fn rules() {
+        let ids = ["0001-aaaa1111", "0001-bbbb2222"];
+        let m = |g: &str| match_id(ids.iter().copied(), g);
+        assert_eq!(m(" 0001-aaaa1111 "), IdMatch::Found(ids[0].into()));
+        assert_eq!(m("2222"), IdMatch::Found(ids[1].into()));
+        assert_eq!(m("0001-b"), IdMatch::Found(ids[1].into()));
+        assert_eq!(m("0001"), IdMatch::Ambiguous(2));
+        assert_eq!(m("222"), IdMatch::NoMatch, "too short");
+        // Suffix of one, prefix of another: different todos.
+        let ids = ["abcd-xxxx", "zzzz-abcd"];
+        assert_eq!(match_id(ids.iter().copied(), "abcd"), IdMatch::Ambiguous(2));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,57 +383,5 @@ mod tests {
         let t: Todo = serde_json::from_str(OLD_TODO_JSON).unwrap();
         assert!(t.url.is_none() && t.description.is_none());
         assert!(t.blocked_by.is_empty() && t.waiting_on.is_empty());
-    }
-}
-
-/// Fewest characters a suffix or prefix id may have.
-pub const MIN_ID_MATCH: usize = 4;
-
-/// How `given` matched a set of todo ids.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IdMatch {
-    Found(String),
-    NoMatch,
-    /// More than one todo matches; the count.
-    Ambiguous(usize),
-}
-
-/// Match `given` against `ids`: exact; else (at least [`MIN_ID_MATCH`]
-/// characters after trimming) the one id that ends or starts with it. Two
-/// different todos matching, by suffix or by prefix, is ambiguous.
-pub fn match_id<'a>(ids: impl IntoIterator<Item = &'a str>, given: &str) -> IdMatch {
-    let given = given.trim();
-    let mut hits: Vec<&str> = Vec::new();
-    for id in ids {
-        if id == given {
-            return IdMatch::Found(id.to_string());
-        }
-        if given.chars().count() >= MIN_ID_MATCH && (id.ends_with(given) || id.starts_with(given)) {
-            hits.push(id);
-        }
-    }
-    match hits.len() {
-        0 => IdMatch::NoMatch,
-        1 => IdMatch::Found(hits[0].to_string()),
-        n => IdMatch::Ambiguous(n),
-    }
-}
-
-#[cfg(test)]
-mod match_id_tests {
-    use super::*;
-
-    #[test]
-    fn rules() {
-        let ids = ["0001-aaaa1111", "0001-bbbb2222"];
-        let m = |g: &str| match_id(ids.iter().copied(), g);
-        assert_eq!(m(" 0001-aaaa1111 "), IdMatch::Found(ids[0].into()));
-        assert_eq!(m("2222"), IdMatch::Found(ids[1].into()));
-        assert_eq!(m("0001-b"), IdMatch::Found(ids[1].into()));
-        assert_eq!(m("0001"), IdMatch::Ambiguous(2));
-        assert_eq!(m("222"), IdMatch::NoMatch, "too short");
-        // Suffix of one, prefix of another: different todos.
-        let ids = ["abcd-xxxx", "zzzz-abcd"];
-        assert_eq!(match_id(ids.iter().copied(), "abcd"), IdMatch::Ambiguous(2));
     }
 }

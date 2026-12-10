@@ -34,7 +34,8 @@ position) picks another branch of the same repository.
 | `tuido resources log` | resource activity, newest first: `<age>  <summary>` |
 
 `<id>` accepts a full id, the 8-character short id that `ls` prints (the id's
-last 8 characters), or any unique prefix or suffix of an id. Changes from the
+last 8 characters), or any unique prefix or suffix of an id; a prefix or suffix needs at least
+4 characters (shorter is `not found`; one that fits two todos is `ambiguous id`). Changes from the
 CLI and TUI are attributed to `user`.
 
 Errors print `tuido: <message>` to stderr and exit 1. The message is the

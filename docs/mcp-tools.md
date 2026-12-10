@@ -52,7 +52,8 @@ Statuses shown are effective: `pending`, `in_progress`, `done`, or `blocked`
 
 Every todo id argument (`id`, `parent_id`, `blocks`, `blocker_id`) accepts the
 8-character short id `tuido ls` prints, or any unique prefix or suffix of an
-id; an ambiguous one is refused with `ambiguous id`.
+id. A prefix or suffix needs at least 4 characters (`tuido_core::model::match_id`);
+an ambiguous one is refused with `ambiguous id`.
 
 ## Claims and notices
 
