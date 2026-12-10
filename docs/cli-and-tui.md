@@ -41,7 +41,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
  ▸ [ ] Write docs ↗ (2)
  ─────────────────────────────────────────────────────────
  14:02 claude-code:3f2a9c1e  status → done: "Add users table migration"
- q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold
+ q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold  v detail
 ```
 
 - Header: repository (last two path parts) and branch; `● live` while
@@ -68,7 +68,27 @@ Errors print `tuido: <message>` to stderr and exit 1.
 | `A` | add a child of the selected todo |
 | `e` | edit title |
 | `d` then `y` | delete (any other key cancels) |
-| `q` / `Esc` / `Ctrl-C` | quit (`Esc` cancels input first) |
+| `v` | open the detail view of the selected todo |
+| `q` / `Ctrl-C` | quit (`q` only from the main view; `Esc` no longer quits, it cancels input or goes back one view) |
+
+### Detail view
+
+`v` opens a full-screen view of one todo: `← back` and the live dot on the
+first row, then the title, `status:`, `url:`, and the `waits on:` and
+`blocks:` links (one `  [ ] title` line each). Below a rule, a scrolled part
+shows `note:` and the description, wrapped.
+
+| Key | Action |
+|---|---|
+| `Esc` | back one view (`q` does nothing here) |
+| `↑`/`↓`, `k`/`j` | move between links |
+| `⏎` | open the selected link's detail (stacks; `Esc` pops one) |
+| `PgDn`/`PgUp` | scroll the note and description by 10 lines |
+| `space`, `e`, `u`, `E`, `o` | act on the shown todo, as in the list |
+
+If the shown todo is deleted, the view says `deleted — esc to go back` and
+only `Esc` works. A read-only detail (another branch's todo) refuses the
+five edit keys with `read-only: open that branch with tuido -b <branch>`.
 
 The pane is mostly for watching: edits go to the service like anyone else's,
 and the view updates from the resulting event.

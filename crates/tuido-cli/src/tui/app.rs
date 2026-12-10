@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use tuido_core::model::{Activity, ListKey, Status, Todo};
+use tuido_core::model::{Activity, ListKey, Status, Todo, dependents};
 use tuido_core::tree::{TodoNode, build_tree, flatten};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +83,49 @@ pub enum Action {
     Restart,
 }
 
+/// PgUp/PgDn step in the detail view.
+pub const PAGE: u16 = 10;
+
+/// A todo's full-screen detail.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Detail {
+    pub key: ListKey,
+    pub id: String,
+    /// Some: a read-only snapshot of another list's todos (Task 4). None: this list, live.
+    pub other: Option<Vec<Todo>>,
+    pub scroll: u16,
+    /// Index into `App::detail_links()`.
+    pub link: usize,
+}
+
+/// A view pushed over the main list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum View {
+    Detail(Detail),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    WaitsOn,
+    Blocks,
+}
+
+/// A todo linked from the detail view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    pub id: String,
+    pub title: String,
+    pub status: Status,
+    pub kind: LinkKind,
+}
+
 pub struct App {
+    /// This pane's list.
+    pub key: ListKey,
+    /// Flat copy of the last snapshot.
+    pub todos: Vec<Todo>,
+    /// Views over the main one; empty = main view.
+    pub stack: Vec<View>,
     /// `repo @ branch`, shown in the header.
     pub title: String,
     pub connection: Connection,
@@ -122,6 +164,9 @@ impl App {
             None => key.display_name(),
         };
         App {
+            key: key.clone(),
+            todos: Vec::new(),
+            stack: Vec::new(),
             title,
             connection: Connection::Offline,
             roots: Vec::new(),
@@ -183,6 +228,7 @@ impl App {
             None => self.select_pending.take_if(|id| ids.contains(id)),
         };
         self.folded.retain(|id| ids.contains(id));
+        self.todos = todos.clone();
         self.titles = todos
             .iter()
             .map(|t| (t.id.clone(), t.title.clone()))
@@ -259,11 +305,79 @@ impl App {
         }
     }
 
+    /// Push the detail view of a todo in this list.
+    pub fn open_detail(&mut self, id: String) {
+        self.stack.push(View::Detail(Detail {
+            key: self.key.clone(),
+            id,
+            other: None,
+            scroll: 0,
+            link: 0,
+        }));
+    }
+
+    /// Pop one view; nothing on the main view.
+    pub fn back(&mut self) {
+        self.stack.pop();
+    }
+
+    fn top_detail(&self) -> Option<&Detail> {
+        match self.stack.last() {
+            Some(View::Detail(d)) => Some(d),
+            None => None,
+        }
+    }
+
+    /// The todos the top detail view reads from.
+    fn detail_todos(&self) -> &[Todo] {
+        match self.top_detail() {
+            Some(Detail { other: Some(t), .. }) => t,
+            _ => &self.todos,
+        }
+    }
+
+    /// The top detail view's todo; None when it was deleted (or no detail).
+    pub fn shown_todo(&self) -> Option<&Todo> {
+        let d = self.top_detail()?;
+        self.detail_todos().iter().find(|t| t.id == d.id)
+    }
+
+    /// What the shown todo waits on (all, in order), then what waits on it.
+    pub fn detail_links(&self) -> Vec<Link> {
+        let Some(t) = self.shown_todo() else {
+            return Vec::new();
+        };
+        let todos = self.detail_todos();
+        let link = |o: &Todo, kind| Link {
+            id: o.id.clone(),
+            title: o.title.clone(),
+            status: o.effective_status(),
+            kind,
+        };
+        let waits = t
+            .blocked_by
+            .iter()
+            .filter_map(|b| todos.iter().find(|o| &o.id == b))
+            .map(|o| link(o, LinkKind::WaitsOn));
+        let blocks = dependents(todos, &t.id)
+            .into_iter()
+            .map(|o| link(o, LinkKind::Blocks));
+        waits.chain(blocks).collect()
+    }
+
     fn normal_key(&mut self, code: KeyCode) -> Option<Action> {
+        if self.top_detail().is_some() {
+            return self.detail_key(code);
+        }
         let len = self.visible().len();
         let sel = self.selected_node().map(|n| n.todo.clone());
         match code {
-            KeyCode::Char('q') | KeyCode::Esc => return Some(Action::Quit),
+            KeyCode::Char('q') => return Some(Action::Quit),
+            KeyCode::Char('v') => {
+                if let Some(t) = sel {
+                    self.open_detail(t.id);
+                }
+            }
             KeyCode::Char('j') | KeyCode::Down => {
                 self.selected = (self.selected + 1).min(len.saturating_sub(1))
             }
@@ -275,11 +389,15 @@ impl App {
                     self.folded.insert(t.id);
                 }
             }
-            KeyCode::Char(' ') => {
-                return sel.map(|t| Action::SetStatus {
-                    id: t.id,
-                    status: next_status(t.status),
-                });
+            KeyCode::Char(c @ (' ' | 'u' | 'o' | 'E' | 'e')) => {
+                return match sel {
+                    Some(t) => self.todo_key(t, KeyCode::Char(c)),
+                    None if c == 'o' => {
+                        self.message = Some("no url on this todo".into());
+                        None
+                    }
+                    None => None,
+                };
             }
             KeyCode::Char('b') => {
                 if let Some(t) = sel {
@@ -291,24 +409,6 @@ impl App {
                         buffer: String::new(),
                     };
                 }
-            }
-            KeyCode::Char('u') => {
-                if let Some(t) = sel {
-                    self.mode = Mode::Input {
-                        purpose: InputPurpose::EditUrl { id: t.id },
-                        buffer: t.url.unwrap_or_default(),
-                    };
-                }
-            }
-            KeyCode::Char('o') => match sel.and_then(|t| t.url) {
-                Some(url) => return Some(Action::OpenUrl { url }),
-                None => self.message = Some("no url on this todo".into()),
-            },
-            KeyCode::Char('E') => {
-                return sel.map(|t| Action::EditDescription {
-                    id: t.id,
-                    current: t.description.unwrap_or_default(),
-                });
             }
             KeyCode::Char('a') => {
                 let parent_id = sel.and_then(|t| t.parent_id);
@@ -324,20 +424,90 @@ impl App {
                     buffer: String::new(),
                 };
             }
-            KeyCode::Char('e') => {
-                if let Some(t) = sel {
-                    self.mode = Mode::Input {
-                        purpose: InputPurpose::Rename { id: t.id },
-                        buffer: t.title,
-                    };
-                }
-            }
             KeyCode::Char('d') => {
                 if let Some(t) = sel {
                     self.mode = Mode::ConfirmDelete {
                         id: t.id,
                         title: t.title,
                     };
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// `space`, `e`, `u`, `E` and `o` on a todo, from the list or the detail view.
+    fn todo_key(&mut self, t: Todo, code: KeyCode) -> Option<Action> {
+        match code {
+            KeyCode::Char(' ') => {
+                return Some(Action::SetStatus {
+                    id: t.id,
+                    status: next_status(t.status),
+                });
+            }
+            KeyCode::Char('u') => {
+                self.mode = Mode::Input {
+                    purpose: InputPurpose::EditUrl { id: t.id },
+                    buffer: t.url.unwrap_or_default(),
+                };
+            }
+            KeyCode::Char('o') => match t.url {
+                Some(url) => return Some(Action::OpenUrl { url }),
+                None => self.message = Some("no url on this todo".into()),
+            },
+            KeyCode::Char('E') => {
+                return Some(Action::EditDescription {
+                    id: t.id,
+                    current: t.description.unwrap_or_default(),
+                });
+            }
+            KeyCode::Char('e') => {
+                self.mode = Mode::Input {
+                    purpose: InputPurpose::Rename { id: t.id },
+                    buffer: t.title,
+                };
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn detail_key(&mut self, code: KeyCode) -> Option<Action> {
+        if code == KeyCode::Esc {
+            self.back();
+            return None;
+        }
+        let shown = self.shown_todo().cloned()?;
+        let links = self.detail_links();
+        let Some(View::Detail(d)) = self.stack.last_mut() else {
+            return None;
+        };
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                d.link = (d.link + 1).min(links.len().saturating_sub(1));
+            }
+            KeyCode::Char('k') | KeyCode::Up => d.link = d.link.saturating_sub(1),
+            KeyCode::PageDown => d.scroll = d.scroll.saturating_add(PAGE),
+            KeyCode::PageUp => d.scroll = d.scroll.saturating_sub(PAGE),
+            KeyCode::Enter => {
+                if let Some(l) = links.get(d.link) {
+                    let next = Detail {
+                        key: d.key.clone(),
+                        id: l.id.clone(),
+                        other: d.other.clone(),
+                        scroll: 0,
+                        link: 0,
+                    };
+                    self.stack.push(View::Detail(next));
+                }
+            }
+            KeyCode::Char(' ' | 'e' | 'u' | 'E' | 'o') => {
+                if d.other.is_some() {
+                    self.message =
+                        Some("read-only: open that branch with tuido -b <branch>".into());
+                } else {
+                    return self.todo_key(shown, code);
                 }
             }
             _ => {}
@@ -571,7 +741,7 @@ mod tests {
     fn quit_keys() {
         let mut app = loaded();
         assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Action::Quit));
-        assert_eq!(press(&mut app, KeyCode::Esc), Some(Action::Quit));
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
         assert_eq!(
             app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(Action::Quit)
@@ -764,5 +934,138 @@ mod tests {
         assert_eq!(app.restart_requested(), None);
         press(&mut app, KeyCode::Backspace); // buffer empty, still pending
         assert_eq!(app.restart_requested(), None);
+    }
+
+    fn in_detail(id: &str) -> App {
+        let mut app = loaded();
+        app.open_detail(id.into());
+        app
+    }
+
+    fn shown_id(app: &App) -> String {
+        app.shown_todo().unwrap().id.clone()
+    }
+
+    #[test]
+    fn v_opens_detail_and_esc_returns() {
+        let mut app = loaded();
+        assert!(press(&mut app, KeyCode::Char('v')).is_none());
+        assert_eq!(app.stack.len(), 1);
+        assert_eq!(shown_id(&app), "p");
+        assert!(press(&mut app, KeyCode::Esc).is_none());
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn esc_does_not_quit_main_view() {
+        let mut app = loaded();
+        assert_eq!(press(&mut app, KeyCode::Esc), None);
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn q_does_not_quit_from_detail() {
+        let mut app = in_detail("p");
+        assert_eq!(press(&mut app, KeyCode::Char('q')), None);
+        assert_eq!(app.stack.len(), 1);
+    }
+
+    #[test]
+    fn detail_links_waits_on_then_blocks() {
+        let app = in_detail("o");
+        let links = app.detail_links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].id, "r");
+        assert_eq!(links[0].kind, LinkKind::WaitsOn);
+        assert_eq!(links[0].title, "Rate limiting");
+        let app = in_detail("r");
+        let links = app.detail_links();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].id, "o");
+        assert_eq!(links[0].kind, LinkKind::Blocks);
+    }
+
+    #[test]
+    fn enter_on_link_pushes_and_esc_pops_one() {
+        let mut app = in_detail("o");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(shown_id(&app), "r");
+        assert_eq!(app.stack.len(), 2);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(shown_id(&app), "o");
+    }
+
+    #[test]
+    fn detail_keys_act_on_shown_todo() {
+        let mut app = in_detail("d");
+        assert_eq!(
+            press(&mut app, KeyCode::Char(' ')),
+            Some(Action::SetStatus {
+                id: "d".into(),
+                status: Status::InProgress
+            })
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('o')),
+            Some(Action::OpenUrl {
+                url: "https://github.com/o/r/issues/7".into()
+            })
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('E')),
+            Some(Action::EditDescription {
+                id: "d".into(),
+                current: "Cover the CLI.".into()
+            })
+        );
+        // a prompt opened here leaves the detail on top afterwards
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(&app.mode, Mode::Input { buffer, .. } if buffer == "Write docs"));
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.stack.len(), 1);
+    }
+
+    #[test]
+    fn read_only_detail_refuses_edits() {
+        let mut app = loaded();
+        let (t, _) = sample();
+        app.stack.push(View::Detail(Detail {
+            key: key(),
+            id: "d".into(),
+            other: Some(t),
+            scroll: 0,
+            link: 0,
+        }));
+        for c in [' ', 'e', 'u', 'E', 'o'] {
+            app.message = None;
+            assert_eq!(press(&mut app, KeyCode::Char(c)), None);
+            assert_eq!(app.mode, Mode::Normal);
+            assert_eq!(
+                app.message.as_deref(),
+                Some("read-only: open that branch with tuido -b <branch>")
+            );
+        }
+    }
+
+    #[test]
+    fn detail_marks_deleted_todo() {
+        let mut app = in_detail("d");
+        let (mut t, a) = sample();
+        t.retain(|x| x.id != "d");
+        app.set_snapshot(t, a);
+        assert!(app.shown_todo().is_none());
+        assert_eq!(press(&mut app, KeyCode::Char(' ')), None);
+        press(&mut app, KeyCode::Esc);
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn pgdn_scrolls_and_pgup_saturates() {
+        let mut app = in_detail("d");
+        press(&mut app, KeyCode::PageDown);
+        assert!(matches!(&app.stack[0], View::Detail(d) if d.scroll == PAGE));
+        press(&mut app, KeyCode::PageUp);
+        press(&mut app, KeyCode::PageUp);
+        assert!(matches!(&app.stack[0], View::Detail(d) if d.scroll == 0));
     }
 }

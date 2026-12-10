@@ -7,22 +7,27 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use tuido_core::model::Status;
 use tuido_core::tree::TodoNode;
 
-use super::app::{App, Connection, InputPurpose, Mode};
-use crate::commands::status_glyph;
+use super::app::{App, Connection, Detail, InputPurpose, LinkKind, Mode, View};
+use crate::commands::{status_glyph, status_name};
 
 /// Most important first: narrow panes truncate from the right.
 const KEYS: &str =
-    "q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold";
+    "q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold  v detail";
+const DETAIL_KEYS: &str =
+    "esc back  ↑/↓ link  ⏎ open  space status  e edit  u url  E describe  o open url";
 const ACTIVITY_ROWS: usize = 3;
 
 /// Footer notice while a restart waits for the open prompt.
 pub const RESTART_PENDING: &str = "new version installed — restarting after this edit";
 
 pub fn render(frame: &mut Frame, app: &App) {
+    if let Some(View::Detail(d)) = app.stack.last() {
+        return render_detail(frame, app, d);
+    }
     let activity_rows = app.activity.len().min(ACTIVITY_ROWS) as u16;
     let [header, sep1, body, sep2, activity, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -34,10 +39,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     ])
     .areas(frame.area());
 
-    let (dot, color) = match app.connection {
-        Connection::Live => ("● live", Color::Green),
-        Connection::Offline => ("○ offline", Color::DarkGray),
-    };
+    let (dot, color) = live_dot(app);
     let [left, right] = Layout::horizontal([
         Constraint::Min(1),
         Constraint::Length(dot.chars().count() as u16 + 1),
@@ -131,6 +133,133 @@ pub fn render(frame: &mut Frame, app: &App) {
         }
         _ if pending.is_some() => Line::from(pending.into_iter().collect::<Vec<_>>()),
         (Mode::Normal, None) => Line::from(Span::styled(KEYS, dim)),
+    };
+    frame.render_widget(Paragraph::new(foot), footer);
+}
+
+fn live_dot(app: &App) -> (&'static str, Color) {
+    match app.connection {
+        Connection::Live => ("● live", Color::Green),
+        Connection::Offline => ("○ offline", Color::DarkGray),
+    }
+}
+
+fn render_detail(frame: &mut Frame, app: &App, d: &Detail) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    let (dot, color) = live_dot(app);
+    let [left, right] = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length(dot.chars().count() as u16 + 1),
+    ])
+    .areas(header);
+    frame.render_widget(Paragraph::new("← back"), left);
+    frame.render_widget(
+        Paragraph::new(Span::styled(dot, Style::new().fg(color))).right_aligned(),
+        right,
+    );
+
+    match app.shown_todo() {
+        None => frame.render_widget(Paragraph::new("deleted — esc to go back"), body),
+        Some(t) => {
+            let links = app.detail_links();
+            let mut top = vec![
+                Line::from(Span::styled(
+                    t.title.clone(),
+                    Style::new().add_modifier(Modifier::BOLD),
+                )),
+                Line::from(format!("status: {}", status_name(t.effective_status()))),
+            ];
+            if let Some(url) = &t.url {
+                top.push(Line::from(format!("url: {url}")));
+            }
+            for (kind, label) in [
+                (LinkKind::WaitsOn, "waits on:"),
+                (LinkKind::Blocks, "blocks:"),
+            ] {
+                if !links.iter().any(|l| l.kind == kind) {
+                    continue;
+                }
+                top.push(Line::from(label));
+                for (i, l) in links.iter().enumerate().filter(|(_, l)| l.kind == kind) {
+                    let style = if i == d.link {
+                        Style::new().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::new()
+                    };
+                    top.push(Line::from(Span::styled(
+                        format!("  {} {}", status_glyph(l.status), l.title),
+                        style,
+                    )));
+                }
+            }
+            let top_h = (top.len() as u16).min(body.height);
+            let [fixed, rule, scrolled] = Layout::vertical([
+                Constraint::Length(top_h),
+                Constraint::Length(1),
+                Constraint::Min(0),
+            ])
+            .areas(body);
+            frame.render_widget(Paragraph::new(top), fixed);
+            frame.render_widget(
+                Paragraph::new(Span::styled("─".repeat(body.width as usize), dim)),
+                rule,
+            );
+            let mut text = Vec::new();
+            if let Some(note) = &t.note {
+                text.push(Line::from(format!("note: {note}")));
+                text.push(Line::from(""));
+            }
+            for l in t.description.as_deref().unwrap_or("").lines() {
+                text.push(Line::from(l.to_string()));
+            }
+            frame.render_widget(
+                Paragraph::new(text)
+                    .wrap(Wrap { trim: false })
+                    .scroll((d.scroll, 0)),
+                scrolled,
+            );
+        }
+    }
+
+    let read_only = d.other.is_some().then(|| match &d.key.branch {
+        Some(b) => format!("read-only · {} @ {b}", d.key.display_name()),
+        None => format!("read-only · {}", d.key.display_name()),
+    });
+    let pending = app
+        .restart_pending
+        .then(|| Span::styled(RESTART_PENDING, Style::new().fg(Color::Magenta)));
+    let foot = match (&app.mode, &app.message) {
+        (Mode::Input { purpose, buffer }, _) => {
+            let verb = match purpose {
+                InputPurpose::Add { .. } => "add",
+                InputPurpose::Rename { .. } => "edit",
+                InputPurpose::AddBlocker { .. } => "blocker",
+                InputPurpose::EditUrl { .. } => "url",
+            };
+            Line::from(vec![
+                Span::styled(format!("{verb}: "), Style::new().fg(Color::Yellow)),
+                Span::raw(format!("{buffer}▏  (⏎ save, esc cancel)")),
+            ])
+        }
+        (Mode::ConfirmDelete { title, .. }, _) => Line::from(Span::styled(
+            format!("delete \"{title}\" and its children? y/n"),
+            Style::new().fg(Color::Red),
+        )),
+        (Mode::Normal, Some(msg)) => {
+            Line::from(Span::styled(msg.clone(), Style::new().fg(Color::Red)))
+        }
+        _ if pending.is_some() => Line::from(pending.into_iter().collect::<Vec<_>>()),
+        (Mode::Normal, None) => Line::from(Span::styled(
+            read_only.unwrap_or_else(|| DETAIL_KEYS.to_string()),
+            dim,
+        )),
     };
     frame.render_widget(Paragraph::new(foot), footer);
 }
@@ -294,5 +423,44 @@ mod tests {
         let s = screen(&app, 120, 12);
         assert!(s.contains("save failed: boom"), "{s}");
         assert!(s.contains("new version installed"), "{s}");
+    }
+
+    #[test]
+    fn detail_view_renders_fields() {
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.open_detail("o".into());
+        let s = screen(&app, 80, 20);
+        for want in [
+            "← back",
+            "OAuth callback",
+            "status: blocked",
+            "waits on:",
+            "[ ] Rate limiting",
+        ] {
+            assert!(s.contains(want), "{want}\n{s}");
+        }
+        assert!(s.contains("esc back"), "{s}");
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.open_detail("d".into());
+        let s = screen(&app, 80, 20);
+        assert!(s.contains("url: https://github.com/o/r/issues/7"), "{s}");
+        assert!(s.contains("Cover the CLI."), "{s}");
+    }
+
+    #[test]
+    fn deleted_detail_says_deleted() {
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t.clone(), a.clone());
+        app.open_detail("d".into());
+        let mut t = t;
+        t.retain(|x| x.id != "d");
+        app.set_snapshot(t, a);
+        let s = screen(&app, 80, 10);
+        assert!(s.contains("deleted — esc to go back"), "{s}");
     }
 }
