@@ -23,7 +23,7 @@ use tuido_core::config::Config;
 use tuido_core::exec::check_exec_format;
 use tuido_core::model::{Activity, ListKey, Todo};
 use tuido_core::paths::Paths;
-use tuido_core::protocol::{Event, Request, Response};
+use tuido_core::protocol::{Event, Request, Response, SearchHit};
 
 use crate::commands::USER;
 use app::{Action, App, Connection};
@@ -39,6 +39,15 @@ enum Msg {
     Error(String),
     /// The service is about to exec a new version.
     Restart,
+    SearchResults {
+        seq: u64,
+        hits: Vec<SearchHit>,
+    },
+    Other {
+        key: ListKey,
+        id: String,
+        todos: Vec<Todo>,
+    },
 }
 
 /// State carried across a self-restart, from the hidden CLI flags.
@@ -87,14 +96,20 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                 // The prompt that held a restart back just closed: send its
                 // edit first (awaited, so it lands before the exec), then go.
                 action if app.take_due_restart() => {
-                    if let Some(action) = action
-                        && let Err(e) = perform(&paths, &config, key.clone(), action).await
-                    {
-                        // Show the error; restart on the next key instead.
-                        app.message = Some(e.to_string());
-                        app.hold_restart();
-                        let _ = app.restart_requested(); // re-arm: now pending
-                        continue;
+                    if let Some(action) = action {
+                        match perform(&paths, &config, key.clone(), action).await {
+                            Ok(Some(msg)) => {
+                                let _ = tx.send(msg);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                // Show the error; restart on the next key instead.
+                                app.message = Some(e.to_string());
+                                app.hold_restart();
+                                let _ = app.restart_requested(); // re-arm: now pending
+                                continue;
+                            }
+                        }
                     }
                     let err = reexec(&exe, &args, &app);
                     terminal = ratatui::init();
@@ -149,8 +164,14 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                     let (paths, config, key, tx) =
                         (paths.clone(), config.clone(), key.clone(), tx.clone());
                     tokio::spawn(async move {
-                        if let Err(e) = perform(&paths, &config, key, action).await {
-                            let _ = tx.send(Msg::Error(e.to_string()));
+                        match perform(&paths, &config, key, action).await {
+                            Ok(Some(msg)) => {
+                                let _ = tx.send(msg);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                let _ = tx.send(Msg::Error(e.to_string()));
+                            }
                         }
                     });
                 }
@@ -160,6 +181,8 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
             Msg::Snapshot(todos, activity) => app.set_snapshot(todos, activity),
             Msg::Connection(c) => app.connection = c,
             Msg::Error(e) => app.message = Some(e),
+            Msg::SearchResults { seq, hits } => app.set_hits(seq, hits),
+            Msg::Other { key, id, todos } => app.show_other(key, id, todos),
             Msg::Restart => {
                 if let Some(Action::Restart) = app.restart_requested() {
                     let err = reexec(&exe, &args, &app);
@@ -335,9 +358,9 @@ async fn perform(
     config: &Config,
     key: ListKey,
     action: Action,
-) -> tuido_core::Result<()> {
+) -> tuido_core::Result<Option<Msg>> {
     let req = match action {
-        Action::Quit => return Ok(()),
+        Action::Quit => return Ok(None),
         Action::Add { parent_id, title } => Request::AddTodo {
             key,
             parent_id,
@@ -390,11 +413,49 @@ async fn perform(
         },
         // Handled in the event loop: they need the terminal or the process.
         Action::OpenUrl { .. } | Action::EditDescription { .. } | Action::Restart => {
-            return Ok(());
+            return Ok(None);
+        }
+        Action::Search {
+            seq,
+            query,
+            all_lists,
+            include_done,
+        } => {
+            let reply = ensure_running(paths, config)
+                .await?
+                .call(
+                    USER,
+                    Request::Search {
+                        key,
+                        query,
+                        all_lists,
+                        include_done,
+                        limit: None,
+                    },
+                )
+                .await?;
+            let Response::SearchResults { hits } = reply else {
+                return Err(tuido_core::Error::Protocol(
+                    "unexpected reply to Search".into(),
+                ));
+            };
+            return Ok(Some(Msg::SearchResults { seq, hits }));
+        }
+        Action::OpenOther { key, id } => {
+            let reply = ensure_running(paths, config)
+                .await?
+                .call(USER, Request::GetList { key: key.clone() })
+                .await?;
+            let Response::List { todos, .. } = reply else {
+                return Err(tuido_core::Error::Protocol(
+                    "unexpected reply to GetList".into(),
+                ));
+            };
+            return Ok(Some(Msg::Other { key, id, todos }));
         }
     };
     ensure_running(paths, config).await?.call(USER, req).await?;
-    Ok(())
+    Ok(None)
 }
 
 /// Open `url` in the desktop's browser, detached; reaped on a thread.

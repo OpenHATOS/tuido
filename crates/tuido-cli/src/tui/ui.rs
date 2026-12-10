@@ -11,12 +11,12 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use tuido_core::model::Status;
 use tuido_core::tree::TodoNode;
 
-use super::app::{App, Connection, Detail, InputPurpose, LinkKind, Mode, View};
+use super::app::{App, Connection, Detail, InputPurpose, LinkKind, Mode, SearchView, View};
 use crate::commands::{status_glyph, status_name};
 
 /// Most important first: narrow panes truncate from the right.
-const KEYS: &str =
-    "q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold  v detail";
+const KEYS: &str = "q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  ⏎ fold";
+const SEARCH_KEYS: &str = "esc back  ⏎ search/open  ↑/↓ hits  tab this list/all  ctrl-d done";
 const DETAIL_KEYS: &str =
     "esc back  ↑/↓ link  ⏎ open  space status  e edit  u url  E describe  o open url";
 const ACTIVITY_ROWS: usize = 3;
@@ -25,8 +25,10 @@ const ACTIVITY_ROWS: usize = 3;
 pub const RESTART_PENDING: &str = "new version installed — restarting after this edit";
 
 pub fn render(frame: &mut Frame, app: &App) {
-    if let Some(View::Detail(d)) = app.stack.last() {
-        return render_detail(frame, app, d);
+    match app.stack.last() {
+        Some(View::Detail(d)) => return render_detail(frame, app, d),
+        Some(View::Search(s)) => return render_search(frame, app, s),
+        None => {}
     }
     let activity_rows = app.activity.len().min(ACTIVITY_ROWS) as u16;
     let [header, sep1, body, sep2, activity, footer] = Layout::vertical([
@@ -40,9 +42,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     .areas(frame.area());
 
     let (dot, color) = live_dot(app);
+    const SEARCH_HINT: &str = "[/ search] ";
     let [left, right] = Layout::horizontal([
         Constraint::Min(1),
-        Constraint::Length(dot.chars().count() as u16 + 1),
+        Constraint::Length((SEARCH_HINT.chars().count() + dot.chars().count()) as u16 + 1),
     ])
     .areas(header);
     frame.render_widget(
@@ -53,7 +56,11 @@ pub fn render(frame: &mut Frame, app: &App) {
         left,
     );
     frame.render_widget(
-        Paragraph::new(Span::styled(dot, Style::new().fg(color))).right_aligned(),
+        Paragraph::new(Line::from(vec![
+            Span::styled(SEARCH_HINT, Style::new().fg(Color::DarkGray)),
+            Span::styled(dot, Style::new().fg(color)),
+        ]))
+        .right_aligned(),
         right,
     );
 
@@ -149,6 +156,78 @@ fn live_dot(app: &App) -> (&'static str, Color) {
         Connection::Live => ("● live", Color::Green),
         Connection::Offline => ("○ offline", Color::DarkGray),
     }
+}
+
+fn render_search(frame: &mut Frame, app: &App, s: &SearchView) {
+    let dim = Style::new().fg(Color::DarkGray);
+    let [header, query, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(frame.area());
+
+    let (dot, color) = live_dot(app);
+    let [left, right] = Layout::horizontal([
+        Constraint::Min(1),
+        Constraint::Length(dot.chars().count() as u16 + 1),
+    ])
+    .areas(header);
+    frame.render_widget(Paragraph::new("← back"), left);
+    frame.render_widget(
+        Paragraph::new(Span::styled(dot, Style::new().fg(color))).right_aligned(),
+        right,
+    );
+
+    let cursor = if s.editing { "▏" } else { "" };
+    let lists = if s.all_lists {
+        "[all lists]"
+    } else {
+        "[this list]"
+    };
+    let done = if s.include_done {
+        "[with done]"
+    } else {
+        "[open only]"
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(format!("/ {}{cursor}  ", s.query)),
+            Span::styled(format!("{lists} {done}"), dim),
+        ])),
+        query,
+    );
+
+    if s.hits.is_empty() {
+        if s.ran.is_some() {
+            frame.render_widget(Paragraph::new(Span::styled("no matches", dim)), body);
+        }
+    } else {
+        let items: Vec<ListItem> = s
+            .hits
+            .iter()
+            .map(|h| {
+                let mut spans = vec![Span::raw(format!("{} {}", status_glyph(h.status), h.title))];
+                if !h.snippet.is_empty() {
+                    spans.push(Span::styled(format!("  {}", h.snippet), dim));
+                }
+                if s.all_lists {
+                    let list = match &h.key.branch {
+                        Some(b) => format!("{} @ {b}", h.key.display_name()),
+                        None => h.key.display_name(),
+                    };
+                    spans.push(Span::styled(format!("  · {list}"), dim));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+        let mut state = ListState::default().with_selected((!s.editing).then_some(s.selected));
+        frame.render_stateful_widget(list, body, &mut state);
+    }
+
+    frame.render_widget(Paragraph::new(footer_line(app, SEARCH_KEYS)), footer);
 }
 
 fn render_detail(frame: &mut Frame, app: &App, d: &Detail) {
@@ -332,9 +411,10 @@ mod tests {
         let (t, a) = sample();
         app.set_snapshot(t, a);
         app.connection = Connection::Live;
-        let s = screen(&app, 64, 14);
+        let s = screen(&app, 90, 14);
         assert!(s.contains("tuido · hatos/tuido @ feat/auth"), "{s}");
-        assert!(s.contains("● live"), "{s}");
+        assert!(s.contains("[/ search] ● live"), "{s}");
+        assert!(s.contains("/ search  v open"), "{s}");
         assert!(s.contains("▾ [~] Implement auth flow"), "{s}");
         assert!(s.contains("    [x] Add users table migration"), "{s}");
         assert!(s.contains("      [ ] Rate limiting"), "{s}");
@@ -441,5 +521,50 @@ mod tests {
         app.set_snapshot(t, a);
         let s = screen(&app, 80, 10);
         assert!(s.contains("deleted — esc to go back"), "{s}");
+    }
+
+    #[test]
+    fn search_view_shows_toggles_and_hits() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        use tuido_core::model::{ListKey, Status};
+        use tuido_core::protocol::SearchHit;
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.on_key(KeyEvent::from(KeyCode::Char('/')));
+        let s = screen(&app, 90, 12);
+        assert!(s.contains("← back"), "{s}");
+        assert!(
+            s.contains("[this list]") && s.contains("[open only]"),
+            "{s}"
+        );
+        assert!(s.contains("/ ▏"), "{s}");
+        for c in "oauth".chars() {
+            app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        app.set_hits(1, Vec::new());
+        let s = screen(&app, 90, 12);
+        assert!(s.contains("no matches"), "{s}");
+        assert!(s.contains("/ oauth") && !s.contains('▏'), "{s}");
+        app.on_key(KeyEvent::from(KeyCode::Tab));
+        let hit = SearchHit {
+            key: ListKey {
+                project: "path:/tmp/tuido".into(),
+                branch: Some("main".into()),
+            },
+            id: "x".into(),
+            title: "Elsewhere".into(),
+            status: Status::Pending,
+            snippet: "the snip".into(),
+        };
+        app.set_hits(2, vec![hit]);
+        let s = screen(&app, 90, 12);
+        assert!(s.contains("[all lists]"), "{s}");
+        assert!(s.contains("[ ] Elsewhere"), "{s}");
+        assert!(s.contains("the snip"), "{s}");
+        assert!(s.contains("· tuido @ main"), "{s}");
+        assert!(s.contains("esc back  ⏎ search/open"), "{s}");
+        assert!(!s.contains("no matches"), "{s}");
     }
 }

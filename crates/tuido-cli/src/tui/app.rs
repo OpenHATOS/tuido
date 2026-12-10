@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tuido_core::model::{Activity, ListKey, Status, Todo, dependents};
+use tuido_core::protocol::SearchHit;
 use tuido_core::tree::{TodoNode, build_tree, flatten};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +82,18 @@ pub enum Action {
     },
     /// Re-exec the TUI: a new version is installed.
     Restart,
+    /// Run a search; `seq` tells the answer from a stale one.
+    Search {
+        seq: u64,
+        query: String,
+        all_lists: bool,
+        include_done: bool,
+    },
+    /// Fetch another list to show one of its todos read-only.
+    OpenOther {
+        key: ListKey,
+        id: String,
+    },
 }
 
 /// PgUp/PgDn step in the detail view.
@@ -98,10 +111,29 @@ pub struct Detail {
     pub link: usize,
 }
 
+/// The search view.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SearchView {
+    pub query: String,
+    /// The query line has focus (true on open).
+    pub editing: bool,
+    /// false: this list.
+    pub all_lists: bool,
+    /// false: open todos only.
+    pub include_done: bool,
+    pub hits: Vec<SearchHit>,
+    pub selected: usize,
+    /// Seq of the newest search sent; older results are dropped.
+    pub seq: u64,
+    /// The query the shown hits answer; None before the first run.
+    pub ran: Option<String>,
+}
+
 /// A view pushed over the main list.
 #[derive(Debug, Clone, PartialEq)]
 pub enum View {
     Detail(Detail),
+    Search(SearchView),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +178,8 @@ pub struct App {
     /// Until the next key, a restart waits (an error the user must see is in
     /// the footer). See `hold_restart`.
     restart_held: bool,
+    /// Last `Action::Search::seq` handed out.
+    search_seq: u64,
 }
 
 /// Space cycles pending → in_progress → done → pending; blocked resumes.
@@ -179,6 +213,7 @@ impl App {
             restart_pending: false,
             select_pending: None,
             restart_held: false,
+            search_seq: 0,
         }
     }
 
@@ -258,6 +293,9 @@ impl App {
         }
         self.message = None;
         self.restart_held = false;
+        if matches!(self.stack.last(), Some(View::Search(_))) && self.mode == Mode::Normal {
+            return self.search_key(key);
+        }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.normal_key(key.code),
             Mode::Input {
@@ -317,6 +355,114 @@ impl App {
         }));
     }
 
+    /// Push a fresh search view with the query focused.
+    pub fn open_search(&mut self) {
+        self.stack.push(View::Search(SearchView {
+            editing: true,
+            ..SearchView::default()
+        }));
+    }
+
+    /// Show search results, unless they answer an older search or the view is gone.
+    pub fn set_hits(&mut self, seq: u64, hits: Vec<SearchHit>) {
+        if let Some(View::Search(s)) = self.stack.last_mut()
+            && s.seq == seq
+        {
+            s.hits = hits;
+            s.selected = 0;
+        }
+    }
+
+    /// Push the read-only detail of a todo from another list's snapshot.
+    pub fn show_other(&mut self, key: ListKey, id: String, todos: Vec<Todo>) {
+        self.stack.push(View::Detail(Detail {
+            key,
+            id,
+            other: Some(todos),
+            scroll: 0,
+            link: 0,
+        }));
+    }
+
+    fn search_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let code = key.code;
+        if code == KeyCode::Esc {
+            self.back();
+            return None;
+        }
+        let own_key = self.key.clone();
+        let Some(View::Search(s)) = self.stack.last_mut() else {
+            return None;
+        };
+        // Tab / Ctrl-D toggle a filter and rerun the last search, if any.
+        let toggled = match code {
+            KeyCode::Tab => {
+                s.all_lists = !s.all_lists;
+                true
+            }
+            KeyCode::Char('d') if ctrl => {
+                s.include_done = !s.include_done;
+                true
+            }
+            _ => false,
+        };
+        if toggled {
+            let query = s.ran.clone()?;
+            return self.next_search(query);
+        }
+        match code {
+            KeyCode::Enter if s.editing => {
+                let query = s.query.trim().to_string();
+                if query.is_empty() {
+                    return None;
+                }
+                s.editing = false;
+                return self.next_search(query);
+            }
+            KeyCode::Enter => {
+                let hit = s.hits.get(s.selected).cloned()?;
+                if hit.key == own_key {
+                    self.open_detail(hit.id);
+                } else {
+                    return Some(Action::OpenOther {
+                        key: hit.key,
+                        id: hit.id,
+                    });
+                }
+            }
+            KeyCode::Down if s.editing => s.editing = false,
+            KeyCode::Down => s.selected = (s.selected + 1).min(s.hits.len().saturating_sub(1)),
+            KeyCode::Up if !s.editing => s.selected = s.selected.saturating_sub(1),
+            KeyCode::Backspace => {
+                s.editing = true;
+                s.query.pop();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                s.editing = true;
+                s.query.push(c);
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// Stamp the top search view with a new seq and the query it runs.
+    fn next_search(&mut self, query: String) -> Option<Action> {
+        let Some(View::Search(s)) = self.stack.last_mut() else {
+            return None;
+        };
+        self.search_seq += 1;
+        s.seq = self.search_seq;
+        s.ran = Some(query.clone());
+        Some(Action::Search {
+            seq: s.seq,
+            query,
+            all_lists: s.all_lists,
+            include_done: s.include_done,
+        })
+    }
+
     /// Pop one view; nothing on the main view.
     pub fn back(&mut self) {
         self.stack.pop();
@@ -334,7 +480,7 @@ impl App {
     fn top_detail(&self) -> Option<&Detail> {
         match self.stack.last() {
             Some(View::Detail(d)) => Some(d),
-            None => None,
+            _ => None,
         }
     }
 
@@ -383,6 +529,7 @@ impl App {
         let sel = self.selected_node().map(|n| n.todo.clone());
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
+            KeyCode::Char('/') => self.open_search(),
             KeyCode::Char('v') => {
                 if let Some(t) = sel {
                     self.open_detail(t.id);
@@ -1116,5 +1263,188 @@ mod tests {
         assert!(matches!(&app.stack[0], View::Detail(d) if d.link == 0));
         assert!(press(&mut app, KeyCode::Enter).is_none());
         assert_eq!(shown_id(&app), "o");
+    }
+
+    // ---- search view ----
+
+    fn hit(key: ListKey, id: &str, title: &str) -> tuido_core::protocol::SearchHit {
+        tuido_core::protocol::SearchHit {
+            key,
+            id: id.into(),
+            title: title.into(),
+            status: Status::Pending,
+            snippet: String::new(),
+        }
+    }
+
+    fn other_key() -> ListKey {
+        ListKey {
+            project: key().project,
+            branch: Some("main".into()),
+        }
+    }
+
+    fn search(app: &App) -> &SearchView {
+        match app.stack.last() {
+            Some(View::Search(s)) => s,
+            other => panic!("not a search view: {other:?}"),
+        }
+    }
+
+    fn ctrl(app: &mut App, c: char) -> Option<Action> {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn run_search(app: &mut App, q: &str) -> Option<Action> {
+        press(app, KeyCode::Char('/'));
+        type_str(app, q);
+        press(app, KeyCode::Enter)
+    }
+
+    fn search_action(seq: u64, all_lists: bool, include_done: bool) -> Option<Action> {
+        Some(Action::Search {
+            seq,
+            query: "oauth".into(),
+            all_lists,
+            include_done,
+        })
+    }
+
+    #[test]
+    fn slash_opens_search_with_query_focused() {
+        let mut app = loaded();
+        assert!(press(&mut app, KeyCode::Char('/')).is_none());
+        let s = search(&app);
+        assert!(s.editing && !s.all_lists && !s.include_done);
+    }
+
+    #[test]
+    fn typing_q_in_query_is_text() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('/'));
+        type_str(&mut app, "qj");
+        assert_eq!(search(&app).query, "qj");
+    }
+
+    #[test]
+    fn enter_runs_search_and_toggles_rerun() {
+        let mut app = loaded();
+        assert_eq!(
+            run_search(&mut app, "oauth"),
+            search_action(1, false, false)
+        );
+        assert!(!search(&app).editing);
+        assert_eq!(press(&mut app, KeyCode::Tab), search_action(2, true, false));
+        assert_eq!(ctrl(&mut app, 'd'), search_action(3, true, true));
+    }
+
+    #[test]
+    fn blank_query_does_nothing() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('/'));
+        type_str(&mut app, "  ");
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(search(&app).editing);
+    }
+
+    #[test]
+    fn toggle_before_first_run_sends_nothing() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('/'));
+        assert!(press(&mut app, KeyCode::Tab).is_none());
+        assert!(search(&app).all_lists);
+    }
+
+    #[test]
+    fn stale_hits_are_ignored() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        press(&mut app, KeyCode::Tab);
+        app.set_hits(1, vec![hit(key(), "d", "Write docs")]);
+        assert!(search(&app).hits.is_empty());
+        app.set_hits(2, vec![hit(key(), "d", "Write docs")]);
+        assert_eq!(search(&app).hits.len(), 1);
+    }
+
+    #[test]
+    fn hits_dropped_when_search_view_is_gone() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        press(&mut app, KeyCode::Esc);
+        app.set_hits(1, vec![hit(key(), "d", "Write docs")]);
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn enter_on_current_list_hit_opens_detail() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        app.set_hits(1, vec![hit(key(), "d", "Write docs")]);
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert_eq!(shown_id(&app), "d");
+        assert!(matches!(app.stack.last(), Some(View::Detail(d)) if d.other.is_none()));
+        press(&mut app, KeyCode::Esc);
+        assert!(matches!(app.stack.last(), Some(View::Search(_))));
+    }
+
+    #[test]
+    fn other_list_hit_opens_read_only() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        app.set_hits(1, vec![hit(other_key(), "x", "Elsewhere")]);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Action::OpenOther {
+                key: other_key(),
+                id: "x".into()
+            })
+        );
+        let todos = vec![todo("x", None, 0, Status::Pending, "Elsewhere")];
+        app.show_other(other_key(), "x".into(), todos);
+        assert!(matches!(app.stack.last(), Some(View::Detail(d)) if d.other.is_some()));
+        assert!(press(&mut app, KeyCode::Char(' ')).is_none());
+        assert!(app.message.as_deref().unwrap().starts_with("read-only"));
+    }
+
+    #[test]
+    fn hits_move_clamped() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        app.set_hits(1, vec![hit(key(), "a", "A"), hit(key(), "b", "B")]);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(search(&app).selected, 0);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(search(&app).selected, 1);
+    }
+
+    #[test]
+    fn down_from_query_focuses_hits() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Down);
+        assert!(!search(&app).editing);
+    }
+
+    #[test]
+    fn typing_after_hits_returns_to_query() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        assert!(press(&mut app, KeyCode::Char('x')).is_none());
+        assert!(search(&app).editing);
+        assert_eq!(search(&app).query, "oauthx");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Backspace);
+        assert!(search(&app).editing);
+        assert_eq!(search(&app).query, "oauth");
+    }
+
+    #[test]
+    fn esc_leaves_search_and_q_does_not_quit_there() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        assert!(press(&mut app, KeyCode::Char('q')).is_none());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.stack.is_empty());
     }
 }

@@ -41,10 +41,10 @@ Errors print `tuido: <message>` to stderr and exit 1.
  ▸ [ ] Write docs ↗ (2)
  ─────────────────────────────────────────────────────────
  14:02 claude-code:3f2a9c1e  status → done: "Add users table migration"
- q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold  v detail
+ q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  ⏎ fold
 ```
 
-- Header: repository (last two path parts) and branch; `● live` while
+- Header: repository (last two path parts) and branch; `[/ search]` and `● live` while
   subscribed to the service, `○ offline` otherwise (it retries every second,
   starting the service if needed).
 - Tree: `[ ]` pending, `[~]` in progress, `[x]` done, `[!]` blocked (waiting
@@ -69,6 +69,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 | `e` | edit title |
 | `d` then `y` | delete (any other key cancels) |
 | `v` | open the detail view of the selected todo |
+| `/` | open the search view |
 | `q` / `Ctrl-C` | quit (`q` only from the main view; `Esc` no longer quits, it cancels input or goes back one view) |
 
 ### Detail view
@@ -89,6 +90,27 @@ shows `note:` and the description, wrapped.
 If the shown todo is deleted, the view says `deleted — esc to go back` and
 only `Esc` works. A read-only detail (another branch's todo) refuses the
 five edit keys with `read-only: open that branch with tuido -b <branch>`.
+
+### Search view
+
+`/` opens a full-screen search. Row 0 is `← back` and the live dot; row 1 is
+the query line, `/ <query>▏` (the cursor shows while it has focus), then
+`[this list]` or `[all lists]` and `[open only]` or `[with done]`. Below, one
+line per hit: status glyph, title, the snippet dimmed and, with all lists on,
+`· <repo> @ <branch>`. `no matches` shows when a search found nothing. The
+footer reads `esc back  ⏎ search/open  ↑/↓ hits  tab this list/all  ctrl-d done`.
+
+| Key | Action |
+|---|---|
+| typing, `Backspace` | edit the query (`q`, `j`, `k` are text); from the hit list they return to the query |
+| `⏎` in the query | run the search (blank does nothing) and move focus to the hits |
+| `↓` in the query | move focus to the hits |
+| `↑`/`↓` on the hits | move, clamped |
+| `⏎` on a hit | open its detail. A hit from another list opens a read-only snapshot of that list |
+| `Tab` / `Ctrl-D` | toggle this list / all lists, open only / with done; reruns the last search |
+| `Esc` | back (`q` does nothing here) |
+
+Results answer the newest search only; older ones are dropped.
 
 The pane is mostly for watching: edits go to the service like anyone else's,
 and the view updates from the resulting event.
