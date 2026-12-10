@@ -566,26 +566,20 @@ pub fn short_id(id: &str) -> &str {
     &id[id.len().saturating_sub(8)..]
 }
 
-/// Match `given` against todo ids: exact, then unique suffix, then unique prefix.
+/// Match `given` against todo ids with the rules the service uses
+/// (`tuido_core::model::match_id`): exact, or a unique suffix or prefix of at
+/// least four characters.
 pub fn resolve_id(todos: &[Todo], given: &str) -> Result<String> {
+    use tuido_core::model::{IdMatch, match_id};
     let given = given.trim();
     if given.is_empty() {
         bail!("an id is required");
     }
-    if let Some(t) = todos.iter().find(|t| t.id == given) {
-        return Ok(t.id.clone());
+    match match_id(todos.iter().map(|t| t.id.as_str()), given) {
+        IdMatch::Found(id) => Ok(id),
+        IdMatch::Ambiguous(n) => bail!("id {given:?} is ambiguous ({n} todos match)"),
+        IdMatch::NoMatch => bail!("no todo matches id {given:?}"),
     }
-    let suffix = |id: &str| id.ends_with(given);
-    let prefix = |id: &str| id.starts_with(given);
-    for matcher in [&suffix as &dyn Fn(&str) -> bool, &prefix] {
-        let hits: Vec<_> = todos.iter().filter(|t| matcher(&t.id)).collect();
-        match hits.len() {
-            0 => continue,
-            1 => return Ok(hits[0].id.clone()),
-            n => bail!("id {given:?} is ambiguous ({n} todos match)"),
-        }
-    }
-    bail!("no todo matches id {given:?}")
 }
 
 pub fn status_glyph(s: Status) -> &'static str {
@@ -951,6 +945,16 @@ mod tests {
                 .to_string()
                 .contains("no todo")
         );
+    }
+
+    #[test]
+    fn three_character_ids_never_match() {
+        // `done`, `rm` and the rest resolve first and stop on the error.
+        let todos = vec![todo("0001-aaaa1111"), todo("0001-bbbb2222")];
+        for given in ["111", "000", "a"] {
+            let e = resolve_id(&todos, given).unwrap_err().to_string();
+            assert!(e.contains("no todo"), "{given}: {e}");
+        }
     }
 
     #[test]
