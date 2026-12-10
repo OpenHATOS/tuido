@@ -41,6 +41,11 @@ version = 1
 [agents]
 # heartbeat_secs = 60
 # timeout_secs = 300      # gone after this long without a heartbeat
+
+[ideas]
+# Command that starts the brainstorming helper agent (needs hc). Split like a
+# shell would; {file} is the draft's path and {batch} the batch id.
+# helper_command = "claude \"/superpowers:brainstorming Brainstorm the ideas in {file} into tuido tasks for this branch. You are a planner: add and update todos, don't start them. Call finish_ideas when the user is happy.\""
 "#;
 
 /// Parsed configuration. Every field has a default; unknown keys are ignored
@@ -56,6 +61,7 @@ pub struct Config {
     pub tui: TuiConfig,
     pub hc: HcConfig,
     pub agents: AgentsConfig,
+    pub ideas: IdeasConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -104,6 +110,109 @@ pub struct HcConfig {
     pub enabled: Option<bool>,
     /// The `hc` binary. Unset means `hc` from PATH.
     pub path: Option<PathBuf>,
+}
+
+/// `[ideas]`: the brainstorming helper agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct IdeasConfig {
+    /// Command line of the helper; unset means [`DEFAULT_HELPER_COMMAND`].
+    pub helper_command: Option<String>,
+}
+
+/// The helper command when `[ideas] helper_command` is unset.
+pub const DEFAULT_HELPER_COMMAND: &str = r#"claude "/superpowers:brainstorming Brainstorm the ideas in {file} into tuido tasks for this branch. You are a planner: add and update todos, don't start them. Call finish_ideas when the user is happy.""#;
+
+impl IdeasConfig {
+    /// The helper's argv: the command split like a shell would (double and
+    /// single quotes, backslash escapes), then `{file}` and `{batch}`
+    /// substituted inside each word, so a path with spaces stays one word.
+    pub fn helper_argv(&self, file: &Path, batch: &str) -> Result<Vec<String>> {
+        let cmd = self
+            .helper_command
+            .as_deref()
+            .unwrap_or(DEFAULT_HELPER_COMMAND);
+        let file = file.to_string_lossy();
+        let words = split_words(cmd)?;
+        if words.is_empty() {
+            return Err(Error::Invalid("ideas.helper_command is empty".into()));
+        }
+        Ok(words
+            .into_iter()
+            .map(|w| w.replace("{file}", &file).replace("{batch}", batch))
+            .collect())
+    }
+}
+
+/// A minimal shell-words splitter: whitespace separates words; `'…'` is
+/// literal; `"…"` allows `\"` and `\\`; outside single quotes a backslash
+/// escapes the next character.
+fn split_words(s: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('\'') => break,
+                        Some(c) => cur.push(c),
+                        None => {
+                            return Err(Error::Invalid("unbalanced ' in helper_command".into()));
+                        }
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        Some('"') => break,
+                        Some('\\') => match chars.next() {
+                            Some(e @ ('"' | '\\')) => cur.push(e),
+                            Some(e) => {
+                                cur.push('\\');
+                                cur.push(e);
+                            }
+                            None => {
+                                return Err(Error::Invalid(
+                                    "unbalanced \" in helper_command".into(),
+                                ));
+                            }
+                        },
+                        Some(c) => cur.push(c),
+                        None => {
+                            return Err(Error::Invalid("unbalanced \" in helper_command".into()));
+                        }
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                match chars.next() {
+                    Some(e) => cur.push(e),
+                    None => cur.push('\\'),
+                }
+            }
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    Ok(out)
 }
 
 /// `[agents]`: liveness timing.
@@ -361,5 +470,52 @@ mod tests {
         let p = tmp.path().join("config.toml");
         std::fs::write(&p, "[otel]\nprotocol = \"udp\"\n").unwrap();
         assert!(matches!(load(&p), Err(Error::Config { .. })));
+    }
+
+    #[test]
+    fn helper_argv_substitutes_and_splits() {
+        let d = IdeasConfig::default();
+        let argv = d.helper_argv(Path::new("/h/ideas/b 1.md"), "b1").unwrap();
+        assert_eq!(argv.len(), 2);
+        assert_eq!(argv[0], "claude");
+        assert!(argv[1].starts_with(
+            "/superpowers:brainstorming Brainstorm the ideas in /h/ideas/b 1.md into"
+        ));
+        assert!(argv[1].ends_with("when the user is happy."));
+        let c = IdeasConfig {
+            helper_command: Some(
+                r#"my-agent --batch={batch} 'a "b" c' "d \"e\"" f\ g {file}"#.into(),
+            ),
+        };
+        let argv = c.helper_argv(Path::new("/x.md"), "B").unwrap();
+        assert_eq!(
+            argv,
+            [
+                "my-agent",
+                "--batch=B",
+                r#"a "b" c"#,
+                r#"d "e""#,
+                "f g",
+                "/x.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn helper_argv_unbalanced_quote_invalid() {
+        for bad in [r#"claude "oops"#, "claude 'oops", r#"claude "a\"#, ""] {
+            let c = IdeasConfig {
+                helper_command: Some(bad.into()),
+            };
+            let e = c.helper_argv(Path::new("/x"), "b").unwrap_err();
+            assert!(matches!(e, Error::Invalid(_)), "{bad:?}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn default_config_has_commented_ideas_block() {
+        assert!(DEFAULT_CONFIG.contains("[ideas]"));
+        let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert_eq!(c.ideas, IdeasConfig::default());
     }
 }

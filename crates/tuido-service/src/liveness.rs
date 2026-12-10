@@ -219,6 +219,7 @@ fn gc_once(
                 released.holds.extend(rel.holds);
                 released.queues.extend(rel.queues);
                 released.grants.extend(rel.grants);
+                released.abandoned.extend(rel.abandoned);
             }
             Err(e) => tracing::warn!(agent = %id, "agent gc: {e}"),
         }
@@ -255,6 +256,11 @@ pub(crate) fn released_events(store: &Store, rel: Released) -> (Vec<Event>, Vec<
         }
     }
     events.extend(rel.keys.into_iter().map(|key| Event::AgentsChanged { key }));
+    // The draft unlocked: the batch and the notes both changed.
+    for key in rel.abandoned {
+        events.push(Event::IdeasChanged { key: key.clone() });
+        events.push(Event::NotesChanged { key });
+    }
     if rel.grants.is_empty() && !(rel.holds.is_empty() && rel.queues.is_empty()) {
         events.push(Event::ResourcesChanged);
     }

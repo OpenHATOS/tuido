@@ -374,6 +374,7 @@ struct FakeState {
     not_idle: bool,
     hang: bool,
     timeout_sends: bool,
+    fail_run: bool,
     sends: Vec<(String, String)>,
     runs: Vec<RunSpec>,
     subscribers: Vec<mpsc::Sender<String>>,
@@ -421,6 +422,12 @@ impl FakeHerdr {
     /// `HcError::Timeout` (the text may or may not have been typed).
     pub fn timeout_sends(&self, timeout: bool) {
         self.st().timeout_sends = timeout;
+    }
+
+    /// While set, `run` records the call and then fails with
+    /// `HcError::Timeout` (hc may have created the terminal anyway).
+    pub fn fail_run(&self, fail: bool) {
+        self.st().fail_run = fail;
     }
 
     /// Every `send_if_idle` call so far: (terminal, text).
@@ -483,6 +490,9 @@ impl Herdr for FakeHerdr {
     fn run(&self, spec: RunSpec) -> BoxFut<'_, Result<String, HcError>> {
         let mut s = self.st();
         s.runs.push(spec);
+        if s.fail_run {
+            return Box::pin(async { Err(HcError::Timeout) });
+        }
         let addr = format!("t{}", s.runs.len());
         let info = TerminalInfo {
             address: addr.clone(),

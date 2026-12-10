@@ -38,6 +38,8 @@ pub struct State {
     pub(crate) store: Mutex<Store>,
     pub(crate) events: broadcast::Sender<Event>,
     pub(crate) herdr: Option<Arc<dyn Herdr>>,
+    /// Batch files and the helper command; `None` means sending ideas is off.
+    pub(crate) ideas: Option<crate::ideas::IdeasSetup>,
     /// Short-lived helper tasks (hc lookups, nudge attempts); `serve` stops
     /// them before it returns so none keeps the store open.
     tasks: Mutex<JoinSet<()>>,
@@ -54,9 +56,16 @@ impl State {
             store: Mutex::new(store),
             events: broadcast::channel(256).0,
             herdr,
+            ideas: None,
             tasks: Mutex::new(JoinSet::new()),
             metrics: Metrics::new(&opentelemetry::global::meter("tuido-service")),
         }
+    }
+
+    /// Enable sending ideas: batch files go in `setup.dir`.
+    pub fn with_ideas(mut self, setup: Option<crate::ideas::IdeasSetup>) -> State {
+        self.ideas = setup;
+        self
     }
 
     /// Run `f` as a helper task. Outside a runtime it is dropped (nudges
@@ -135,6 +144,9 @@ pub struct ServeOptions {
     /// An agent unheard from for this long is gone.
     pub timeout: Duration,
     pub herdr: Option<Arc<dyn Herdr>>,
+    /// Where batch files go and how the helper starts; `None` turns
+    /// `SendIdeas` off.
+    pub ideas: Option<crate::ideas::IdeasSetup>,
 }
 
 impl Default for ServeOptions {
@@ -143,6 +155,7 @@ impl Default for ServeOptions {
             gc_tick: Duration::from_secs(30),
             timeout: Duration::from_secs(300),
             herdr: None,
+            ideas: None,
         }
     }
 }
@@ -155,7 +168,8 @@ pub async fn serve(
     options: ServeOptions,
     stop: impl Future<Output = Stop>,
 ) -> Result<Stop, ServiceError> {
-    let state = Arc::new(State::with_herdr(store, options.herdr.clone()));
+    let state =
+        Arc::new(State::with_herdr(store, options.herdr.clone()).with_ideas(options.ideas.clone()));
     // Aborted on every way out, so the GC and watcher never outlive `serve`.
     let mut gc = AbortOnDrop(Some(tokio::spawn(crate::liveness::gc_loop(
         state.clone(),
@@ -276,7 +290,12 @@ async fn connection(state: Arc<State>, stream: UnixStream) -> Result<(), Service
             .await?;
             return stream_events(&state.metrics, rx, key, lines, w).await;
         }
-        let reply = handle(&state, env);
+        // SendIdeas awaits hc outside the store lock, so it is async.
+        let reply = if matches!(env.req, Request::SendIdeas { .. }) {
+            handle_send_ideas(&state, env).await
+        } else {
+            handle(&state, env)
+        };
         write_json(&mut w, &reply).await?;
     }
     Ok(())
@@ -315,6 +334,7 @@ fn concerns(ev: &Event, key: &ListKey) -> bool {
         Event::TodoChanged { key: k, .. }
         | Event::TodoDeleted { key: k, .. }
         | Event::NotesChanged { key: k }
+        | Event::IdeasChanged { key: k }
         | Event::AgentsChanged { key: k } => k == key,
         Event::ListMoved { from, to } => from == key || to == key,
         Event::ResourcesChanged | Event::Restarting => true,
@@ -686,6 +706,19 @@ fn execute(
             };
             store.register_agent(reg, actor, Utc::now())?;
             tracing::info!(agent = %agent_id, terminal = ?hc_terminal, "agent registered");
+            if let Some(batch) = idea_batch.as_deref() {
+                // A stale batch (finished, or unknown) leaves the agent a
+                // plain helper without a binding; registering still works.
+                match store.bind_helper_agent(batch, &agent_id) {
+                    Ok(()) => tracing::info!(agent = %agent_id, batch, "helper agent bound"),
+                    Err(e) => tracing::warn!(
+                        agent = %agent_id,
+                        batch,
+                        code = e.code().as_str(),
+                        "helper agent not bound"
+                    ),
+                }
+            }
             if let (true, Some(t)) = (has_hc, hc_terminal) {
                 fx.lookup = Some((agent_id, t));
             }
@@ -825,7 +858,214 @@ fn execute(
                 "Subscribe is handled per connection".into(),
             ));
         }
+        // The async part runs in `handle_send_ideas`, never here.
+        Request::SendIdeas { .. } => {
+            return Err(ServiceError::Invalid(
+                "SendIdeas is handled per connection".into(),
+            ));
+        }
+        Request::CancelIdeas { key } => {
+            if caller.agent.is_some() {
+                return Err(ServiceError::Invalid(
+                    "only the user can cancel brainstorming".into(),
+                ));
+            }
+            let b = store
+                .active_batch(&key)?
+                .ok_or_else(|| ServiceError::NotFound("batch".into()))?;
+            store.abandon_batch(&b.id, "cancelled", Utc::now())?;
+            tracing::info!(batch = %b.id, "idea batch cancelled");
+            fx.events.push(Event::IdeasChanged { key: key.clone() });
+            (
+                ideas_response(store, &key, IDEAS_HISTORY, has_hc)?,
+                Some(Event::NotesChanged { key }),
+            )
+        }
+        Request::GetIdeas { key, history } => (
+            ideas_response(store, &key, history.unwrap_or(IDEAS_HISTORY), has_hc)?,
+            None,
+        ),
+        // Task 3 replaces this stub.
+        Request::FinishIdeas { .. } => {
+            return Err(ServiceError::Invalid(
+                "finishing ideas is not available yet".into(),
+            ));
+        }
     })
+}
+
+/// Finished batches `GetIdeas` returns when the request names no count.
+const IDEAS_HISTORY: u32 = 10;
+const IDEAS_HISTORY_MAX: u32 = 100;
+
+fn ideas_response(
+    store: &Store,
+    key: &ListKey,
+    history: u32,
+    hc: bool,
+) -> Result<Response, ServiceError> {
+    let history = history.min(IDEAS_HISTORY_MAX);
+    Ok(Response::Ideas {
+        active: store.active_batch(key)?,
+        history: if history == 0 {
+            Vec::new()
+        } else {
+            store.list_batches(key, history)?
+        },
+        hc,
+    })
+}
+
+/// `SendIdeas`: snapshot the draft, write it to a file, start the helper in
+/// a new hc terminal. The hc calls are awaited without the store lock.
+async fn handle_send_ideas(state: &Arc<State>, env: Envelope) -> Reply {
+    use tracing::Instrument;
+    let span = request_span(&env);
+    let start = Instant::now();
+    let Envelope {
+        id,
+        actor,
+        req,
+        agent,
+        ..
+    } = env;
+    let kind = req.kind();
+    let body = match send_ideas(state, &actor, agent.as_deref(), req)
+        .instrument(span.clone())
+        .await
+    {
+        Ok(resp) => ReplyBody::Ok(resp),
+        Err(e) => ReplyBody::Err(e.to_body()),
+    };
+    finish(&state.metrics, &span, kind, None, &body, start);
+    Reply {
+        id,
+        body,
+        notices: Vec::new(),
+    }
+}
+
+/// The last six characters of a batch id, for the helper's terminal name.
+fn batch_tail(id: &str) -> String {
+    let n = id.chars().count();
+    id.chars()
+        .skip(n.saturating_sub(6))
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// Write the draft to `<dir>/<batch id>.md`; the directory is `0700`, the
+/// file `0600`.
+fn write_batch_file(dir: &Path, batch_id: &str, body: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    // An existing directory keeps its mode otherwise.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let file = dir.join(format!("{batch_id}.md"));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&file)?;
+    f.write_all(body.as_bytes())?;
+    Ok(file)
+}
+
+fn lock_store(state: &State) -> Result<std::sync::MutexGuard<'_, Store>, ServiceError> {
+    state
+        .store
+        .lock()
+        .map_err(|_| ServiceError::Invalid("store lock poisoned".into()))
+}
+
+async fn send_ideas(
+    state: &Arc<State>,
+    actor: &str,
+    agent: Option<&str>,
+    req: Request,
+) -> Result<Response, ServiceError> {
+    let Request::SendIdeas { key, cwd, .. } = req else {
+        return Err(ServiceError::Invalid("not a SendIdeas request".into()));
+    };
+    // `hc_terminal` (the TUI's terminal) is unused: `hc run` has no way to
+    // pick a space or tab, so the helper gets hc's default placement.
+    if agent.is_some() {
+        return Err(ServiceError::Invalid("only the user can send ideas".into()));
+    }
+    let (Some(herdr), Some(setup)) = (state.herdr.clone(), state.ideas.clone()) else {
+        return Err(ServiceError::Invalid("sending ideas needs hc".into()));
+    };
+    let batch = lock_store(state)?.begin_batch(&key, actor, Utc::now())?;
+    tracing::info!(batch = %batch.id, bytes = batch.body.len(), "idea batch started");
+
+    // Everything from here on abandons the batch if it fails.
+    let started = async {
+        let file = write_batch_file(&setup.dir, &batch.id, &batch.body).map_err(|e| {
+            ServiceError::Io(std::io::Error::new(
+                e.kind(),
+                "could not write the ideas file",
+            ))
+        })?;
+        let argv = setup.config.helper_argv(&file, &batch.id)?;
+        let spec = crate::herdr::RunSpec {
+            name: format!("tuido-ideas-{}", batch_tail(&batch.id)),
+            cwd,
+            argv,
+            env: vec![("TUIDO_IDEA_BATCH".into(), batch.id.clone())],
+            labels: vec![("tuido.batch".into(), batch.id.clone())],
+        };
+        match herdr.run(spec).await {
+            Ok(addr) => Ok((file, addr)),
+            Err(e) => {
+                // hc may have created the terminal before timing out.
+                tracing::warn!(
+                    batch = %batch.id,
+                    error = e.kind(),
+                    "starting the ideas helper failed; a helper terminal may be left running"
+                );
+                let _ = std::fs::remove_file(&file);
+                Err(ServiceError::Io(std::io::Error::other(format!(
+                    "could not start the helper: {e}"
+                ))))
+            }
+        }
+    }
+    .await;
+    let addr = match started {
+        Ok((_file, addr)) => addr,
+        Err(e) => {
+            if let Err(a) = lock_store(state)?.abandon_batch(&batch.id, "spawn failed", Utc::now())
+            {
+                tracing::warn!(batch = %batch.id, code = a.code().as_str(), "abandon failed");
+            }
+            let _ = std::fs::remove_file(setup.dir.join(format!("{}.md", batch.id)));
+            // The batch changed (and unlocked the draft) either way.
+            let _ = state.events.send(Event::IdeasChanged { key: key.clone() });
+            let _ = state.events.send(Event::NotesChanged { key });
+            return Err(e);
+        }
+    };
+
+    // `where` is a nicety for the lock message; an hc failure just omits it.
+    let info = herdr.get(&addr).await.ok().flatten();
+    let helper_where = info.as_ref().and_then(|i| i.r#where.clone());
+    let ended = info.as_ref().is_some_and(|i| i.state != "live");
+    let resp = {
+        let mut store = lock_store(state)?;
+        store.attach_helper(&batch.id, &addr, helper_where.as_deref())?;
+        if ended {
+            store.abandon_batch(&batch.id, "helper gone", Utc::now())?;
+        }
+        ideas_response(&store, &key, IDEAS_HISTORY, true)?
+    };
+    tracing::info!(batch = %batch.id, terminal = %addr, "ideas helper started");
+    let _ = state.events.send(Event::IdeasChanged { key: key.clone() });
+    let _ = state.events.send(Event::NotesChanged { key });
+    Ok(resp)
 }
 
 /// Who holds or queues for a resource on this caller's behalf: its agent

@@ -466,6 +466,7 @@ async fn gc_releases_agent_whose_host_exits() {
         gc_tick: Duration::from_millis(100),
         timeout: Duration::from_secs(300),
         herdr: None,
+        ideas: None,
     };
     let server = tokio::spawn(async move {
         serve(listener, store, opts, async {
@@ -872,4 +873,397 @@ async fn force_release_needs_user() {
         holders(c.call("user", Request::ListResources).await.unwrap()),
         0
     );
+}
+
+// ---- plan F: sending ideas to a brainstorming helper ----
+
+mod ideas {
+    use std::sync::Arc;
+
+    use super::*;
+    use tuido_core::config::IdeasConfig;
+    use tuido_core::model::{BatchStatus, IdeaBatch};
+    use tuido_service::herdr::{FakeHerdr, Herdr, TerminalInfo};
+    use tuido_service::ideas::IdeasSetup;
+
+    struct Svc {
+        _tmp: tempfile::TempDir,
+        paths: Paths,
+        fake: Arc<FakeHerdr>,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        server: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    fn options(paths: &Paths, fake: &Arc<FakeHerdr>, hc: bool) -> ServeOptions {
+        let herdr: Arc<dyn Herdr> = fake.clone();
+        ServeOptions {
+            herdr: hc.then_some(herdr),
+            ideas: Some(IdeasSetup {
+                dir: paths.home.join("ideas"),
+                config: IdeasConfig::default(),
+            }),
+            gc_tick: Duration::from_secs(3600),
+            ..ServeOptions::default()
+        }
+    }
+
+    async fn svc(hc: bool) -> Svc {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(tmp.path().to_path_buf());
+        // A test that starts the real service never reaches the real hc.
+        std::fs::write(&paths.config, "[hc]\nenabled = false\n").unwrap();
+        let fake = Arc::new(FakeHerdr::new());
+        let mut s = Svc {
+            _tmp: tmp,
+            paths,
+            fake,
+            stop: None,
+            server: None,
+        };
+        s.start(hc).await;
+        s
+    }
+
+    impl Svc {
+        async fn start(&mut self, hc: bool) {
+            let store = Store::open(&self.paths.db).unwrap();
+            let opts = options(&self.paths, &self.fake, hc);
+            let (tx, h) = start_with(&self.paths, store, opts).await;
+            self.stop = Some(tx);
+            self.server = Some(h);
+        }
+
+        async fn halt(&mut self) {
+            if let Some(tx) = self.stop.take() {
+                let _ = tx.send(());
+            }
+            if let Some(h) = self.server.take() {
+                h.await.unwrap();
+            }
+        }
+
+        async fn client(&self) -> ServiceClient {
+            ServiceClient::connect(&self.paths).await.unwrap()
+        }
+    }
+
+    impl Drop for Svc {
+        fn drop(&mut self) {
+            if let Some(tx) = self.stop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn send(k: &ListKey) -> Request {
+        Request::SendIdeas {
+            key: k.clone(),
+            cwd: "/work/tree".into(),
+            hc_terminal: Some("tui-1".into()),
+        }
+    }
+
+    fn get(k: &ListKey) -> Request {
+        Request::GetIdeas {
+            key: k.clone(),
+            history: None,
+        }
+    }
+
+    async fn set_notes(
+        c: &mut ServiceClient,
+        k: &ListKey,
+        body: &str,
+    ) -> Result<Response, tuido_core::Error> {
+        c.call(
+            "user",
+            Request::SetNotes {
+                key: k.clone(),
+                body: body.into(),
+            },
+        )
+        .await
+    }
+
+    fn code(e: tuido_core::Error) -> ErrorCode {
+        match e {
+            tuido_core::Error::Service(b) => b.code,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn ideas_of(
+        c: &mut ServiceClient,
+        k: &ListKey,
+    ) -> (Option<IdeaBatch>, Vec<IdeaBatch>, bool) {
+        match c.call("user", get(k)).await.unwrap() {
+            Response::Ideas {
+                active,
+                history,
+                hc,
+            } => (active, history, hc),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn eventually<F: std::future::Future<Output = bool>>(
+        what: &str,
+        mut f: impl FnMut() -> F,
+    ) {
+        for _ in 0..100 {
+            if f().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn register_helper(k: &ListKey, id: &str, batch: &str, terminal: Option<&str>) -> Request {
+        Request::RegisterAgent {
+            agent_id: id.into(),
+            key: k.clone(),
+            pid: 1,
+            host_pid: std::process::id(),
+            hc_terminal: terminal.map(Into::into),
+            idea_batch: Some(batch.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn send_spawns_helper_with_batch_env() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "make it faster").await.unwrap();
+        let sub = s.client().await;
+        let mut events = sub.subscribe("tui", k.clone()).await.unwrap();
+        let Response::Ideas { active, hc, .. } = c.call("user", send(&k)).await.unwrap() else {
+            panic!("expected Ideas")
+        };
+        assert!(hc);
+        let b = active.expect("active batch");
+        assert_eq!(b.status, BatchStatus::Brainstorming);
+        let runs = s.fake.runs();
+        assert_eq!(runs.len(), 1);
+        let r = &runs[0];
+        let tail = &b.id[b.id.len() - 6..];
+        assert_eq!(r.name, format!("tuido-ideas-{tail}"));
+        assert_eq!(r.cwd, std::path::PathBuf::from("/work/tree"));
+        assert_eq!(r.env, [("TUIDO_IDEA_BATCH".to_string(), b.id.clone())]);
+        assert_eq!(r.labels, [("tuido.batch".to_string(), b.id.clone())]);
+        let file = s.paths.home.join("ideas").join(format!("{}.md", b.id));
+        assert_eq!(r.argv[0], "claude");
+        assert!(r.argv[1].contains(file.to_str().unwrap()), "{:?}", r.argv);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "make it faster");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(s.paths.home.join("ideas"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        // The draft is locked, and both events went out.
+        let e = set_notes(&mut c, &k, "other").await.unwrap_err();
+        assert_eq!(code(e), ErrorCode::Conflict);
+        let (mut ideas, mut notes) = (false, false);
+        while !(ideas && notes) {
+            match tokio::time::timeout(Duration::from_secs(2), events.next()).await {
+                Ok(Some(Ok(Event::IdeasChanged { .. }))) => ideas = true,
+                Ok(Some(Ok(Event::NotesChanged { .. }))) => notes = true,
+                Ok(Some(Ok(_))) => {}
+                other => panic!("events: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn send_without_hc_is_invalid() {
+        let s = svc(false).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "x").await.unwrap();
+        let e = c.call("user", send(&k)).await.unwrap_err();
+        assert_eq!(code(e), ErrorCode::Invalid);
+        let (active, _, hc) = ideas_of(&mut c, &k).await;
+        assert!(active.is_none());
+        assert!(!hc);
+    }
+
+    #[tokio::test]
+    async fn send_blank_is_invalid() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "  \n ").await.unwrap();
+        let e = c.call("user", send(&k)).await.unwrap_err();
+        assert_eq!(code(e), ErrorCode::Invalid);
+        assert!(s.fake.runs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn send_twice_conflicts() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "x").await.unwrap();
+        c.call("user", send(&k)).await.unwrap();
+        let e = c.call("user", send(&k)).await.unwrap_err();
+        assert_eq!(code(e), ErrorCode::Conflict);
+        assert_eq!(s.fake.runs().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_leaves_no_batch() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "keep me").await.unwrap();
+        s.fake.fail_run(true);
+        let e = c.call("user", send(&k)).await.unwrap_err();
+        assert_eq!(code(e), ErrorCode::Internal);
+        let (active, history, _) = ideas_of(&mut c, &k).await;
+        assert!(active.is_none());
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, BatchStatus::Abandoned);
+        assert_eq!(history[0].summary.as_deref(), Some("spawn failed"));
+        // Notes stay editable and the file is gone.
+        set_notes(&mut c, &k, "keep me too").await.unwrap();
+        let dir = s.paths.home.join("ideas");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn helper_gone_abandons_and_unlocks() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "my draft").await.unwrap();
+        let Response::Ideas { active, .. } = c.call("user", send(&k)).await.unwrap() else {
+            panic!("expected Ideas")
+        };
+        let b = active.unwrap();
+        c.call_as(
+            "claude",
+            Some("h1"),
+            register_helper(&k, "h1", &b.id, Some("t1")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            set_notes(&mut c, &k, "no").await.map_err(code).unwrap_err(),
+            ErrorCode::Conflict
+        );
+        c.call_as(
+            "claude",
+            Some("h1"),
+            Request::DeregisterAgent {
+                agent_id: "h1".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let (active, history, _) = ideas_of(&mut c, &k).await;
+        assert!(active.is_none());
+        assert_eq!(history[0].status, BatchStatus::Abandoned);
+        assert_eq!(history[0].summary.as_deref(), Some("helper gone"));
+        set_notes(&mut c, &k, "edited").await.unwrap();
+        // The abandoned batch kept the original draft text.
+        assert_eq!(history[0].body, "my draft");
+    }
+
+    #[tokio::test]
+    async fn helper_terminal_ends_before_register_abandons() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "draft").await.unwrap();
+        let Response::Ideas { active, .. } = c.call("user", send(&k)).await.unwrap() else {
+            panic!("expected Ideas")
+        };
+        let b = active.unwrap();
+        // The fake's run registered terminal t1 as live. It ends; no MCP ever registered.
+        s.fake.set(
+            "t1",
+            Some(TerminalInfo {
+                address: "t1".into(),
+                state: "finished".into(),
+                ..Default::default()
+            }),
+        );
+        s.fake.emit("t1");
+        eventually("batch abandoned", || async {
+            ideas_of(&mut s.client().await, &k).await.0.is_none()
+        })
+        .await;
+        let (_, history, _) = ideas_of(&mut c, &k).await;
+        assert_eq!(history[0].id, b.id);
+        assert_eq!(history[0].summary.as_deref(), Some("helper gone"));
+        set_notes(&mut c, &k, "free").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancel_unlocks() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "draft").await.unwrap();
+        c.call("user", send(&k)).await.unwrap();
+        let Response::Ideas {
+            active, history, ..
+        } = c
+            .call("user", Request::CancelIdeas { key: k.clone() })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Ideas")
+        };
+        assert!(active.is_none());
+        assert_eq!(history[0].summary.as_deref(), Some("cancelled"));
+        set_notes(&mut c, &k, "draft 2").await.unwrap();
+        // Nothing active: cancelling again is not found.
+        let e = c
+            .call("user", Request::CancelIdeas { key: k.clone() })
+            .await
+            .unwrap_err();
+        assert_eq!(code(e), ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn cancel_by_agent_refused() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "draft").await.unwrap();
+        c.call("user", send(&k)).await.unwrap();
+        let e = c
+            .call_as(
+                "claude",
+                Some("a1"),
+                Request::CancelIdeas { key: k.clone() },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(e), ErrorCode::Invalid);
+        let e = c.call_as("claude", Some("a1"), send(&k)).await.unwrap_err();
+        assert_eq!(code(e), ErrorCode::Invalid);
+        assert!(ideas_of(&mut c, &k).await.0.is_some());
+    }
+
+    #[tokio::test]
+    async fn batch_survives_service_restart() {
+        let mut s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "draft").await.unwrap();
+        c.call("user", send(&k)).await.unwrap();
+        drop(c);
+        s.halt().await;
+        let _ = std::fs::remove_file(&s.paths.socket);
+        s.start(true).await;
+        let mut c = s.client().await;
+        let (active, _, _) = ideas_of(&mut c, &k).await;
+        assert_eq!(active.unwrap().status, BatchStatus::Brainstorming);
+        let e = set_notes(&mut c, &k, "x").await.unwrap_err();
+        assert_eq!(code(e), ErrorCode::Conflict);
+    }
 }

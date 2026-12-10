@@ -7,16 +7,29 @@ use tuido_core::model::{BatchStatus, BatchTodo, IdeaBatch, ListKey, new_id};
 use crate::ServiceError;
 use crate::store::Store;
 
+/// Where the service writes batch files, and how it starts the helper.
+#[derive(Debug, Clone)]
+pub struct IdeasSetup {
+    /// `<home>/ideas`: one `<batch id>.md` per batch.
+    pub dir: std::path::PathBuf,
+    pub config: tuido_core::config::IdeasConfig,
+}
+
 type Result<T> = std::result::Result<T, ServiceError>;
 
 const COLS: &str = "b.id, l.project, l.branch, b.body, b.status, b.helper_where, b.summary, \
                     b.started_at, b.finished_at";
 
-fn status_from(s: &str) -> BatchStatus {
+fn status_from(s: &str) -> rusqlite::Result<BatchStatus> {
     match s {
-        "archived" => BatchStatus::Archived,
-        "abandoned" => BatchStatus::Abandoned,
-        _ => BatchStatus::Brainstorming,
+        "brainstorming" => Ok(BatchStatus::Brainstorming),
+        "archived" => Ok(BatchStatus::Archived),
+        "abandoned" => Ok(BatchStatus::Abandoned),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            format!("unknown batch status {other:?}").into(),
+        )),
     }
 }
 
@@ -29,7 +42,7 @@ fn batch_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IdeaBatch> {
             branch: r.get(2)?,
         },
         body: r.get(3)?,
-        status: status_from(&status),
+        status: status_from(&status)?,
         helper_where: r.get(5)?,
         summary: r.get(6)?,
         started_at: r.get(7)?,
@@ -74,12 +87,54 @@ pub(crate) fn get_batch(conn: &Connection, id: &str) -> Result<IdeaBatch> {
 pub(crate) fn lock_where(conn: &Connection, list_id: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
-            "SELECT coalesce(helper_where, helper_terminal, 'a helper agent') FROM idea_batches \
+            "SELECT coalesce(nullif(helper_where, ''), helper_terminal, 'a helper agent') FROM idea_batches \
              WHERE list_id = ? AND status = 'brainstorming'",
             [list_id],
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// The batch must exist and still be brainstorming.
+fn require_brainstorming(conn: &Connection, batch_id: &str) -> Result<()> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM idea_batches WHERE id = ?",
+            [batch_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status.as_deref() {
+        None => Err(ServiceError::NotFound("batch".into())),
+        Some("brainstorming") => Ok(()),
+        Some(s) => Err(ServiceError::Invalid(format!("batch is already {s}"))),
+    }
+}
+
+/// Abandon the brainstorming batch whose helper agent is `agent_id`, if any
+/// (inside the caller's transaction). Returns the list it was on.
+pub(crate) fn abandon_for_agent(
+    conn: &Connection,
+    agent_id: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+) -> Result<Option<ListKey>> {
+    let found: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT b.id, l.project, l.branch FROM idea_batches b JOIN lists l ON l.id = b.list_id \
+             WHERE b.helper_agent_id = ? AND b.status = 'brainstorming'",
+            [agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((id, project, branch)) = found else {
+        return Ok(None);
+    };
+    conn.execute(
+        "UPDATE idea_batches SET status = 'abandoned', summary = ?, finished_at = ? WHERE id = ?",
+        params![reason, now, id],
+    )?;
+    Ok(Some(ListKey { project, branch }))
 }
 
 impl Store {
@@ -126,6 +181,7 @@ impl Store {
         terminal: &str,
         r#where: Option<&str>,
     ) -> Result<()> {
+        require_brainstorming(&self.conn, batch_id)?;
         let n = self.conn.execute(
             "UPDATE idea_batches SET helper_terminal = ?, helper_where = ? WHERE id = ?",
             params![terminal, r#where, batch_id],
@@ -139,6 +195,7 @@ impl Store {
     /// Bind the registered helper agent to its batch. (The agents row's
     /// `idea_batch` column is set by `RegisterAgent` itself.)
     pub fn bind_helper_agent(&mut self, batch_id: &str, agent_id: &str) -> Result<()> {
+        require_brainstorming(&self.conn, batch_id)?;
         let n = self.conn.execute(
             "UPDATE idea_batches SET helper_agent_id = ? WHERE id = ?",
             params![agent_id, batch_id],
@@ -160,6 +217,7 @@ impl Store {
         if !matches!(change, "added" | "updated") {
             return Err(ServiceError::Invalid(format!("unknown change {change:?}")));
         }
+        require_brainstorming(&self.conn, batch_id)?;
         self.conn.execute(
             "INSERT INTO idea_batch_todos (batch_id, todo_id, change) VALUES (?, ?, ?) \
              ON CONFLICT(batch_id, todo_id) DO UPDATE SET change = 'added' \
@@ -246,6 +304,18 @@ impl Store {
             )
             .optional()?;
         id.map(|id| get_batch(&self.conn, &id)).transpose()
+    }
+
+    /// (batch id, terminal) of every brainstorming batch that has a helper
+    /// terminal.
+    pub fn helper_terminals(&self) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, helper_terminal FROM idea_batches \
+             WHERE status = 'brainstorming' AND helper_terminal IS NOT NULL ORDER BY started_at",
+        )?;
+        Ok(stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     }
 
     /// The brainstorming batch whose helper is this agent.
@@ -522,5 +592,65 @@ mod tests {
         assert_eq!(s.batch_for_agent("agent-1").unwrap(), Some(b.id.clone()));
         s.abandon_batch(&b.id, "x", t1()).unwrap();
         assert_eq!(s.batch_for_agent("agent-1").unwrap(), None);
+    }
+
+    #[test]
+    fn helper_calls_refuse_a_finished_or_unknown_batch() {
+        let (_t, mut s) = store();
+        with_draft(&mut s, "main", "a");
+        let b = s.begin_batch(&key("main"), "user", t0()).unwrap();
+        s.abandon_batch(&b.id, "cancelled", t1()).unwrap();
+        assert!(matches!(
+            s.attach_helper(&b.id, "t1", None),
+            Err(ServiceError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.bind_helper_agent(&b.id, "a1"),
+            Err(ServiceError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.record_batch_change(&b.id, "x", "added"),
+            Err(ServiceError::Invalid(_))
+        ));
+        assert!(matches!(
+            s.attach_helper("nope", "t1", None),
+            Err(ServiceError::NotFound(m)) if m == "batch"
+        ));
+        assert!(matches!(
+            s.bind_helper_agent("nope", "a1"),
+            Err(ServiceError::NotFound(_))
+        ));
+        assert!(matches!(
+            s.record_batch_change("nope", "x", "added"),
+            Err(ServiceError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_status_is_an_error() {
+        let (_t, mut s) = store();
+        with_draft(&mut s, "main", "a");
+        let b = s.begin_batch(&key("main"), "user", t0()).unwrap();
+        // The CHECK constraint stops this normally; bypass it.
+        s.conn
+            .execute_batch("PRAGMA ignore_check_constraints = ON")
+            .unwrap();
+        s.conn
+            .execute("UPDATE idea_batches SET status = 'weird'", [])
+            .unwrap();
+        assert!(s.list_batches(&key("main"), 5).is_err());
+        assert!(get_batch(&s.conn, &b.id).is_err());
+    }
+
+    #[test]
+    fn empty_where_falls_back_to_the_terminal() {
+        let (_t, mut s) = store();
+        with_draft(&mut s, "main", "a");
+        let b = s.begin_batch(&key("main"), "user", t0()).unwrap();
+        s.attach_helper(&b.id, "term-1", Some("")).unwrap();
+        assert!(matches!(
+            s.set_notes(&key("main"), "b", "user", t1()),
+            Err(ServiceError::Conflict(m)) if m == "ideas are being brainstormed in term-1"
+        ));
     }
 }

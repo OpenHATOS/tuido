@@ -92,6 +92,7 @@ async fn reconcile(state: &Arc<State>, herdr: &dyn Herdr) {
         }
     }
     tracing::debug!(agents = checked, "hc watcher reconciled");
+    check_helpers(state, herdr, None).await;
 }
 
 async fn on_address(state: &Arc<State>, herdr: &dyn Herdr, addr: &str) {
@@ -99,6 +100,41 @@ async fn on_address(state: &Arc<State>, herdr: &dyn Herdr, addr: &str) {
         with_store(state, "agents_on_terminal", |s| s.agents_on_terminal(addr)).unwrap_or_default();
     for a in agents {
         check(state, herdr, &a.id, addr).await;
+    }
+    check_helpers(state, herdr, Some(addr)).await;
+}
+
+/// Watch the terminals of brainstorming batches (all, or just `only`): the
+/// helper's MCP may never register, so a terminal that ended is noticed
+/// here and its batch abandoned. An hc failure changes nothing.
+async fn check_helpers(state: &Arc<State>, herdr: &dyn Herdr, only: Option<&str>) {
+    let batches =
+        with_store(state, "helper_terminals", |s| s.helper_terminals()).unwrap_or_default();
+    for (batch, terminal) in batches {
+        if only.is_some_and(|a| a != terminal) {
+            continue;
+        }
+        match herdr.get(&terminal).await {
+            Ok(Some(info)) if info.state == "live" => {}
+            Ok(_) => abandon_batch_of_gone_helper(state, &batch, &terminal),
+            Err(_) => {}
+        }
+    }
+}
+
+fn abandon_batch_of_gone_helper(state: &Arc<State>, batch: &str, terminal: &str) {
+    let abandoned = with_store(state, "abandon_batch", |s| {
+        s.abandon_batch(batch, "helper gone", Utc::now())
+    });
+    if let Some(b) = abandoned {
+        tracing::info!(batch = %batch, terminal = %terminal, "idea batch abandoned: helper terminal ended");
+        publish(
+            state,
+            vec![
+                Event::IdeasChanged { key: b.key.clone() },
+                Event::NotesChanged { key: b.key },
+            ],
+        );
     }
 }
 

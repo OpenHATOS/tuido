@@ -53,6 +53,12 @@ version = 1
 # heartbeat_secs = 60   # how often each tuido-mcp pings the service
 # timeout_secs = 300    # silence after which an agent is gone
 
+# The brainstorming helper that "send ideas" starts (needs hc). The command is
+# split like a shell would (quotes, backslashes); {file} is the draft's path
+# under <home>/ideas and {batch} the batch id.
+[ideas]
+# helper_command = "claude \"/superpowers:brainstorming Brainstorm the ideas in {file} into tuido tasks for this branch. You are a planner: add and update todos, don't start them. Call finish_ideas when the user is happy.\""
+
 [log]
 # level = "info"
 

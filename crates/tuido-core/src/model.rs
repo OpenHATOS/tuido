@@ -209,6 +209,8 @@ pub struct IdeaBatch {
     pub body: String,
     pub status: BatchStatus,
     pub helper_where: Option<String>,
+    /// The helper's summary when archived; the abandon reason (e.g.
+    /// `cancelled`, `helper gone`) when abandoned.
     pub summary: Option<String>,
     pub started_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,

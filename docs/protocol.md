@@ -41,7 +41,7 @@ the resource requests (resources are global) carries a `ListKey` (`{"project":"�
 | `type` | Fields | `ok` response |
 |---|---|---|
 | `Ping` | — | `Pong` |
-| `Version` | — | `Version { protocol }` (currently 5). Services before protocol 2 answer with an error; `ensure_running` then refuses the service, because an older service silently drops fields it doesn't know |
+| `Version` | — | `Version { protocol }` (currently 6). Services before protocol 2 answer with an error; `ensure_running` then refuses the service, because an older service silently drops fields it doesn't know |
 | `GetList` | `key` | `List { list: TodoList\|null, todos: [Todo] }`: flat, ordered by parent then position |
 | `AddTodo` | `key, parent_id?, title, note?, url?, description?, blocks?` | `Todo { todo }`; with `blocks`, that existing todo now waits on the new one (one transaction: if the link is refused, nothing is created) |
 | `UpdateTodo` | `key, id, title?, note?, status?, url?, description?` | `Todo { todo }`; `""` clears `note`, `url`, `description`; `status: blocked` is refused |
@@ -66,6 +66,10 @@ the resource requests (resources are global) carries a `ListKey` (`{"project":"�
 | `ReleaseResource` | `name, holder?` | `Ok`: gives back the hold, or leaves the queue; a free slot goes to the queue head in the same transaction. `holder` (an agent id, or `user`) names whose hold to release: an agent may name itself; any other holder needs a request without `agent` (the user's force-release, logged with actor `user`; the evicted agent gets a nudge saying the user released its hold or removed it from the queue), else `invalid`. `not_found` if the holder neither holds nor waits |
 | `ListResources` | — | `Resources { resources: [Resource] }`, by name |
 | `ResourceActivity` | `limit?` | `ResourceActivity { entries: [ResourceActivity] }`, newest first; default 20, max 500 |
+| `SendIdeas` | `key, cwd, hc_terminal?` | `Ideas { active, history, hc }`. User only (`invalid` with `agent`). Snapshots the notes draft into a batch, writes it to `<home>/ideas/<batch id>.md` (directory `0700`, file `0600`) and starts a helper agent with `hc run` (name `tuido-ideas-<last 6 of the batch id>`, label `tuido.batch=<id>`, env `TUIDO_IDEA_BATCH=<id>`, `--no-parent --outlive-parent`, working directory `cwd`; command from `[ideas] helper_command`). `invalid` without hc (`sending ideas needs hc`) and for a blank draft (`nothing to send`); `conflict` while the list has an active batch. If hc fails or times out, the batch is abandoned with the reason `spawn failed`, the file is removed, and the error is `internal` (hc may have created the terminal before timing out, so one may be left running). `hc_terminal` (the sender's `$HC_TERMINAL_ID`) is accepted but unused: `hc run` has no space or tab option |
+| `CancelIdeas` | `key` | `Ideas { … }` after abandoning the active batch with the reason `cancelled`; the draft is unlocked and unchanged, the helper keeps running. User only (`invalid` with `agent`); `not_found` without an active batch |
+| `GetIdeas` | `key, history?` | `Ideas { active: IdeaBatch\|null, history: [IdeaBatch], hc }`: the brainstorming batch, the finished ones (archived or abandoned) newest first (default 10, max 100), and whether the service has hc (so `SendIdeas` can work) |
+| `FinishIdeas` | `summary` | `IdeasFinished { tasks }`. Helper only: the batch comes from the envelope's `agent`. (Not implemented yet; answers `invalid`.) |
 
 Requests carrying `agent`:
 
@@ -115,6 +119,7 @@ ignored, and closing the connection ends the subscription.
 {"event":{"type":"ListMoved","from":{…},"to":{…}}}
 {"event":{"type":"NotesChanged","key":{…}}}
 {"event":{"type":"AgentsChanged","key":{…}}}
+{"event":{"type":"IdeasChanged","key":{…}}}
 {"event":{"type":"ResourcesChanged"}}
 {"event":{"type":"Restarting"}}
 ```
@@ -122,6 +127,19 @@ ignored, and closing the connection ends the subscription.
 `AgentsChanged` carries only the key; clients refetch with `ListAgents`.
 
 `NotesChanged` carries only the key; clients refetch with `GetNotes`.
+
+`IdeasChanged` carries only the key; clients refetch with `GetIdeas`. It is
+sent whenever a batch starts, is cancelled, or is abandoned, together with
+`NotesChanged` (the draft locks or unlocks).
+
+While a batch is `brainstorming`, `SetNotes` on its list answers `conflict`
+(`ideas are being brainstormed in <where>`). A batch is abandoned (reason
+`helper gone`) when its helper agent is marked gone, or when its terminal
+ends before any agent registered. An `IdeaBatch` is `{ id, key, body, status
+(brainstorming|archived|abandoned), helper_where?, summary?, started_at,
+finished_at?, todos: [{ todo_id, title?, change (added|updated) }] }`;
+`summary` is the helper's summary when archived and the abandon reason when
+abandoned.
 
 `ResourcesChanged` has no key: resources are global, so every subscriber gets
 it, whatever list it subscribed to. It is sent after every `DefineResource`,

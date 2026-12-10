@@ -14,6 +14,7 @@ use tuido_core::telemetry::{self, LocalLog};
 use tuido_core::{config, paths};
 use tuido_service::ServiceError;
 use tuido_service::herdr::{HcCli, Herdr};
+use tuido_service::ideas::IdeasSetup;
 use tuido_service::server::{ServeOptions, Stop, acquire_lock, bind, serve};
 use tuido_service::store::Store;
 use tuido_service::upgrade::{SETTLE, Watcher, fingerprint, wait_for_upgrade};
@@ -124,6 +125,10 @@ fn run(args: Args) -> Result<(), ServiceError> {
                 gc_tick: Duration::from_secs(30),
                 timeout: cfg.agents.timeout(),
                 herdr,
+                ideas: Some(IdeasSetup {
+                    dir: paths.home.join("ideas"),
+                    config: cfg.ideas.clone(),
+                }),
             };
             serve(listener, store, options, stop).await
         });

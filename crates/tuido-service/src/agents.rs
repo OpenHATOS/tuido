@@ -51,6 +51,9 @@ pub struct Released {
     /// Queued holders given the freed slots; nudge them with `notify_grants`
     /// once the store lock is released.
     pub grants: Vec<Grant>,
+    /// Lists whose brainstorming batch was abandoned because its helper
+    /// agent went away.
+    pub abandoned: Vec<ListKey>,
 }
 
 /// What the liveness GC needs about a live agent.
@@ -356,6 +359,10 @@ impl Store {
             out.claims.push((key, todo_id, title));
         }
         release_resources(&tx, id, &label, reason, now, &mut out)?;
+        if let Some(key) = crate::ideas::abandon_for_agent(&tx, id, "helper gone", now)? {
+            tracing::info!(agent = %id, "idea batch abandoned: helper gone");
+            out.abandoned.push(key);
+        }
         if let Some(text) = release_notice(reason, &out) {
             tx.execute(
                 "INSERT INTO nudges (id, agent_id, text, created_at) VALUES (?, ?, ?, ?)",

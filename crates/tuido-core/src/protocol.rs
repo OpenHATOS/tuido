@@ -5,19 +5,22 @@
 //! [`Request::Subscribe`] the connection carries [`EventFrame`] lines instead.
 //! See `docs/protocol.md`.
 
+use std::path::PathBuf;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Activity, Agent, ListKey, Resource, ResourceActivity, ResourceHolder, Status, Todo, TodoList,
+    Activity, Agent, IdeaBatch, ListKey, Resource, ResourceActivity, ResourceHolder, Status, Todo,
+    TodoList,
 };
 
 /// Bumped whenever a request gains a field or variant a client relies on.
 /// A service older than this drops new fields silently (serde ignores
 /// unknown fields), so clients refuse it; see `client::ensure_running`.
 /// 1: the MVP (no `Version` request). 2: links, url, description, search. 3: notes. 4: agents and claims.
-/// 5: shared resources.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// 5: shared resources. 6: idea batches.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// A client request with its correlation id and the acting identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,6 +181,31 @@ pub enum Request {
     ResourceActivity {
         limit: Option<u32>,
     },
+    /// Send the notes draft to a new brainstorming helper agent started in
+    /// `cwd`. `hc_terminal` is the sender's `$HC_TERMINAL_ID`. User only.
+    /// Answered with `Response::Ideas`.
+    SendIdeas {
+        key: ListKey,
+        cwd: PathBuf,
+        #[serde(default)]
+        hc_terminal: Option<String>,
+    },
+    /// Abandon the list's active batch ("cancelled"); the draft stays.
+    /// User only. Answered with `Response::Ideas`.
+    CancelIdeas {
+        key: ListKey,
+    },
+    /// The active batch and the most recent finished ones.
+    GetIdeas {
+        key: ListKey,
+        #[serde(default)]
+        history: Option<u32>,
+    },
+    /// The helper agent is done: archive its batch and clear the draft.
+    /// Helper only (the batch comes from the caller's agent).
+    FinishIdeas {
+        summary: String,
+    },
 }
 
 impl Request {
@@ -210,6 +238,10 @@ impl Request {
             Request::ReleaseResource { .. } => "ReleaseResource",
             Request::ListResources => "ListResources",
             Request::ResourceActivity { .. } => "ResourceActivity",
+            Request::SendIdeas { .. } => "SendIdeas",
+            Request::CancelIdeas { .. } => "CancelIdeas",
+            Request::GetIdeas { .. } => "GetIdeas",
+            Request::FinishIdeas { .. } => "FinishIdeas",
         }
     }
 
@@ -231,7 +263,10 @@ impl Request {
             | Request::SetNotes { key, .. }
             | Request::RegisterAgent { key, .. }
             | Request::ListAgents { key, .. }
-            | Request::Unclaim { key, .. } => Some(key),
+            | Request::Unclaim { key, .. }
+            | Request::SendIdeas { key, .. }
+            | Request::CancelIdeas { key, .. }
+            | Request::GetIdeas { key, .. } => Some(key),
             Request::MoveList { from, .. } => Some(from),
             Request::Ping
             | Request::Version
@@ -242,15 +277,12 @@ impl Request {
             | Request::AcquireResource { .. }
             | Request::ReleaseResource { .. }
             | Request::ListResources
-            | Request::ResourceActivity { .. } => None,
+            | Request::ResourceActivity { .. }
+            | Request::FinishIdeas { .. } => None,
         }
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "short-lived wire messages; boxing would only add noise at every match"
-)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Response {
@@ -304,6 +336,17 @@ pub enum Response {
     /// Newest first.
     ResourceActivity {
         entries: Vec<ResourceActivity>,
+    },
+    /// The active batch, finished ones (newest first), and whether the
+    /// service has `hc` (so Send is possible).
+    Ideas {
+        active: Option<IdeaBatch>,
+        history: Vec<IdeaBatch>,
+        hc: bool,
+    },
+    /// Answers `FinishIdeas`: how many todos the batch added or updated.
+    IdeasFinished {
+        tasks: u32,
     },
 }
 
@@ -400,6 +443,10 @@ pub enum Event {
         key: ListKey,
     },
     AgentsChanged {
+        key: ListKey,
+    },
+    /// An idea batch started, finished or was abandoned; refetch with `GetIdeas`.
+    IdeasChanged {
         key: ListKey,
     },
     /// A shared resource's holders or queue changed. Resources are global, so
@@ -808,5 +855,61 @@ mod tests {
         let s = serde_json::to_string(&f).unwrap();
         assert!(s.contains(r#""type":"NotesChanged""#));
         assert_eq!(serde_json::from_str::<EventFrame>(&s).unwrap(), f);
+    }
+
+    #[test]
+    fn idea_requests_wire_and_keys() {
+        let send = Request::SendIdeas {
+            key: key(),
+            cwd: "/w".into(),
+            hc_terminal: None,
+        };
+        let json = serde_json::to_value(&send).unwrap();
+        assert_eq!(json["type"], "SendIdeas");
+        assert_eq!(json["cwd"], "/w");
+        // hc_terminal and history default when absent.
+        let r: Request = serde_json::from_str(
+            r#"{"type":"SendIdeas","key":{"project":"/r/.git","branch":null},"cwd":"/w"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            r,
+            Request::SendIdeas {
+                hc_terminal: None,
+                ..
+            }
+        ));
+        let r: Request = serde_json::from_str(
+            r#"{"type":"GetIdeas","key":{"project":"/r/.git","branch":null}}"#,
+        )
+        .unwrap();
+        assert!(matches!(r, Request::GetIdeas { history: None, .. }));
+        let fin = Request::FinishIdeas {
+            summary: "s".into(),
+        };
+        assert_eq!(fin.kind(), "FinishIdeas");
+        assert!(fin.list_key().is_none());
+        assert_eq!(send.kind(), "SendIdeas");
+        assert!(send.list_key().is_some());
+        assert!(Request::CancelIdeas { key: key() }.list_key().is_some());
+        assert!(
+            Request::GetIdeas {
+                key: key(),
+                history: Some(3)
+            }
+            .list_key()
+            .is_some()
+        );
+        let ev = EventFrame {
+            event: Event::IdeasChanged { key: key() },
+        };
+        assert!(
+            serde_json::to_string(&ev)
+                .unwrap()
+                .contains(r#""type":"IdeasChanged""#)
+        );
+        let r = Response::IdeasFinished { tasks: 2 };
+        assert!(serde_json::to_string(&r).unwrap().contains("IdeasFinished"));
+        assert_eq!(PROTOCOL_VERSION, 6);
     }
 }

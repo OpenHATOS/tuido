@@ -26,6 +26,9 @@ pub enum Error {
     /// The service is not running and could not be started.
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
+    /// A value the caller supplied is unusable (e.g. an unbalanced quote).
+    #[error("invalid: {0}")]
+    Invalid(String),
     #[error("protocol error: {0}")]
     Protocol(String),
     /// The service answered a request with an error.
