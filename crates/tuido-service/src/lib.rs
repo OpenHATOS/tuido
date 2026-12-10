@@ -2,6 +2,7 @@
 
 pub mod agents;
 pub mod error;
+pub mod liveness;
 pub mod metrics;
 pub mod server;
 pub mod store;

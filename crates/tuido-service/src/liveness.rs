@@ -1,0 +1,267 @@
+//! Agent liveness: is the agent's host process still running, and has it
+//! been heard from recently. Garbage-collects agents that are not.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use tuido_core::model::ListKey;
+use tuido_core::protocol::Event;
+
+use crate::server::State;
+
+/// `starttime` (field 22 of `/proc/<pid>/stat`): identifies one incarnation of a pid.
+#[cfg(target_os = "linux")]
+pub fn process_start(pid: u32) -> Option<String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) may contain spaces and parentheses, so
+    // count fields from after the last `)`: the next one is field 3.
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(19).map(str::to_owned)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn process_start(_pid: u32) -> Option<String> {
+    None
+}
+
+/// Whether process `pid` is running, and (when `start` is known) is still the
+/// same process that started at `start`, not a reused pid. Off Linux there is
+/// no check and the heartbeat timeout decides.
+#[cfg(target_os = "linux")]
+pub fn host_alive(pid: u32, start: Option<&str>) -> bool {
+    if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+        return false;
+    }
+    match start {
+        Some(s) => process_start(pid).as_deref() == Some(s),
+        None => true,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn host_alive(_pid: u32, _start: Option<&str>) -> bool {
+    true
+}
+
+/// What the GC needs to know about one live agent.
+#[derive(Debug, Clone)]
+pub struct AgentLiveness {
+    pub id: String,
+    pub last_seen: DateTime<Utc>,
+    pub host_alive: bool,
+}
+
+/// What one GC tick should do.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GcPlan {
+    /// (agent id, reason) to mark gone.
+    pub gone: Vec<(String, &'static str)>,
+    /// The clock jumped (suspend): refresh everyone instead of releasing.
+    pub touch_all: bool,
+}
+
+/// Decide a tick. If the previous tick was more than `timeout` ago the whole
+/// machine slept and no heartbeat could have arrived: release nobody.
+pub fn plan_gc(
+    now: DateTime<Utc>,
+    prev_tick: Option<DateTime<Utc>>,
+    timeout: Duration,
+    agents: &[AgentLiveness],
+) -> GcPlan {
+    let timeout = chrono::Duration::from_std(timeout).unwrap_or(chrono::Duration::MAX);
+    if prev_tick.is_some_and(|p| now - p > timeout) {
+        return GcPlan {
+            gone: Vec::new(),
+            touch_all: true,
+        };
+    }
+    let gone = agents
+        .iter()
+        .filter_map(|a| {
+            if !a.host_alive {
+                Some((a.id.clone(), "exited"))
+            } else if a.last_seen < now - timeout {
+                Some((a.id.clone(), "timed out"))
+            } else {
+                None
+            }
+        })
+        .collect();
+    GcPlan {
+        gone,
+        touch_all: false,
+    }
+}
+
+/// Gone agents are kept this long for the UI, then pruned.
+const KEEP_GONE: chrono::Duration = chrono::Duration::days(7);
+const PRUNE_EVERY: chrono::Duration = chrono::Duration::hours(1);
+
+/// Every `tick`: mark agents gone whose host exited or who missed heartbeats
+/// for `timeout`, release their claims, tell subscribers. Runs until aborted.
+pub async fn gc_loop(state: Arc<State>, tick: Duration, timeout: Duration) {
+    let mut interval = tokio::time::interval(tick);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut prev: Option<DateTime<Utc>> = None;
+    let mut last_prune = Utc::now();
+    loop {
+        interval.tick().await;
+        let now = Utc::now();
+        let events = gc_once(&state, now, prev, timeout, &mut last_prune);
+        prev = Some(now);
+        for ev in events {
+            // No subscribers is fine.
+            let _ = state.events.send(ev);
+        }
+    }
+}
+
+/// One synchronous GC step; the store lock is not held past it.
+fn gc_once(
+    state: &State,
+    now: DateTime<Utc>,
+    prev: Option<DateTime<Utc>>,
+    timeout: Duration,
+    last_prune: &mut DateTime<Utc>,
+) -> Vec<Event> {
+    let mut events = Vec::new();
+    let Ok(mut store) = state.store.lock() else {
+        return events;
+    };
+    let hosts = match store.agent_hosts() {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("agent gc: {e}");
+            return events;
+        }
+    };
+    let agents: Vec<AgentLiveness> = hosts
+        .into_iter()
+        .map(|h| AgentLiveness {
+            host_alive: host_alive(h.host_pid, h.host_start.as_deref()),
+            id: h.id,
+            last_seen: h.last_seen,
+        })
+        .collect();
+    let plan = plan_gc(now, prev, timeout, &agents);
+    if plan.touch_all {
+        tracing::warn!("agent gc: clock gap, refreshing all agents");
+        if let Err(e) = store.touch_all(now) {
+            tracing::warn!("agent gc: {e}");
+        }
+    }
+    let mut keys: Vec<ListKey> = Vec::new();
+    for (id, reason) in &plan.gone {
+        match store.mark_gone(id, reason, now) {
+            Ok(rel) => {
+                tracing::info!(agent = %id, reason, released = rel.claims.len(), "agent gone");
+                for k in rel.keys {
+                    if !keys.contains(&k) {
+                        keys.push(k);
+                    }
+                }
+                for (key, todo_id, _title) in rel.claims {
+                    // Titles stay out of logs; the event carries the todo itself.
+                    if let Ok(todo) = store.get_todo_by_id(&key, &todo_id) {
+                        events.push(Event::TodoChanged { key, todo });
+                    }
+                }
+            }
+            Err(e) => tracing::warn!(agent = %id, "agent gc: {e}"),
+        }
+    }
+    events.extend(keys.into_iter().map(|key| Event::AgentsChanged { key }));
+    if now - *last_prune >= PRUNE_EVERY {
+        *last_prune = now;
+        match store.prune_gone(now - KEEP_GONE) {
+            Ok(n) if n > 0 => tracing::debug!(pruned = n, "pruned gone agents"),
+            Ok(_) => {}
+            Err(e) => tracing::warn!("agent gc: {e}"),
+        }
+    }
+    events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t0() -> DateTime<Utc> {
+        "2026-12-09T12:00:00Z".parse().unwrap()
+    }
+
+    fn agent(id: &str, last_seen: DateTime<Utc>, alive: bool) -> AgentLiveness {
+        AgentLiveness {
+            id: id.into(),
+            last_seen,
+            host_alive: alive,
+        }
+    }
+
+    const T: Duration = Duration::from_secs(300);
+
+    #[test]
+    fn plan_gc_times_out_stale() {
+        let now = t0() + chrono::Duration::minutes(10);
+        let agents = [
+            agent("old", t0(), true),
+            agent("fresh", now - chrono::Duration::seconds(30), true),
+        ];
+        let plan = plan_gc(now, Some(now - chrono::Duration::seconds(30)), T, &agents);
+        assert_eq!(plan.gone, vec![("old".to_string(), "timed out")]);
+        assert!(!plan.touch_all);
+    }
+
+    #[test]
+    fn plan_gc_releases_dead_host() {
+        let agents = [agent("a", t0(), false), agent("b", t0(), true)];
+        let plan = plan_gc(t0(), Some(t0()), T, &agents);
+        assert_eq!(plan.gone, vec![("a".to_string(), "exited")]);
+    }
+
+    #[test]
+    fn gc_skips_release_after_clock_gap() {
+        let now = t0() + chrono::Duration::minutes(30);
+        let agents = [agent("a", t0(), false), agent("b", t0(), true)];
+        let plan = plan_gc(now, Some(now - chrono::Duration::minutes(20)), T, &agents);
+        assert!(plan.touch_all);
+        assert!(plan.gone.is_empty());
+        // the first tick has no previous tick to compare with
+        assert!(!plan_gc(now, None, T, &[]).touch_all);
+    }
+
+    #[test]
+    fn host_alive_self() {
+        let me = std::process::id();
+        assert!(host_alive(me, process_start(me).as_deref()));
+        assert!(host_alive(me, None));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_alive_rejects_reused_pid() {
+        assert!(!host_alive(std::process::id(), Some("1")));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_alive_dead_pid() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!host_alive(pid, None));
+        assert!(process_start(pid).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_start_parses_after_last_paren() {
+        assert!(
+            process_start(std::process::id())
+                .unwrap()
+                .chars()
+                .all(|c| c.is_ascii_digit())
+        );
+    }
+}

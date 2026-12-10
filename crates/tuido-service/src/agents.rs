@@ -53,6 +53,15 @@ pub struct Released {
     pub claims: Vec<(ListKey, String, String)>,
 }
 
+/// What the liveness GC needs about a live agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentHost {
+    pub id: String,
+    pub host_pid: u32,
+    pub host_start: Option<String>,
+    pub last_seen: DateTime<Utc>,
+}
+
 pub enum NudgeTarget<'a> {
     Agent(&'a str),
     List(&'a ListKey),
@@ -316,12 +325,7 @@ impl Store {
         if !out.claims.is_empty() {
             let titles: Vec<String> = out.claims.iter().map(|c| format!("\"{}\"", c.2)).collect();
             let text = format!(
-                "tuido: you were {} — released claim on {}; claim again before resuming",
-                if reason == "deregistered" {
-                    "deregistered"
-                } else {
-                    "timed out"
-                },
+                "tuido: your claims were released ({reason}): {}; claim again before resuming",
                 titles.join(", ")
             );
             tx.execute(
@@ -353,6 +357,32 @@ impl Store {
         Ok(stmt
             .query_map([], agent_from_row)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Host process facts of every live agent.
+    pub fn agent_hosts(&self) -> Result<Vec<AgentHost>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, host_pid, host_start, last_seen FROM agents WHERE gone_at IS NULL \
+             ORDER BY registered_at, id",
+        )?;
+        Ok(stmt
+            .query_map([], |r| {
+                Ok(AgentHost {
+                    id: r.get(0)?,
+                    host_pid: r.get(1)?,
+                    host_start: r.get(2)?,
+                    last_seen: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One todo of `key`'s list, with its blockers.
+    pub fn get_todo_by_id(&self, key: &ListKey, id: &str) -> Result<Todo> {
+        let list = require_list(&self.conn, key)?;
+        let mut todos = vec![get_todo(&self.conn, &list.id, id)?];
+        hydrate(&self.conn, &mut todos)?;
+        Ok(todos.remove(0))
     }
 
     /// Ids of live agents last seen before `cutoff`.
@@ -610,6 +640,49 @@ mod tests {
             s.mark_gone("a1", "timed out", t0()).unwrap(),
             Released::default()
         );
+    }
+
+    fn nudge_text(s: &Store, agent: &str) -> String {
+        s.conn
+            .query_row("SELECT text FROM nudges WHERE agent_id = ?", [agent], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn mark_gone_notice_names_the_reason() {
+        for reason in ["deregistered", "timed out", "exited", "terminal ended"] {
+            let (_t, mut s) = store();
+            let k = key("a");
+            s.register_agent(reg("a1", &k), "claude", t0()).unwrap();
+            claimed(&mut s, &k, "Fix the parser", "a1", t0());
+            claimed(&mut s, &k, "Other", "a1", t0());
+            s.mark_gone("a1", reason, t0()).unwrap();
+            assert_eq!(
+                nudge_text(&s, "a1"),
+                format!(
+                    "tuido: your claims were released ({reason}): \"Fix the parser\", \"Other\"; claim again before resuming"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn agent_hosts_lists_live_agents_with_start() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        let mut r = reg("a1", &k);
+        r.host_start = Some("12345");
+        s.register_agent(r, "claude", t0()).unwrap();
+        s.register_agent(reg("a2", &k), "claude", t0()).unwrap();
+        s.mark_gone("a2", "exited", t0()).unwrap();
+        let hosts = s.agent_hosts().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].id, "a1");
+        assert_eq!(hosts[0].host_pid, 9);
+        assert_eq!(hosts[0].host_start.as_deref(), Some("12345"));
+        assert_eq!(hosts[0].last_seen, t0());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use tuido_core::model::ListKey;
 use tuido_core::paths::Paths;
 use tuido_core::protocol::{ErrorCode, Event, Request, Response};
 use tuido_service::ServiceError;
-use tuido_service::server::{Stop, acquire_lock, bind, serve};
+use tuido_service::server::{ServeOptions, Stop, acquire_lock, bind, serve};
 use tuido_service::store::Store;
 
 struct Running {
@@ -23,7 +23,7 @@ async fn start() -> Running {
     let listener = bind(&paths.socket).await.unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
-        serve(listener, store, async {
+        serve(listener, store, ServeOptions::default(), async {
             let _ = rx.await;
             Stop::Shutdown
         })
@@ -396,4 +396,107 @@ async fn notes_over_the_socket() {
         Response::Notes { body, .. } => assert_eq!(body, "hi"),
         other => panic!("{other:?}"),
     }
+}
+
+#[tokio::test]
+async fn gc_releases_agent_whose_host_exits() {
+    use tuido_core::model::Status;
+    use tuido_service::agents::AgentReg;
+    use tuido_service::liveness::process_start;
+    use tuido_service::store::{Caller, NewTodo, TodoChanges};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::from_home(tmp.path().to_path_buf());
+    let k = key("gc");
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let host_pid = child.id();
+    {
+        // Register and claim straight through a store on the same file: there
+        // is no wire request for registering yet.
+        let mut s = Store::open(&paths.db).unwrap();
+        let now = chrono::Utc::now();
+        s.register_agent(
+            AgentReg {
+                id: "a1",
+                key: &k,
+                pid: std::process::id(),
+                host_pid,
+                host_start: process_start(host_pid).as_deref(),
+                hc_terminal: None,
+                idea_batch: None,
+            },
+            "claude",
+            now,
+        )
+        .unwrap();
+        let todo = s
+            .add_todo(
+                &k,
+                NewTodo {
+                    title: "claimed",
+                    ..Default::default()
+                },
+                "u",
+            )
+            .unwrap();
+        s.update_todo(
+            &k,
+            &todo.id,
+            TodoChanges {
+                status: Some(Status::InProgress),
+                ..Default::default()
+            },
+            Caller {
+                actor: "claude",
+                agent: Some("a1"),
+            },
+        )
+        .unwrap();
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let store = Store::open(&paths.db).unwrap();
+    let listener = bind(&paths.socket).await.unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let opts = ServeOptions {
+        gc_tick: Duration::from_millis(100),
+        timeout: Duration::from_secs(300),
+        herdr: None,
+    };
+    let server = tokio::spawn(async move {
+        serve(listener, store, opts, async {
+            let _ = rx.await;
+            Stop::Shutdown
+        })
+        .await
+        .unwrap();
+    });
+
+    let mut client = ServiceClient::connect(&paths).await.unwrap();
+    let released = async {
+        loop {
+            let r = client
+                .call("t", Request::GetList { key: k.clone() })
+                .await
+                .unwrap();
+            if let Response::List { todos, .. } = r
+                && todos[0].status == Status::Pending
+            {
+                return todos;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let todos = tokio::time::timeout(Duration::from_secs(2), released)
+        .await
+        .expect("todo released within 2 s");
+    assert_eq!(todos[0].status, Status::Pending);
+    assert!(todos[0].claimed_by.is_none());
+
+    tx.send(()).unwrap();
+    server.await.unwrap();
 }

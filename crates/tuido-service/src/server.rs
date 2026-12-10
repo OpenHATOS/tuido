@@ -31,8 +31,8 @@ pub const ACTIVITY_MAX: u32 = 500;
 
 /// Shared by every connection.
 pub struct State {
-    store: Mutex<Store>,
-    events: broadcast::Sender<Event>,
+    pub(crate) store: Mutex<Store>,
+    pub(crate) events: broadcast::Sender<Event>,
     metrics: Metrics,
 }
 
@@ -89,14 +89,45 @@ pub enum Stop {
 /// How long subscriber tasks get to write `Restarting` before `serve` returns.
 const RESTART_NOTICE: Duration = Duration::from_millis(200);
 
+/// Terminal-multiplexer knowledge (herdr's `hc`). The implementation arrives
+/// with the nudge work; `serve` only carries it.
+pub trait Herdr: Send + Sync {}
+
+/// What `serve` runs besides accepting connections.
+#[derive(Clone)]
+pub struct ServeOptions {
+    /// How often the agent GC runs.
+    pub gc_tick: Duration,
+    /// An agent unheard from for this long is gone.
+    pub timeout: Duration,
+    pub herdr: Option<Arc<dyn Herdr>>,
+}
+
+impl Default for ServeOptions {
+    fn default() -> Self {
+        ServeOptions {
+            gc_tick: Duration::from_secs(30),
+            timeout: Duration::from_secs(300),
+            herdr: None,
+        }
+    }
+}
+
 /// Accept until `stop` resolves. On `Stop::Upgrade`, first broadcast
 /// `Event::Restarting`, then wait 200 ms so subscriber tasks can write it.
 pub async fn serve(
     listener: UnixListener,
     store: Store,
+    options: ServeOptions,
     stop: impl Future<Output = Stop>,
 ) -> Result<Stop, ServiceError> {
     let state = Arc::new(State::new(store));
+    // Aborted on every way out, so the GC never outlives `serve`.
+    let _gc = AbortOnDrop(tokio::spawn(crate::liveness::gc_loop(
+        state.clone(),
+        options.gc_tick,
+        options.timeout,
+    )));
     tokio::pin!(stop);
     loop {
         tokio::select! {
@@ -120,6 +151,14 @@ pub async fn serve(
                 });
             }
         }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

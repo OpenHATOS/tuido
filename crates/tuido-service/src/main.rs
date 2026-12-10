@@ -12,7 +12,7 @@ use tuido_core::exec::check_exec_format;
 use tuido_core::telemetry::{self, LocalLog};
 use tuido_core::{config, paths};
 use tuido_service::ServiceError;
-use tuido_service::server::{Stop, acquire_lock, bind, serve};
+use tuido_service::server::{ServeOptions, Stop, acquire_lock, bind, serve};
 use tuido_service::store::Store;
 use tuido_service::upgrade::{SETTLE, Watcher, fingerprint, wait_for_upgrade};
 
@@ -112,7 +112,13 @@ fn run(args: Args) -> Result<(), ServiceError> {
                     why = upgraded => why,
                 }
             };
-            serve(listener, store, stop).await
+            // Built per iteration: the GC task lives on this runtime and dies with it.
+            let options = ServeOptions {
+                gc_tick: Duration::from_secs(30),
+                timeout: cfg.agents.timeout(),
+                herdr: None,
+            };
+            serve(listener, store, options, stop).await
         });
         let _ = std::fs::remove_file(&paths.socket);
         // Drop the store and every connection before exec. Async tasks are
