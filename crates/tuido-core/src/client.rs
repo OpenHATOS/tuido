@@ -42,6 +42,17 @@ impl ServiceClient {
     /// Send one request and wait for its reply. Service-side errors come back
     /// as [`Error::Service`].
     pub async fn call(&mut self, actor: &str, req: Request) -> Result<Response> {
+        Ok(self.call_as(actor, None, req).await?.0)
+    }
+
+    /// Like [`call`](Self::call), but identifies the calling `agent` and
+    /// returns the reply's notices too.
+    pub async fn call_as(
+        &mut self,
+        actor: &str,
+        agent: Option<&str>,
+        req: Request,
+    ) -> Result<(Response, Vec<String>)> {
         let id = self.next_id;
         self.next_id += 1;
         let env = Envelope {
@@ -49,6 +60,7 @@ impl ServiceClient {
             actor: actor.to_string(),
             req,
             traceparent: crate::telemetry::current_traceparent(),
+            agent: agent.map(str::to_string),
         };
         let mut line = serde_json::to_string(&env).map_err(|e| Error::Protocol(e.to_string()))?;
         line.push('\n');
@@ -65,7 +77,7 @@ impl ServiceClient {
             )));
         }
         match reply.body {
-            ReplyBody::Ok(r) => Ok(r),
+            ReplyBody::Ok(r) => Ok((r, reply.notices)),
             ReplyBody::Err(e) => Err(Error::Service(e)),
         }
     }
@@ -308,7 +320,12 @@ mod tests {
                 // A real pre-protocol-2 service can't parse `Version` at all and
                 // answers like any malformed line: id 0, `invalid`.
                 let id = if old_version_call { 0 } else { env.id };
-                let mut out = serde_json::to_string(&Reply { id, body }).unwrap();
+                let mut out = serde_json::to_string(&Reply {
+                    id,
+                    body,
+                    notices: vec![],
+                })
+                .unwrap();
                 out.push('\n');
                 w.write_all(out.as_bytes()).await.unwrap();
                 if let Some(ev) = then {
@@ -423,6 +440,7 @@ mod tests {
                 let mut out = serde_json::to_string(&Reply {
                     id: env.id,
                     body: ReplyBody::Ok(Response::Pong),
+                    notices: vec![],
                 })
                 .unwrap();
                 out.push('\n');

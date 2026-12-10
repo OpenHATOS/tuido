@@ -635,6 +635,7 @@ mod tests {
             description: None,
             blocked_by: Vec::new(),
             waiting_on: Vec::new(),
+            claimed_by: None,
         }
     }
 

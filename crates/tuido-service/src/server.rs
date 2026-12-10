@@ -140,6 +140,7 @@ async fn connection(state: Arc<State>, stream: UnixStream) -> Result<(), Service
                     &Reply {
                         id: 0,
                         body: ReplyBody::Err(body),
+                        notices: Vec::new(),
                     },
                 )
                 .await?;
@@ -155,7 +156,15 @@ async fn connection(state: Arc<State>, stream: UnixStream) -> Result<(), Service
             let body = ReplyBody::Ok(Response::Subscribed);
             finish(&state.metrics, &span, env.req.kind(), None, &body, start);
             drop(span);
-            write_json(&mut w, &Reply { id: env.id, body }).await?;
+            write_json(
+                &mut w,
+                &Reply {
+                    id: env.id,
+                    body,
+                    notices: Vec::new(),
+                },
+            )
+            .await?;
             return stream_events(&state.metrics, rx, key, lines, w).await;
         }
         let reply = handle(&state, env);
@@ -196,7 +205,8 @@ fn concerns(ev: &Event, key: &ListKey) -> bool {
     match ev {
         Event::TodoChanged { key: k, .. }
         | Event::TodoDeleted { key: k, .. }
-        | Event::NotesChanged { key: k } => k == key,
+        | Event::NotesChanged { key: k }
+        | Event::AgentsChanged { key: k } => k == key,
         Event::ListMoved { from, to } => from == key || to == key,
         Event::Restarting => true,
     }
@@ -227,7 +237,11 @@ pub fn handle(state: &State, env: Envelope) -> Reply {
         Err(e) => ReplyBody::Err(e.to_body()),
     };
     finish(&state.metrics, &span, kind, action, &body, start);
-    Reply { id, body }
+    Reply {
+        id,
+        body,
+        notices: Vec::new(),
+    }
 }
 
 /// The span of one request, named by its type. Carries ids, the actor and
@@ -426,6 +440,14 @@ fn execute(
             let notes = store.set_notes(&key, &body, actor, Utc::now())?;
             (notes_response(notes), Some(Event::NotesChanged { key }))
         }
+        // TEMPORARY (plan D task 1): task 6 implements the agent requests.
+        Request::RegisterAgent { .. }
+        | Request::Heartbeat { .. }
+        | Request::DeregisterAgent { .. }
+        | Request::ListAgents { .. }
+        | Request::Unclaim { .. } => {
+            return Err(tuido_core::Error::NotImplemented("agents").into());
+        }
         Request::Subscribe { .. } => {
             return Err(ServiceError::Invalid(
                 "Subscribe is handled per connection".into(),
@@ -479,6 +501,7 @@ mod tests {
             actor: "agent-a".into(),
             req,
             traceparent,
+            agent: None,
         }
     }
 

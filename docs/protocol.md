@@ -24,6 +24,11 @@ line, in order. One connection can carry any number of requests.
   `00-<trace-id>-<span-id>-<flags>`. It is omitted when the caller has no
   active trace, and ignored when absent or malformed. It is additive, so
   `PROTOCOL_VERSION` is unchanged.
+- `agent` (optional) is the id of the calling registered agent (the MCP
+  process). CLI and TUI requests omit it, which is how the service tells the
+  user from an agent; the actor string is never used for that.
+- A `Reply` may carry `notices` (optional array of strings, omitted when
+  empty): messages for the caller. Clients that don't know it ignore it.
 - A line that doesn't parse gets `{"id":0,"err":{"code":"invalid",…}}` and the
   connection stays open.
 
@@ -35,7 +40,7 @@ Every request except `Ping` carries a `ListKey`
 | `type` | Fields | `ok` response |
 |---|---|---|
 | `Ping` | — | `Pong` |
-| `Version` | — | `Version { protocol }` (currently 3). Services before protocol 2 answer with an error; `ensure_running` then refuses the service, because an older service silently drops fields it doesn't know |
+| `Version` | — | `Version { protocol }` (currently 4). Services before protocol 2 answer with an error; `ensure_running` then refuses the service, because an older service silently drops fields it doesn't know |
 | `GetList` | `key` | `List { list: TodoList\|null, todos: [Todo] }`: flat, ordered by parent then position |
 | `AddTodo` | `key, parent_id?, title, note?, url?, description?, blocks?` | `Todo { todo }`; with `blocks`, that existing todo now waits on the new one (one transaction: if the link is refused, nothing is created) |
 | `UpdateTodo` | `key, id, title?, note?, status?, url?, description?` | `Todo { todo }`; `""` clears `note`, `url`, `description`; `status: blocked` is refused |
@@ -49,6 +54,16 @@ Every request except `Ping` carries a `ListKey`
 | `Search` | `key, query, all_lists?, include_done?, limit?` | `SearchResults { hits: [{key, id, title, status, snippet}] }`; default 20, max 100 |
 | `GetNotes` | `key` | `Notes { body, updated_at?, updated_by? }`; empty `body` and null `updated_*` before the first write. Never creates the list |
 | `SetNotes` | `key, body` | `Notes { … }` as saved; replaces the whole document, creating the list if needed. `body` over 256 KiB (262144 bytes) is `invalid` |
+| `RegisterAgent` | `key, agent_id, pid, host_pid, hc_terminal?, idea_batch?` | `Ok` |
+| `Heartbeat` | `agent_id` | `Ok` |
+| `DeregisterAgent` | `agent_id` | `Ok` |
+| `ListAgents` | `key, all?` | `Agents { agents: [Agent] }`; `all` includes agents that are gone |
+| `Unclaim` | `key, id` | `Todo { todo }`; releases the claim on the todo |
+
+The agent requests are defined in protocol 4 and implemented by the service
+in a later step: until then it answers them with `not_implemented`.
+
+A `Todo` may also carry `claimed_by` (the claiming agent's label; omitted when unclaimed).
 
 Every `Todo` in a response carries `blocked_by` and `waiting_on` (see
 [data-model.md](data-model.md#blocked)); its `status` is the stored one, and
@@ -73,8 +88,11 @@ ignored, and closing the connection ends the subscription.
 {"event":{"type":"TodoDeleted","key":{…},"id":"…"}}
 {"event":{"type":"ListMoved","from":{…},"to":{…}}}
 {"event":{"type":"NotesChanged","key":{…}}}
+{"event":{"type":"AgentsChanged","key":{…}}}
 {"event":{"type":"Restarting"}}
 ```
+
+`AgentsChanged` carries only the key; clients refetch with `ListAgents`.
 
 `NotesChanged` carries only the key; clients refetch with `GetNotes`.
 
@@ -99,4 +117,5 @@ A slow subscriber can miss events. Clients therefore treat any event as
 | `invalid` | bad input: blank title, cycle or link loop, target list exists, bad url, oversized description or notes, setting `blocked`, starting a blocked todo, empty search, malformed line |
 | `already_running` | reserved (a second service exits rather than replying) |
 | `not_implemented` | reserved for requests a service version doesn't support |
+| `conflict` | the request clashes with current state (a todo claimed by another agent) |
 | `internal` | database or other unexpected failure |

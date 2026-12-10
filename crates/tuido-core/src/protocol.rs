@@ -8,13 +8,13 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Activity, ListKey, Status, Todo, TodoList};
+use crate::model::{Activity, Agent, ListKey, Status, Todo, TodoList};
 
 /// Bumped whenever a request gains a field or variant a client relies on.
 /// A service older than this drops new fields silently (serde ignores
 /// unknown fields), so clients refuse it; see `client::ensure_running`.
-/// 1: the MVP (no `Version` request). 2: links, url, description, search. 3: notes.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// 1: the MVP (no `Version` request). 2: links, url, description, search. 3: notes. 4: agents and claims.
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// A client request with its correlation id and the acting identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +26,10 @@ pub struct Envelope {
     /// Optional; a receiver ignores it when absent or malformed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traceparent: Option<String>,
+    /// Registered agent id of the caller; absent for the CLI and TUI (the
+    /// user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -116,6 +120,34 @@ pub enum Request {
         key: ListKey,
         body: String,
     },
+    /// Register (or re-register) the calling agent; answered with
+    /// `Response::Ok`.
+    RegisterAgent {
+        agent_id: String,
+        key: ListKey,
+        pid: u32,
+        host_pid: u32,
+        hc_terminal: Option<String>,
+        #[serde(default)]
+        idea_batch: Option<String>,
+    },
+    Heartbeat {
+        agent_id: String,
+    },
+    DeregisterAgent {
+        agent_id: String,
+    },
+    /// Agents of the list; `all` includes those that are gone.
+    ListAgents {
+        key: ListKey,
+        #[serde(default)]
+        all: bool,
+    },
+    /// Release the claim on todo `id`.
+    Unclaim {
+        key: ListKey,
+        id: String,
+    },
 }
 
 impl Request {
@@ -137,6 +169,11 @@ impl Request {
             Request::Search { .. } => "Search",
             Request::GetNotes { .. } => "GetNotes",
             Request::SetNotes { .. } => "SetNotes",
+            Request::RegisterAgent { .. } => "RegisterAgent",
+            Request::Heartbeat { .. } => "Heartbeat",
+            Request::DeregisterAgent { .. } => "DeregisterAgent",
+            Request::ListAgents { .. } => "ListAgents",
+            Request::Unclaim { .. } => "Unclaim",
         }
     }
 
@@ -154,13 +191,23 @@ impl Request {
             | Request::RemoveLink { key, .. }
             | Request::Search { key, .. }
             | Request::GetNotes { key, .. }
-            | Request::SetNotes { key, .. } => Some(key),
+            | Request::SetNotes { key, .. }
+            | Request::RegisterAgent { key, .. }
+            | Request::ListAgents { key, .. }
+            | Request::Unclaim { key, .. } => Some(key),
             Request::MoveList { from, .. } => Some(from),
-            Request::Ping | Request::Version => None,
+            Request::Ping
+            | Request::Version
+            | Request::Heartbeat { .. }
+            | Request::DeregisterAgent { .. } => None,
         }
     }
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "short-lived wire messages; boxing would only add noise at every match"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Response {
@@ -195,6 +242,11 @@ pub enum Response {
         #[serde(default)]
         updated_by: Option<String>,
     },
+    Agents {
+        agents: Vec<Agent>,
+    },
+    /// Answers `RegisterAgent`, `Heartbeat` and `DeregisterAgent`.
+    Ok,
 }
 
 /// One search result. `status` is the effective status.
@@ -213,6 +265,9 @@ pub struct Reply {
     pub id: u64,
     #[serde(flatten)]
     pub body: ReplyBody,
+    /// Messages for the caller (e.g. nudges); shown to the user or agent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 #[expect(
@@ -241,6 +296,7 @@ pub enum ErrorCode {
     Invalid,
     AlreadyRunning,
     Internal,
+    Conflict,
 }
 
 impl ErrorCode {
@@ -252,6 +308,7 @@ impl ErrorCode {
             ErrorCode::Invalid => "invalid",
             ErrorCode::AlreadyRunning => "already_running",
             ErrorCode::Internal => "internal",
+            ErrorCode::Conflict => "conflict",
         }
     }
 }
@@ -284,6 +341,9 @@ pub enum Event {
     NotesChanged {
         key: ListKey,
     },
+    AgentsChanged {
+        key: ListKey,
+    },
     /// A new service binary was installed; the service is about to restart.
     Restarting,
 }
@@ -310,6 +370,7 @@ mod tests {
             actor: "user".into(),
             req: Request::Ping,
             traceparent: None,
+            agent: None,
         };
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
@@ -325,6 +386,7 @@ mod tests {
             actor: "user".into(),
             req: Request::Ping,
             traceparent: Some(tp.into()),
+            agent: None,
         };
         let s = serde_json::to_string(&e).unwrap();
         assert!(s.contains(tp), "{s}");
@@ -376,6 +438,7 @@ mod tests {
             ErrorCode::Invalid,
             ErrorCode::AlreadyRunning,
             ErrorCode::Internal,
+            ErrorCode::Conflict,
         ] {
             assert_eq!(
                 serde_json::to_string(&c).unwrap(),
@@ -392,6 +455,7 @@ mod tests {
                 code: ErrorCode::NotImplemented,
                 message: "x".into(),
             }),
+            notices: vec![],
         };
         assert_eq!(
             serde_json::to_string(&r).unwrap(),
@@ -412,6 +476,125 @@ mod tests {
             serde_json::to_string(&Status::InProgress).unwrap(),
             r#""in_progress""#
         );
+    }
+
+    #[test]
+    fn envelope_agent_is_optional_on_the_wire() {
+        let old = r#"{"id":1,"actor":"user","req":{"type":"Ping"}}"#;
+        let env: Envelope = serde_json::from_str(old).unwrap();
+        assert_eq!(env.agent, None);
+        assert!(!serde_json::to_string(&env).unwrap().contains("agent"));
+        let with = Envelope {
+            agent: Some("a1".into()),
+            ..env
+        };
+        let s = serde_json::to_string(&with).unwrap();
+        assert!(s.contains(r#""agent":"a1""#), "{s}");
+        assert_eq!(serde_json::from_str::<Envelope>(&s).unwrap(), with);
+    }
+
+    #[test]
+    fn reply_notices_default_empty_and_skip() {
+        let r: Reply = serde_json::from_str(r#"{"id":1,"ok":{"type":"Pong"}}"#).unwrap();
+        assert!(r.notices.is_empty());
+        assert!(!serde_json::to_string(&r).unwrap().contains("notices"));
+        let r = Reply {
+            notices: vec!["tuido: hi".into()],
+            ..r
+        };
+        let s = serde_json::to_string(&r).unwrap();
+        assert!(s.contains(r#""notices":["tuido: hi"]"#), "{s}");
+        assert_eq!(serde_json::from_str::<Reply>(&s).unwrap(), r);
+    }
+
+    #[test]
+    fn register_agent_roundtrip() {
+        let req = Request::RegisterAgent {
+            agent_id: "a".into(),
+            key: key(),
+            pid: 1,
+            host_pid: 2,
+            hc_terminal: Some("t".into()),
+            idea_batch: None,
+        };
+        let s = serde_json::to_string(&req).unwrap();
+        assert!(s.contains(r#""type":"RegisterAgent""#), "{s}");
+        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), req);
+        let minimal = r#"{"type":"RegisterAgent","agent_id":"a","key":{"project":"p","branch":null},"pid":1,"host_pid":2,"hc_terminal":null}"#;
+        assert!(matches!(
+            serde_json::from_str::<Request>(minimal).unwrap(),
+            Request::RegisterAgent {
+                idea_batch: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn agent_requests_kind_and_list_key() {
+        let k = key();
+        let list = Request::ListAgents {
+            key: k.clone(),
+            all: false,
+        };
+        assert_eq!(list.kind(), "ListAgents");
+        assert_eq!(list.list_key(), Some(&k));
+        let un = Request::Unclaim {
+            key: k.clone(),
+            id: "x".into(),
+        };
+        assert_eq!(un.kind(), "Unclaim");
+        assert_eq!(un.list_key(), Some(&k));
+        let reg = Request::RegisterAgent {
+            agent_id: "a".into(),
+            key: k.clone(),
+            pid: 1,
+            host_pid: 1,
+            hc_terminal: None,
+            idea_batch: None,
+        };
+        assert_eq!(reg.kind(), "RegisterAgent");
+        assert_eq!(reg.list_key(), Some(&k));
+        let hb = Request::Heartbeat {
+            agent_id: "a".into(),
+        };
+        assert_eq!(hb.kind(), "Heartbeat");
+        assert_eq!(hb.list_key(), None);
+        let de = Request::DeregisterAgent {
+            agent_id: "a".into(),
+        };
+        assert_eq!(de.kind(), "DeregisterAgent");
+        assert_eq!(de.list_key(), None);
+        let r: Request =
+            serde_json::from_str(r#"{"type":"ListAgents","key":{"project":"p","branch":null}}"#)
+                .unwrap();
+        assert!(matches!(r, Request::ListAgents { all: false, .. }));
+    }
+
+    #[test]
+    fn agents_changed_event_and_response_wire() {
+        let f = EventFrame {
+            event: Event::AgentsChanged { key: key() },
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert!(s.contains(r#""type":"AgentsChanged""#), "{s}");
+        assert_eq!(serde_json::from_str::<EventFrame>(&s).unwrap(), f);
+        let r = Response::Agents { agents: vec![] };
+        let s = serde_json::to_string(&r).unwrap();
+        assert_eq!(s, r#"{"type":"Agents","agents":[]}"#);
+        assert_eq!(
+            serde_json::to_string(&Response::Ok).unwrap(),
+            r#"{"type":"Ok"}"#
+        );
+    }
+
+    #[test]
+    fn conflict_code_is_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::Conflict).unwrap(),
+            "\"conflict\""
+        );
+        assert_eq!(ErrorCode::Conflict.as_str(), "conflict");
     }
 
     fn key() -> ListKey {

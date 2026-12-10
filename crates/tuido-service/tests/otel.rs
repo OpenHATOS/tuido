@@ -72,6 +72,7 @@ impl Conn {
             actor: "otel-test".into(),
             req,
             traceparent: None,
+            agent: None,
         };
         let mut line = serde_json::to_string(&env).unwrap();
         line.push('\n');
@@ -441,6 +442,7 @@ fn pings(socket: &Path) -> bool {
         actor: "otel-test".into(),
         req: Request::Ping,
         traceparent: None,
+        agent: None,
     };
     let line = format!("{}\n", serde_json::to_string(&env).unwrap());
     if w.write_all(line.as_bytes()).is_err() {

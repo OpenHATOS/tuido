@@ -210,6 +210,7 @@ impl Store {
             description,
             blocked_by: Vec::new(),
             waiting_on: Vec::new(),
+            claimed_by: None,
         };
         tx.execute(
             &format!(
@@ -774,6 +775,7 @@ fn todo_from_row(r: &Row<'_>) -> rusqlite::Result<Todo> {
         description: r.get(12)?,
         blocked_by: Vec::new(),
         waiting_on: Vec::new(),
+        claimed_by: None,
     })
 }
 

@@ -59,6 +59,10 @@ pub struct Todo {
     /// The subset of `blocked_by` that is not done yet. Filled by the service.
     #[serde(default)]
     pub waiting_on: Vec<String>,
+    /// `Agent::label()` of the agent holding the claim, if any. Filled by the
+    /// service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed_by: Option<String>,
 }
 
 impl Todo {
@@ -70,6 +74,37 @@ impl Todo {
         } else {
             self.status
         }
+    }
+}
+
+/// A registered agent: one MCP process working on a list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Agent {
+    pub id: String,
+    pub actor: String,
+    pub key: ListKey,
+    pub pid: u32,
+    pub host_pid: u32,
+    pub hc_terminal: Option<String>,
+    pub hc_space: Option<String>,
+    pub hc_tab: Option<String>,
+    pub hc_where: Option<String>,
+    pub hc_state: Option<String>,
+    pub registered_at: DateTime<Utc>,
+    pub last_seen: DateTime<Utc>,
+    pub gone_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub idea_batch: Option<String>,
+}
+
+impl Agent {
+    /// How the agent is shown to people: `hc_where`, else `hc_terminal`,
+    /// else `actor`.
+    pub fn label(&self) -> String {
+        self.hc_where
+            .clone()
+            .or_else(|| self.hc_terminal.clone())
+            .unwrap_or_else(|| self.actor.clone())
     }
 }
 
@@ -140,6 +175,42 @@ mod tests {
             .map(|t| t.id.as_str())
             .collect();
         assert_eq!(ids, ["a", "c"]);
+    }
+
+    #[test]
+    fn agent_label_prefers_where_then_terminal_then_actor() {
+        let now = Utc::now();
+        let mut a = Agent {
+            id: "a".into(),
+            actor: "claude".into(),
+            key: ListKey {
+                project: "p".into(),
+                branch: None,
+            },
+            pid: 1,
+            host_pid: 2,
+            hc_terminal: Some("term".into()),
+            hc_space: None,
+            hc_tab: None,
+            hc_where: Some("space/tab".into()),
+            hc_state: None,
+            registered_at: now,
+            last_seen: now,
+            gone_at: None,
+            idea_batch: None,
+        };
+        assert_eq!(a.label(), "space/tab");
+        a.hc_where = None;
+        assert_eq!(a.label(), "term");
+        a.hc_terminal = None;
+        assert_eq!(a.label(), "claude");
+    }
+
+    #[test]
+    fn todo_claimed_by_defaults_none_and_skips() {
+        let t = sample_todo();
+        assert_eq!(t.claimed_by, None);
+        assert!(!serde_json::to_string(&t).unwrap().contains("claimed_by"));
     }
 
     #[test]

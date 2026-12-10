@@ -33,6 +33,14 @@ version = 1
 
 [tui]
 # theme = "default"
+
+[hc]
+# enabled = true          # false disables all hc integration
+# path = "hc"             # hc binary
+
+[agents]
+# heartbeat_secs = 60
+# timeout_secs = 300      # gone after this long without a heartbeat
 "#;
 
 /// Parsed configuration. Every field has a default; unknown keys are ignored
@@ -46,6 +54,8 @@ pub struct Config {
     pub log: LogConfig,
     pub otel: OtelConfig,
     pub tui: TuiConfig,
+    pub hc: HcConfig,
+    pub agents: AgentsConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
@@ -85,6 +95,36 @@ pub struct LogConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(default)]
 pub struct TuiConfig {}
+
+/// `[hc]`: herdr (`hc`) integration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct HcConfig {
+    /// `false` disables all hc integration. Unset means on.
+    pub enabled: Option<bool>,
+    /// The `hc` binary. Unset means `hc` from PATH.
+    pub path: Option<PathBuf>,
+}
+
+/// `[agents]`: liveness timing.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+#[serde(default)]
+pub struct AgentsConfig {
+    pub heartbeat_secs: Option<u64>,
+    pub timeout_secs: Option<u64>,
+}
+
+impl AgentsConfig {
+    /// Interval between heartbeats; default 60 s.
+    pub fn heartbeat(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.heartbeat_secs.unwrap_or(60))
+    }
+
+    /// Silence after which an agent is gone; default 300 s.
+    pub fn timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.timeout_secs.unwrap_or(300))
+    }
+}
 
 /// `[otel]`: OpenTelemetry export. Off unless `endpoint` is set.
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
@@ -185,6 +225,30 @@ mod tests {
         assert_eq!(c.service.upgrade_check(), None);
         let c: Config = toml::from_str("[service]\nupgrade_check_secs = 1\n").unwrap();
         assert_eq!(c.service.upgrade_check(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn agents_defaults_are_60_and_300() {
+        use std::time::Duration;
+        let c = Config::default();
+        assert_eq!(c.agents.heartbeat(), Duration::from_secs(60));
+        assert_eq!(c.agents.timeout(), Duration::from_secs(300));
+        let c: Config =
+            toml::from_str("[agents]\nheartbeat_secs = 5\ntimeout_secs = 20\n").unwrap();
+        assert_eq!(c.agents.heartbeat(), Duration::from_secs(5));
+        assert_eq!(c.agents.timeout(), Duration::from_secs(20));
+    }
+
+    #[test]
+    fn default_config_parses_with_hc_and_agents() {
+        assert!(DEFAULT_CONFIG.contains("[hc]"));
+        assert!(DEFAULT_CONFIG.contains("[agents]"));
+        let c: Config = toml::from_str(DEFAULT_CONFIG).unwrap();
+        assert_eq!(c.hc, HcConfig::default());
+        assert_eq!(c.agents, AgentsConfig::default());
+        let c: Config = toml::from_str("[hc]\nenabled = false\npath = \"/x/hc\"\n").unwrap();
+        assert_eq!(c.hc.enabled, Some(false));
+        assert_eq!(c.hc.path, Some(PathBuf::from("/x/hc")));
     }
 
     #[test]
