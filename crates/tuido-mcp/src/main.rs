@@ -7,7 +7,14 @@ use tuido_core::{config, context, paths};
 use tuido_mcp::actor::new_proc_id;
 use tuido_mcp::server::TuidoMcp;
 
-fn main() -> anyhow::Result<()> {
+fn main() {
+    if let Err(e) = start() {
+        eprintln!("tuido-mcp: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn start() -> anyhow::Result<()> {
     let paths = paths::Paths::resolve()?;
     paths::bootstrap(&paths)?;
     let cfg = config::load(&paths.config)?;

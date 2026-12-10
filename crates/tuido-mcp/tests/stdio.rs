@@ -114,6 +114,14 @@ fn lists_tools_without_service() {
 /// Run one failing `add_todo` through `tuido-mcp` with OTLP export on, then
 /// close stdin and wait for a clean exit. `TUIDO_LOG` is set only when given.
 fn export_run(c: &FakeCollector, title: &str, log: Option<&str>) {
+    export_call(c, "add_todo", title, log);
+}
+
+fn export_run_tool(c: &FakeCollector, tool: &str, log: Option<&str>) {
+    export_call(c, tool, "x", log);
+}
+
+fn export_call(c: &FakeCollector, tool: &str, title: &str, log: Option<&str>) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -169,11 +177,14 @@ fn export_run(c: &FakeCollector, title: &str, log: Option<&str>) {
     send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
     let call = serde_json::json!({
         "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "add_todo", "arguments": {"title": title}}
+        "params": {"name": tool, "arguments": {"title": title}}
     });
     send(&call.to_string());
     let reply = wait_for(2);
-    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(
+        reply["result"]["isError"] == true || reply.get("error").is_some(),
+        "{reply}"
+    );
 
     drop(send);
     drop(stdin);
@@ -230,4 +241,44 @@ fn trace_logging_never_exports_arguments() {
         c.spans()
     );
     assert!(!c.any_body_contains("Mcp secret 7be"));
+}
+
+#[test]
+fn invalid_otel_config_is_a_prefixed_startup_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.toml"),
+        "[otel]\nendpoint = \"https://x\"\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tuido-mcp"))
+        .env("TUIDO_HOME", &home)
+        .current_dir(tmp.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("tuido-mcp: invalid [otel] config:"),
+        "{err}"
+    );
+}
+
+#[test]
+fn unknown_tool_names_are_not_exported() {
+    let c = FakeCollector::start();
+    export_run_tool(&c, "zz_unknown_tool_9f3", None);
+    assert!(
+        c.wait_until(Duration::from_secs(5), |c| c
+            .spans()
+            .iter()
+            .any(|s| s.name == "unknown")),
+        "{:?}",
+        c.spans()
+    );
+    assert!(!c.any_body_contains("zz_unknown_tool_9f3"));
 }

@@ -584,7 +584,13 @@ impl ServerHandler for TuidoMcp {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let name = request.name.to_string();
+        // Names the router doesn't know collapse to one value, so a client
+        // can't create unbounded span names or metric series.
+        let name = if self.tool_router.has_route(&request.name) {
+            request.name.to_string()
+        } else {
+            "unknown".to_string()
+        };
         let span = tracing::info_span!(
             "tool_call",
             otel.name = %name,
