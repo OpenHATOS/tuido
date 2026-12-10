@@ -262,6 +262,8 @@ pub struct TuidoMcp {
     /// The default actor the tool path last resolved from the client's info;
     /// lifecycle requests reuse it so the stored actor doesn't flip.
     actor_seen: Arc<Mutex<Option<String>>>,
+    /// Signalled once `initialize` has delivered the client's name.
+    client_known: Arc<tokio::sync::Notify>,
     tool_router: ToolRouter<Self>,
     /// Started to brainstorm ideas (`TUIDO_IDEA_BATCH`): gets `finish_ideas`
     /// and the helper preamble.
@@ -279,6 +281,7 @@ impl TuidoMcp {
             proc_id,
             registered: Arc::new(AtomicBool::new(false)),
             actor_seen: Arc::new(Mutex::new(None)),
+            client_known: Arc::new(tokio::sync::Notify::new()),
             // `finish_ideas` is routed only for a helper (see `as_helper`), so
             // listing, calling and telemetry all follow the router.
             tool_router: {
@@ -338,11 +341,28 @@ impl TuidoMcp {
     }
 
     /// Remember the default actor for this client (never a per-call override).
+    /// If the service was told a different one, register again.
+    fn remember_actor(&self, client: Option<&str>) {
+        let a = resolve_actor(None, self.env_actor(), client, &self.proc_id);
+        if let Ok(mut g) = self.actor_seen.lock() {
+            if g.as_deref() != Some(a.as_str()) {
+                self.set_registered(false);
+            }
+            *g = Some(a);
+        }
+    }
+
     fn note_actor(&self, ctx: &RequestContext<RoleServer>) {
         let client = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
-        let a = resolve_actor(None, self.env_actor(), client.as_deref(), &self.proc_id);
-        if let Ok(mut g) = self.actor_seen.lock() {
-            *g = Some(a);
+        self.remember_actor(client.as_deref());
+    }
+
+    /// Wait (up to `limit`) until `initialize` has told us who the client is,
+    /// so the first registration carries its name rather than `agent:`.
+    pub async fn wait_for_client(&self, limit: std::time::Duration) {
+        let known = || self.actor_seen.lock().is_ok_and(|g| g.is_some());
+        if !known() {
+            let _ = tokio::time::timeout(limit, self.client_known.notified()).await;
         }
     }
 
@@ -986,6 +1006,19 @@ impl ServerHandler for TuidoMcp {
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(text)
+    }
+
+    /// Records the client's name (for the actor of lifecycle requests) as
+    /// soon as it is known, then answers as the default does.
+    async fn initialize(
+        &self,
+        request: rmcp::model::InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        self.remember_actor(Some(&request.client_info.name));
+        self.client_known.notify_one();
+        self.negotiate_initialize(&request)
     }
 
     /// Runs the tool inside a `tool_call` span (so `ServiceClient` propagates

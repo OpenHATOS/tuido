@@ -841,3 +841,21 @@ fn finish_ideas_is_exported_by_name_only_for_a_helper() {
     );
     assert!(!c.spans().iter().any(|s| s.name == "finish_ideas"));
 }
+
+#[test]
+fn registration_uses_the_client_name_without_any_tool_call() {
+    let home = Home::new();
+    let key = work_key(&home);
+    // The service is already up, so the first heartbeat tick registers at
+    // once: the actor must still come from clientInfo, not `agent:`.
+    home.start_service();
+    let mut mcp = Mcp::spawn(&home, "t95", None);
+    assert!(
+        home.wait_agents(&key, Duration::from_secs(3), |a| {
+            a.len() == 1 && a[0].actor.starts_with("test:")
+        }),
+        "actor was {:?}",
+        home.agents(&key).first().map(|a| a.actor.clone())
+    );
+    mcp.close();
+}

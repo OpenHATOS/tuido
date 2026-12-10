@@ -49,6 +49,8 @@ async fn send(server: &TuidoMcp, req: Request) -> tuido_core::Result<()> {
 /// Register, then heartbeat every `every`; re-register when the service
 /// doesn't know this agent. An unreachable service is retried next tick.
 pub async fn heartbeat_loop(server: TuidoMcp, every: Duration) {
+    // Registering before `initialize` would store `agent:<id>` as the actor.
+    server.wait_for_client(Duration::from_secs(10)).await;
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
