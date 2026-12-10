@@ -18,7 +18,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use ratatui::crossterm::event::{self, Event as TermEvent, KeyEvent, KeyEventKind};
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event as TermEvent, KeyEvent, KeyEventKind,
+    MouseEvent,
+};
+use ratatui::crossterm::execute;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::oneshot;
 use tuido_core::client::{ServiceClient, ensure_running};
@@ -36,6 +41,7 @@ const ACTIVITY_FETCH: u32 = 20;
 
 enum Msg {
     Key(KeyEvent),
+    Mouse(MouseEvent),
     Redraw,
     Snapshot(Vec<Todo>, Vec<Activity>),
     Connection(Connection),
@@ -100,7 +106,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
         }));
     }
 
-    let mut terminal = ratatui::init();
+    let mut terminal = enter_terminal();
     let mut app = App::new(&key);
     let mut quit_done = false;
     if restore.restarted {
@@ -132,7 +138,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
             break Ok(());
         };
         match msg {
-            Msg::Key(k) => match app.on_key(k) {
+            Msg::Key(_) | Msg::Mouse(_) => match input_action(&mut app, &msg) {
                 Some(Action::Quit) => {
                     let save = match quit_save(&app) {
                         Some(body) => save_notes(&saves, body).await,
@@ -169,7 +175,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                         continue;
                     }
                     let err = reexec(&exe, &args, &app);
-                    terminal = ratatui::init();
+                    terminal = enter_terminal();
                     app.message = Some(format!("restart failed: {err}"));
                 }
                 Some(Action::Restart) => {}
@@ -183,10 +189,10 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                     // hand it the terminal, then take the terminal back.
                     paused.store(true, Ordering::SeqCst);
                     tokio::time::sleep(INPUT_POLL * 2).await;
-                    ratatui::restore();
+                    leave_terminal();
                     let edited =
                         tokio::task::spawn_blocking(move || crate::editor::edit(&current)).await;
-                    terminal = ratatui::init();
+                    terminal = enter_terminal();
                     paused.store(false, Ordering::SeqCst);
                     match edited {
                         Ok(Ok(Some(description))) => {
@@ -244,18 +250,40 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                         continue;
                     }
                     let err = reexec(&exe, &args, &app);
-                    terminal = ratatui::init();
+                    terminal = enter_terminal();
                     app.message = Some(format!("restart failed: {err}"));
                 }
             }
         }
     };
-    ratatui::restore();
+    leave_terminal();
     if !quit_done {
         // Best effort: the loop ended without the quit path's save.
         let _ = save_unsaved(&saves, &app).await;
     }
     result
+}
+
+/// The terminal in raw mode on the alternate screen, with mouse capture.
+fn enter_terminal() -> DefaultTerminal {
+    let terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    terminal
+}
+
+/// Undo `enter_terminal`.
+fn leave_terminal() {
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+}
+
+/// A key or mouse message, run through the app; every other message does nothing.
+fn input_action(app: &mut App, msg: &Msg) -> Option<Action> {
+    match msg {
+        Msg::Key(k) => app.on_key(*k),
+        Msg::Mouse(m) => app.on_mouse(*m, Instant::now()),
+        _ => None,
+    }
 }
 
 /// A notes save for `save_worker`. With `done`, the result goes there
@@ -388,7 +416,7 @@ fn restart_after_save(app: &mut App, save: std::result::Result<(), String>) -> b
 /// re-inits it).
 fn reexec(exe: &std::io::Result<PathBuf>, args: &[OsString], app: &App) -> std::io::Error {
     let selected = app.selected_node().map(|n| n.todo.id.clone());
-    ratatui::restore();
+    leave_terminal();
     let exe = match exe {
         Ok(p) => p,
         Err(e) => return std::io::Error::new(e.kind(), e.to_string()),
@@ -447,6 +475,7 @@ fn spawn_input(tx: UnboundedSender<Msg>, paused: Arc<AtomicBool>) {
             }
             let msg = match event::read() {
                 Ok(TermEvent::Key(k)) if k.kind == KeyEventKind::Press => Msg::Key(k),
+                Ok(TermEvent::Mouse(m)) => Msg::Mouse(m),
                 Ok(TermEvent::Resize(..)) => Msg::Redraw,
                 Ok(_) => continue,
                 Err(_) => return,

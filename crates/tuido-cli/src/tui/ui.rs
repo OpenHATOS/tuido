@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use chrono::Local;
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
@@ -13,7 +13,9 @@ use tuido_core::tree::TodoNode;
 
 use edtui::{EditorTheme, EditorView};
 
-use super::app::{App, Connection, Detail, InputPurpose, LinkKind, Mode, SearchView, Tab, View};
+use super::app::{
+    App, Connection, Detail, HitMap, InputPurpose, LinkKind, Mode, SearchView, Tab, Target, View,
+};
 use crate::commands::{status_glyph, status_name};
 
 /// Most important first: narrow panes truncate from the right.
@@ -27,10 +29,27 @@ const ACTIVITY_ROWS: usize = 3;
 /// Footer notice while a restart waits for the open prompt.
 pub const RESTART_PENDING: &str = "new version installed — restarting after this edit";
 
+/// Draw the frame and refill `app.hits` with what it shows.
 pub fn render(frame: &mut Frame, app: &mut App) {
+    let mut hits = std::mem::take(&mut app.hits);
+    hits.clear();
+    draw(frame, app, &mut hits);
+    app.hits = hits;
+}
+
+/// A one-row area `w` cells wide at (`x`, `y`), cut to `within`.
+fn cells(x: u16, y: u16, w: u16, within: Rect) -> Rect {
+    Rect::new(x, y, w, 1).intersection(within)
+}
+
+fn width(s: &str) -> u16 {
+    s.chars().count() as u16
+}
+
+fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
     match app.stack.last() {
-        Some(View::Detail(d)) => return render_detail(frame, app, d),
-        Some(View::Search(s)) => return render_search(frame, app, s),
+        Some(View::Detail(d)) => return render_detail(frame, app, d, hits),
+        Some(View::Search(s)) => return render_search(frame, app, s, hits),
         None => {}
     }
     let activity_rows = match app.tab {
@@ -58,8 +77,21 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         Span::styled("tuido", Style::new().add_modifier(Modifier::BOLD)),
         Span::raw(format!(" · {}  ", app.title)),
     ];
-    title.extend(tabs(app));
+    let mut x = left.x + title.iter().map(|s| width(&s.content)).sum::<u16>();
+    let tab_spans = tabs(app);
+    for (span, tab) in tab_spans.iter().step_by(2).zip([Tab::Todos, Tab::Notes]) {
+        let w = width(&span.content);
+        hits.push(cells(x, left.y, w, left), Target::Tab(tab));
+        x += w + 1;
+    }
+    title.extend(tab_spans);
     frame.render_widget(Paragraph::new(Line::from(title)), left);
+    // Right-aligned: the text ends one cell short of the area's right edge.
+    let button = width(SEARCH_HINT) - 1;
+    hits.push(
+        cells(right.x + 1, right.y, button, right),
+        Target::SearchButton,
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(SEARCH_HINT, Style::new().fg(Color::DarkGray)),
@@ -75,7 +107,7 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     frame.render_widget(Paragraph::new(Span::styled(rule, dim)), sep2);
 
     if app.tab == Tab::Notes {
-        return render_notes(frame, app, body, footer);
+        return render_notes(frame, app, body, footer, hits);
     }
 
     let rows = app.visible();
@@ -95,6 +127,18 @@ pub fn render(frame: &mut Frame, app: &mut App) {
         let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         let mut state = ListState::default().with_selected(Some(app.selected));
         frame.render_stateful_widget(list, body, &mut state);
+        for k in 0..body.height {
+            let idx = state.offset() + k as usize;
+            let Some((depth, n)) = rows.get(idx) else {
+                break;
+            };
+            let y = body.y + k;
+            hits.push(cells(body.x, y, body.width, body), Target::Row(idx));
+            if !n.children.is_empty() {
+                let x = body.x + 2 * *depth as u16;
+                hits.push(cells(x, y, 2, body), Target::Fold(idx));
+            }
+        }
     }
 
     let lines: Vec<Line> = app
@@ -142,13 +186,9 @@ fn tabs(app: &App) -> Vec<Span<'static>> {
     ]
 }
 
-fn render_notes(
-    frame: &mut Frame,
-    app: &mut App,
-    body: ratatui::layout::Rect,
-    footer: ratatui::layout::Rect,
-) {
+fn render_notes(frame: &mut Frame, app: &mut App, body: Rect, footer: Rect, hits: &mut HitMap) {
     if app.notes.loaded {
+        hits.push(body, Target::Editor);
         frame.render_widget(
             EditorView::new(&mut app.notes.editor)
                 .theme(EditorTheme::default().hide_status_line())
@@ -228,7 +268,7 @@ fn live_dot(app: &App) -> (&'static str, Color) {
     }
 }
 
-fn render_search(frame: &mut Frame, app: &App, s: &SearchView) {
+fn render_search(frame: &mut Frame, app: &App, s: &SearchView, hits: &mut HitMap) {
     let dim = Style::new().fg(Color::DarkGray);
     let [header, query, body, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -244,6 +284,7 @@ fn render_search(frame: &mut Frame, app: &App, s: &SearchView) {
         Constraint::Length(dot.chars().count() as u16 + 1),
     ])
     .areas(header);
+    hits.push(cells(left.x, left.y, width("← back"), left), Target::Back);
     frame.render_widget(Paragraph::new("← back"), left);
     frame.render_widget(
         Paragraph::new(Span::styled(dot, Style::new().fg(color))).right_aligned(),
@@ -261,9 +302,20 @@ fn render_search(frame: &mut Frame, app: &App, s: &SearchView) {
     } else {
         "[open only]"
     };
+    let prefix = format!("/ {}{cursor}  ", s.query);
+    hits.push(query, Target::Query);
+    let scope_x = query.x + width(&prefix);
+    hits.push(
+        cells(scope_x, query.y, width(lists), query),
+        Target::ScopeToggle,
+    );
+    hits.push(
+        cells(scope_x + width(lists) + 1, query.y, width(done), query),
+        Target::DoneToggle,
+    );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::raw(format!("/ {}{cursor}  ", s.query)),
+            Span::raw(prefix),
             Span::styled(format!("{lists} {done}"), dim),
         ])),
         query,
@@ -295,12 +347,22 @@ fn render_search(frame: &mut Frame, app: &App, s: &SearchView) {
         let list = List::new(items).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
         let mut state = ListState::default().with_selected((!s.editing).then_some(s.selected));
         frame.render_stateful_widget(list, body, &mut state);
+        for k in 0..body.height {
+            let idx = state.offset() + k as usize;
+            if idx >= s.hits.len() {
+                break;
+            }
+            hits.push(
+                cells(body.x, body.y + k, body.width, body),
+                Target::Hit(idx),
+            );
+        }
     }
 
     frame.render_widget(Paragraph::new(footer_line(app, SEARCH_KEYS)), footer);
 }
 
-fn render_detail(frame: &mut Frame, app: &App, d: &Detail) {
+fn render_detail(frame: &mut Frame, app: &App, d: &Detail, hits: &mut HitMap) {
     let dim = Style::new().fg(Color::DarkGray);
     let [header, body, footer] = Layout::vertical([
         Constraint::Length(1),
@@ -315,6 +377,7 @@ fn render_detail(frame: &mut Frame, app: &App, d: &Detail) {
         Constraint::Length(dot.chars().count() as u16 + 1),
     ])
     .areas(header);
+    hits.push(cells(left.x, left.y, width("← back"), left), Target::Back);
     frame.render_widget(Paragraph::new("← back"), left);
     frame.render_widget(
         Paragraph::new(Span::styled(dot, Style::new().fg(color))).right_aligned(),
@@ -332,7 +395,11 @@ fn render_detail(frame: &mut Frame, app: &App, d: &Detail) {
                 )),
                 Line::from(format!("status: {}", status_name(t.effective_status()))),
             ];
+            // Row of each clickable line within `top`.
+            let mut url_line = None;
+            let mut link_lines = Vec::new();
             if let Some(url) = &t.url {
+                url_line = Some(top.len());
                 top.push(Line::from(format!("url: {url}")));
             }
             for (kind, label) in [
@@ -349,6 +416,7 @@ fn render_detail(frame: &mut Frame, app: &App, d: &Detail) {
                     } else {
                         Style::new()
                     };
+                    link_lines.push((top.len(), i));
                     top.push(Line::from(Span::styled(
                         format!("  {} {}", status_glyph(l.status), l.title),
                         style,
@@ -362,6 +430,18 @@ fn render_detail(frame: &mut Frame, app: &App, d: &Detail) {
                 Constraint::Min(0),
             ])
             .areas(body);
+            for (line, target) in url_line
+                .map(|l| (l, Target::DetailUrl))
+                .into_iter()
+                .chain(link_lines.into_iter().map(|(l, i)| (l, Target::Link(i))))
+            {
+                if (line as u16) < fixed.height {
+                    hits.push(
+                        cells(fixed.x, fixed.y + line as u16, fixed.width, fixed),
+                        target,
+                    );
+                }
+            }
             frame.render_widget(Paragraph::new(top), fixed);
             frame.render_widget(
                 Paragraph::new(Span::styled("─".repeat(body.width as usize), dim)),
@@ -695,5 +775,101 @@ mod tests {
             s.contains("new version installed — restarting after this edit  INSERT  esc normal"),
             "{s}"
         );
+    }
+
+    fn find(screen: &str, needle: &str) -> (u16, u16) {
+        for (y, line) in screen.lines().enumerate() {
+            if let Some(b) = line.find(needle) {
+                return (line[..b].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{needle:?} not on screen:\n{screen}");
+    }
+
+    #[test]
+    fn render_records_header_row_and_fold_hits() {
+        use crate::tui::app::Target;
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        let s = screen(&mut app, 80, 14);
+        let (x, y) = find(&s, "[/ search]");
+        assert_eq!(app.hits.at(x, y), Some(&Target::SearchButton));
+        assert_eq!(app.hits.at(x + 9, y), Some(&Target::SearchButton));
+        let (x, y) = find(&s, "Notes");
+        assert_eq!(app.hits.at(x, y), Some(&Target::Tab(Tab::Notes)));
+        let (x, y) = find(&s, "[Todos]");
+        assert_eq!(app.hits.at(x, y), Some(&Target::Tab(Tab::Todos)));
+        let (_, row) = find(&s, "Implement auth flow");
+        assert_eq!(app.hits.at(0, row), Some(&Target::Fold(0)));
+        assert_eq!(app.hits.at(20, row), Some(&Target::Row(0)));
+        // A leaf has no fold arrow.
+        let (_, row) = find(&s, "Add users table");
+        assert_eq!(app.hits.at(0, row), Some(&Target::Row(1)));
+    }
+
+    #[test]
+    fn scrolled_list_maps_rows_with_offset() {
+        use crate::tui::app::Target;
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        // header, rule, 3 body rows, rule, 1 activity row, footer.
+        app.selected = 5;
+        let s = screen(&mut app, 80, 8);
+        assert!(s.contains("Write docs"), "{s}");
+        assert!(!s.contains("Implement auth flow"), "{s}");
+        let (_, top) = find(&s, "Rate limiting");
+        let Some(Target::Row(off)) = app.hits.at(20, top).cloned() else {
+            panic!("no row hit\n{s}");
+        };
+        assert!(off > 0);
+        app.on_mouse(
+            ratatui::crossterm::event::MouseEvent {
+                kind: ratatui::crossterm::event::MouseEventKind::Down(
+                    ratatui::crossterm::event::MouseButton::Left,
+                ),
+                column: 20,
+                row: top,
+                modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
+            },
+            std::time::Instant::now(),
+        );
+        assert_eq!(app.selected, off);
+        assert_eq!(app.selected_node().unwrap().todo.title, "Rate limiting");
+    }
+
+    #[test]
+    fn detail_records_url_and_link_hits() {
+        use crate::tui::app::Target;
+        let mut app = App::new(&key());
+        let (mut t, a) = sample();
+        t[4].url = Some("https://x.test/o".into());
+        app.set_snapshot(t, a);
+        app.open_detail("o".into());
+        let s = screen(&mut app, 80, 14);
+        let (x, y) = find(&s, "← back");
+        assert_eq!(app.hits.at(x, y), Some(&Target::Back));
+        let (x, y) = find(&s, "url: https");
+        assert_eq!(app.hits.at(x + 3, y), Some(&Target::DetailUrl));
+        let (x, y) = find(&s, "Rate limiting");
+        assert_eq!(app.hits.at(x, y), Some(&Target::Link(0)));
+    }
+
+    #[test]
+    fn search_records_labels_query_and_hits() {
+        use crate::tui::app::Target;
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.open_search();
+        let s = screen(&mut app, 80, 10);
+        let (x, y) = find(&s, "← back");
+        assert_eq!(app.hits.at(x, y), Some(&Target::Back));
+        let (x, y) = find(&s, "[this list]");
+        assert_eq!(app.hits.at(x, y), Some(&Target::ScopeToggle));
+        let (x, y) = find(&s, "[open only]");
+        assert_eq!(app.hits.at(x, y), Some(&Target::DoneToggle));
+        assert_eq!(app.hits.at(1, y), Some(&Target::Query));
     }
 }

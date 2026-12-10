@@ -30,7 +30,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 ## TUI
 
 ```
- tuido · hatos/tuido @ feat/auth  [Todos] Notes     ● live
+ tuido · hatos/tuido @ feat/auth  [Todos] Notes        [/ search] ● live
  ─────────────────────────────────────────────────────────
  ▾ [~] Implement auth flow
      [x] Add users table migration
@@ -147,6 +147,29 @@ footer reads `esc back  ⏎ search/open  ↑/↓ hits  tab this list/all  ctrl-d
 | `Esc` | back (`q` does nothing here) |
 
 Results answer the newest search only; older ones are dropped.
+
+### Mouse
+
+The TUI captures the mouse, so **hold Shift while dragging to select terminal
+text** (the terminal takes over while Shift is down). Mouse input is ignored
+while a prompt or the delete confirmation is open.
+
+| Click | Action |
+|---|---|
+| `Todos` / `Notes` label | switch tab, as `1` / `2` |
+| `[/ search]` | open the search view |
+| `← back` | back one view |
+| a todo row | select it; a second click on it within 400 ms opens its detail |
+| the `▾`/`▸` arrow | select and fold/unfold (never part of a double-click) |
+| `url:` line (detail) | open the url |
+| a `waits on:` / `blocks:` line (detail) | open that todo's detail |
+| a hit (search) | select it; a second click within 400 ms opens it, as `⏎` |
+| `[this list]` / `[all lists]`, `[open only]` / `[with done]` | toggle, as `Tab` / `Ctrl-D` |
+| the query line | focus the query |
+| the notes editor | move the cursor; dragging selects text (once the notes have loaded) |
+
+The wheel moves the selection one row per notch in the list and in the search
+hits, and scrolls the detail view's note and description.
 
 The pane is mostly for watching: edits go to the service like anyone else's,
 and the view updates from the resulting event.

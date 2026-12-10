@@ -1,10 +1,13 @@
 //! TUI state and key handling. Pure: no I/O, so it is unit-tested directly.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use tuido_core::model::{Activity, ListKey, Status, Todo, dependents};
 use tuido_core::protocol::SearchHit;
 use tuido_core::tree::{TodoNode, build_tree, flatten};
@@ -111,6 +114,55 @@ pub enum Action {
     },
 }
 
+/// What a mouse click can land on; `ui::render` records one per clickable area.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Tab(Tab),
+    SearchButton,
+    Back,
+    /// Visible row index in the todo tree.
+    Row(usize),
+    /// The fold arrow of that visible row.
+    Fold(usize),
+    DetailUrl,
+    /// Index into `detail_links()`.
+    Link(usize),
+    /// Index into the search hits.
+    Hit(usize),
+    ScopeToggle,
+    DoneToggle,
+    Query,
+    Editor,
+}
+
+/// The clickable areas of the last frame.
+#[derive(Debug, Default)]
+pub struct HitMap {
+    areas: Vec<(Rect, Target)>,
+}
+
+impl HitMap {
+    pub fn clear(&mut self) {
+        self.areas.clear();
+    }
+
+    pub fn push(&mut self, area: Rect, t: Target) {
+        self.areas.push((area, t));
+    }
+
+    /// The last pushed area containing the point.
+    pub fn at(&self, col: u16, row: u16) -> Option<&Target> {
+        self.areas
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains((col, row).into()))
+            .map(|(_, t)| t)
+    }
+}
+
+/// Two left clicks on the same target within this are a double-click.
+pub const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 /// PgUp/PgDn step in the detail view.
 pub const PAGE: u16 = 10;
 
@@ -200,6 +252,9 @@ pub struct App {
     pub notes: Notes,
     /// Set after a failed save on quit: the next quit skips the save.
     pub quit_anyway: bool,
+    /// Clickable areas, refilled by `ui::render` every frame.
+    pub hits: HitMap,
+    last_click: Option<(Target, Instant)>,
 }
 
 /// Space cycles pending → in_progress → done → pending; blocked resumes.
@@ -237,6 +292,8 @@ impl App {
             tab: Tab::Todos,
             notes: Notes::new(),
             quit_anyway: false,
+            hits: HitMap::default(),
+            last_click: None,
         }
     }
 
@@ -538,7 +595,6 @@ impl App {
             self.back();
             return None;
         }
-        let own_key = self.key.clone();
         let Some(View::Search(s)) = self.stack.last_mut() else {
             return None;
         };
@@ -567,17 +623,7 @@ impl App {
                 s.editing = false;
                 return self.next_search(query);
             }
-            KeyCode::Enter => {
-                let hit = s.hits.get(s.selected).cloned()?;
-                if hit.key == own_key {
-                    self.open_detail(hit.id);
-                } else {
-                    return Some(Action::OpenOther {
-                        key: hit.key,
-                        id: hit.id,
-                    });
-                }
-            }
+            KeyCode::Enter => return self.open_selected_hit(),
             KeyCode::Down if s.editing => s.editing = false,
             KeyCode::Down => s.selected = (s.selected + 1).min(s.hits.len().saturating_sub(1)),
             KeyCode::Up if !s.editing => s.selected = s.selected.saturating_sub(1),
@@ -592,6 +638,23 @@ impl App {
             _ => {}
         }
         None
+    }
+
+    /// Open the selected hit: this list's in a detail view, another's via a fetch.
+    fn open_selected_hit(&mut self) -> Option<Action> {
+        let Some(View::Search(s)) = self.stack.last() else {
+            return None;
+        };
+        let hit = s.hits.get(s.selected).cloned()?;
+        if hit.key == self.key {
+            self.open_detail(hit.id);
+            None
+        } else {
+            Some(Action::OpenOther {
+                key: hit.key,
+                id: hit.id,
+            })
+        }
     }
 
     /// Stamp the top search view with a new seq and the query it runs.
@@ -778,6 +841,147 @@ impl App {
         None
     }
 
+    /// Push the detail of link `i` of the top detail view.
+    fn push_link(&mut self, i: usize) {
+        let links = self.detail_links();
+        let Some(View::Detail(d)) = self.stack.last() else {
+            return;
+        };
+        if let Some(l) = links.get(i) {
+            let next = Detail {
+                key: d.key.clone(),
+                id: l.id.clone(),
+                other: d.other.clone(),
+                scroll: 0,
+                link: 0,
+            };
+            self.stack.push(View::Detail(next));
+        }
+    }
+
+    /// A mouse event over the last frame's `hits`. Ignored while a prompt is open.
+    pub fn on_mouse(&mut self, ev: MouseEvent, now: Instant) -> Option<Action> {
+        if self.mode != Mode::Normal {
+            return None;
+        }
+        let target = self.hits.at(ev.column, ev.row).cloned();
+        match ev.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let target = target?;
+                let double = matches!(&self.last_click, Some((t, at))
+                    if *t == target && now.saturating_duration_since(*at) <= DOUBLE_CLICK);
+                self.last_click = match target {
+                    Target::Row(_) | Target::Hit(_) if !double => Some((target.clone(), now)),
+                    _ => None,
+                };
+                self.click(target, double, ev)
+            }
+            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
+                let down = ev.kind == MouseEventKind::ScrollDown;
+                if target == Some(Target::Editor) {
+                    if self.notes.loaded {
+                        self.notes.mouse(ev);
+                    }
+                    return None;
+                }
+                self.wheel(down);
+                None
+            }
+            _ => {
+                if target == Some(Target::Editor) && self.notes.loaded {
+                    self.notes.mouse(ev);
+                }
+                None
+            }
+        }
+    }
+
+    fn wheel(&mut self, down: bool) {
+        let len = self.visible().len();
+        match self.stack.last_mut() {
+            Some(View::Detail(d)) => {
+                d.scroll = if down {
+                    d.scroll.saturating_add(1)
+                } else {
+                    d.scroll.saturating_sub(1)
+                };
+            }
+            Some(View::Search(s)) => {
+                s.selected = if down {
+                    (s.selected + 1).min(s.hits.len().saturating_sub(1))
+                } else {
+                    s.selected.saturating_sub(1)
+                };
+            }
+            None if self.tab == Tab::Todos => {
+                self.selected = if down {
+                    (self.selected + 1).min(len.saturating_sub(1))
+                } else {
+                    self.selected.saturating_sub(1)
+                };
+            }
+            None => {}
+        }
+    }
+
+    fn click(&mut self, target: Target, double: bool, ev: MouseEvent) -> Option<Action> {
+        match target {
+            Target::Tab(Tab::Todos) => {
+                self.tab = Tab::Todos;
+                return self.take_save();
+            }
+            Target::Tab(Tab::Notes) => self.tab = Tab::Notes,
+            Target::SearchButton => self.open_search(),
+            Target::Back => self.back(),
+            Target::Row(i) => {
+                self.selected = i;
+                if double && let Some(n) = self.selected_node() {
+                    let id = n.todo.id.clone();
+                    self.open_detail(id);
+                }
+            }
+            Target::Fold(i) => {
+                self.selected = i;
+                if let Some(id) = self.selected_node().map(|n| n.todo.id.clone())
+                    && !self.folded.remove(&id)
+                {
+                    self.folded.insert(id);
+                }
+            }
+            Target::DetailUrl => {
+                let url = self.shown_todo()?.url.clone()?;
+                return Some(Action::OpenUrl { url });
+            }
+            Target::Link(i) => self.push_link(i),
+            Target::Hit(i) => {
+                if let Some(View::Search(s)) = self.stack.last_mut() {
+                    s.selected = i;
+                    s.editing = false;
+                }
+                if double {
+                    return self.open_selected_hit();
+                }
+            }
+            Target::ScopeToggle => {
+                return self.search_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+            }
+            Target::DoneToggle => {
+                return self.search_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL));
+            }
+            Target::Query => {
+                if let Some(View::Search(s)) = self.stack.last_mut() {
+                    s.editing = true;
+                }
+            }
+            Target::Editor => {
+                if self.notes.loaded {
+                    self.notes.mouse(ev);
+                }
+            }
+        }
+        None
+    }
+
     fn detail_key(&mut self, code: KeyCode) -> Option<Action> {
         if code == KeyCode::Esc {
             self.back();
@@ -796,16 +1000,8 @@ impl App {
             KeyCode::PageDown => d.scroll = d.scroll.saturating_add(PAGE),
             KeyCode::PageUp => d.scroll = d.scroll.saturating_sub(PAGE),
             KeyCode::Enter => {
-                if let Some(l) = links.get(d.link) {
-                    let next = Detail {
-                        key: d.key.clone(),
-                        id: l.id.clone(),
-                        other: d.other.clone(),
-                        scroll: 0,
-                        link: 0,
-                    };
-                    self.stack.push(View::Detail(next));
-                }
+                let i = d.link;
+                self.push_link(i);
             }
             KeyCode::Char(' ' | 'e' | 'u' | 'E' | 'o') => {
                 if d.other.is_some() {
@@ -1878,5 +2074,211 @@ mod tests {
         app.quit_anyway = true;
         assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Action::Quit));
         assert!(app.quit_anyway);
+    }
+
+    // ---- mouse ----
+
+    use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+    use ratatui::layout::Rect;
+
+    fn mouse(
+        app: &mut App,
+        kind: MouseEventKind,
+        col: u16,
+        row: u16,
+        now: Instant,
+    ) -> Option<Action> {
+        app.on_mouse(
+            MouseEvent {
+                kind,
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            },
+            now,
+        )
+    }
+
+    fn click(app: &mut App, col: u16, row: u16, now: Instant) -> Option<Action> {
+        mouse(app, MouseEventKind::Down(MouseButton::Left), col, row, now)
+    }
+
+    /// One full-width row at `row` for `t`.
+    fn area(app: &mut App, row: u16, t: Target) {
+        app.hits.push(Rect::new(0, row, 40, 1), t);
+    }
+
+    #[test]
+    fn hitmap_last_pushed_area_wins() {
+        let mut h = HitMap::default();
+        h.push(Rect::new(0, 0, 10, 1), Target::Row(0));
+        h.push(Rect::new(0, 0, 2, 1), Target::Fold(0));
+        assert_eq!(h.at(1, 0), Some(&Target::Fold(0)));
+        assert_eq!(h.at(5, 0), Some(&Target::Row(0)));
+        assert_eq!(h.at(5, 1), None);
+        h.clear();
+        assert_eq!(h.at(1, 0), None);
+    }
+
+    #[test]
+    fn click_selects_row() {
+        let mut app = loaded();
+        area(&mut app, 3, Target::Row(3));
+        assert!(click(&mut app, 5, 3, Instant::now()).is_none());
+        assert_eq!(app.selected, 3);
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn double_click_within_400ms_opens_detail() {
+        let mut app = loaded();
+        area(&mut app, 4, Target::Row(4));
+        let t0 = Instant::now();
+        click(&mut app, 5, 4, t0);
+        click(&mut app, 5, 4, t0 + Duration::from_millis(300));
+        assert_eq!(app.stack.len(), 1);
+        assert_eq!(shown_id(&app), "o");
+
+        let mut app = loaded();
+        area(&mut app, 4, Target::Row(4));
+        click(&mut app, 5, 4, t0);
+        click(&mut app, 5, 4, t0 + Duration::from_millis(500));
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn click_fold_arrow_folds_and_never_double_clicks() {
+        let mut app = loaded();
+        area(&mut app, 0, Target::Fold(0));
+        let t0 = Instant::now();
+        click(&mut app, 0, 0, t0);
+        assert!(app.folded.contains("p"));
+        click(&mut app, 0, 0, t0 + Duration::from_millis(100));
+        assert!(!app.folded.contains("p"));
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn wheel_moves_selection_and_scrolls_detail() {
+        let mut app = loaded();
+        let t = Instant::now();
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 1, t);
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 1, t);
+        assert_eq!(app.selected, 2);
+        for _ in 0..20 {
+            mouse(&mut app, MouseEventKind::ScrollDown, 1, 1, t);
+        }
+        assert_eq!(app.selected, 5, "clamped");
+        for _ in 0..20 {
+            mouse(&mut app, MouseEventKind::ScrollUp, 1, 1, t);
+        }
+        assert_eq!(app.selected, 0);
+
+        let mut app = in_detail("o");
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 1, t);
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 1, t);
+        mouse(&mut app, MouseEventKind::ScrollUp, 1, 1, t);
+        assert!(matches!(app.stack.last(), Some(View::Detail(d)) if d.scroll == 1));
+        mouse(&mut app, MouseEventKind::ScrollUp, 1, 1, t);
+        mouse(&mut app, MouseEventKind::ScrollUp, 1, 1, t);
+        assert!(matches!(app.stack.last(), Some(View::Detail(d)) if d.scroll == 0));
+    }
+
+    #[test]
+    fn back_button_pops() {
+        let mut app = in_detail("o");
+        area(&mut app, 0, Target::Back);
+        click(&mut app, 2, 0, Instant::now());
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn search_button_and_toggle_labels() {
+        let mut app = loaded();
+        area(&mut app, 0, Target::SearchButton);
+        click(&mut app, 3, 0, Instant::now());
+        assert!(matches!(app.stack.last(), Some(View::Search(_))));
+
+        app.hits.clear();
+        area(&mut app, 1, Target::ScopeToggle);
+        area(&mut app, 2, Target::DoneToggle);
+        click(&mut app, 3, 1, Instant::now());
+        assert!(search(&app).all_lists);
+        click(&mut app, 3, 2, Instant::now());
+        assert!(search(&app).include_done);
+    }
+
+    #[test]
+    fn click_link_opens_its_detail() {
+        let mut app = in_detail("o");
+        area(&mut app, 5, Target::Link(0));
+        click(&mut app, 3, 5, Instant::now());
+        assert_eq!(app.stack.len(), 2);
+        assert_eq!(shown_id(&app), "r");
+    }
+
+    #[test]
+    fn mouse_ignored_while_prompt_open() {
+        let mut app = loaded();
+        area(&mut app, 3, Target::Row(3));
+        press(&mut app, KeyCode::Char('a'));
+        assert!(click(&mut app, 5, 3, Instant::now()).is_none());
+        assert_eq!(app.selected, 0);
+        assert!(matches!(app.mode, Mode::Input { .. }));
+    }
+
+    #[test]
+    fn hit_click_selects_and_double_click_opens() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        app.set_hits(
+            1,
+            vec![
+                hit(key(), "o", "OAuth callback"),
+                hit(key(), "d", "Write docs"),
+            ],
+        );
+        area(&mut app, 4, Target::Hit(0));
+        area(&mut app, 5, Target::Hit(1));
+        let t0 = Instant::now();
+        click(&mut app, 2, 5, t0);
+        assert_eq!(search(&app).selected, 1);
+        assert!(!search(&app).editing);
+        click(&mut app, 2, 5, t0 + Duration::from_millis(100));
+        assert_eq!(shown_id(&app), "d");
+    }
+
+    #[test]
+    fn query_click_focuses_query() {
+        let mut app = loaded();
+        run_search(&mut app, "oauth");
+        assert!(!search(&app).editing);
+        area(&mut app, 1, Target::Query);
+        click(&mut app, 2, 1, Instant::now());
+        assert!(search(&app).editing);
+    }
+
+    #[test]
+    fn tab_labels_switch_tabs() {
+        let mut app = loaded();
+        area(&mut app, 0, Target::Tab(Tab::Notes));
+        click(&mut app, 1, 0, Instant::now());
+        assert_eq!(app.tab, Tab::Notes);
+        app.hits.clear();
+        area(&mut app, 0, Target::Tab(Tab::Todos));
+        click(&mut app, 1, 0, Instant::now());
+        assert_eq!(app.tab, Tab::Todos);
+    }
+
+    #[test]
+    fn detail_url_click_opens_url() {
+        let mut app = in_detail("d");
+        area(&mut app, 2, Target::DetailUrl);
+        assert_eq!(
+            click(&mut app, 3, 2, Instant::now()),
+            Some(Action::OpenUrl {
+                url: "https://github.com/o/r/issues/7".into()
+            })
+        );
     }
 }

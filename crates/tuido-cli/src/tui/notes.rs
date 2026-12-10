@@ -73,7 +73,6 @@ impl Notes {
     }
 
     /// Feed a mouse event to edtui (cursor and selection only).
-    #[allow(dead_code)] // wired to the terminal with mouse support (Task 6)
     pub fn mouse(&mut self, ev: MouseEvent) {
         self.handler.on_mouse_event(ev, &mut self.editor);
     }
