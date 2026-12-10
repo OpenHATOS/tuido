@@ -6,6 +6,7 @@ use tuido_core::model::{Agent, ListKey, Todo, new_id};
 
 use crate::ServiceError;
 use crate::herdr::TerminalInfo;
+use crate::resources::{Grant, grant_free_in, log_resource};
 use crate::store::{Caller, Store, find_list, get_todo, hydrate, log, log_at, require_list};
 
 type Result<T> = std::result::Result<T, ServiceError>;
@@ -43,6 +44,13 @@ pub struct Released {
     pub keys: Vec<ListKey>,
     /// (list, todo id, title) for each released claim.
     pub claims: Vec<(ListKey, String, String)>,
+    /// Resources whose hold was released, in acquire order.
+    pub holds: Vec<String>,
+    /// Resources whose queue the agent left.
+    pub queues: Vec<String>,
+    /// Queued holders given the freed slots; nudge them with `notify_grants`
+    /// once the store lock is released.
+    pub grants: Vec<Grant>,
 }
 
 /// What the liveness GC needs about a live agent.
@@ -296,8 +304,9 @@ impl Store {
         self.mark_gone(id, "deregistered", now)
     }
 
-    /// Mark an agent gone and release its claims, all in one transaction.
-    /// Unknown or already-gone agents release nothing.
+    /// Mark an agent gone and release its claims and resource holds (and take
+    /// it out of resource queues), handing freed slots to the next in line,
+    /// all in one transaction. Unknown or already-gone agents release nothing.
     pub fn mark_gone(&mut self, id: &str, reason: &str, now: DateTime<Utc>) -> Result<Released> {
         let tx = self.conn.transaction()?;
         let mut out = Released::default();
@@ -340,11 +349,8 @@ impl Store {
             }
             out.claims.push((key, todo_id, title));
         }
-        if !out.claims.is_empty() {
-            let text = format!(
-                "tuido: your claims were released ({reason}): {}; claim again before resuming",
-                title_list(out.claims.iter().map(|c| c.2.as_str()))
-            );
+        release_resources(&tx, id, &label, reason, now, &mut out)?;
+        if let Some(text) = release_notice(reason, &out) {
             tx.execute(
                 "INSERT INTO nudges (id, agent_id, text, created_at) VALUES (?, ?, ?, ?)",
                 params![new_id(), id, text, now],
@@ -519,16 +525,73 @@ fn pending_nudges(conn: &rusqlite::Connection, agent_id: &str) -> Result<Vec<(St
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// At most three quoted titles, then "and N more".
-fn title_list<'a>(titles: impl ExactSizeIterator<Item = &'a str>) -> String {
-    const SHOWN: usize = 3;
-    let n = titles.len();
-    let shown: Vec<String> = titles.take(SHOWN).map(|t| format!("\"{t}\"")).collect();
-    let mut out = shown.join(", ");
-    if n > SHOWN {
-        out.push_str(&format!(" and {} more", n - SHOWN));
+/// Drop `id`'s resource holds and queue entries (into `out`), then give each
+/// affected resource's free slots to its queue head (`out.grants`).
+fn release_resources(
+    conn: &rusqlite::Connection,
+    id: &str,
+    label: &str,
+    reason: &str,
+    now: DateTime<Utc>,
+    out: &mut Released,
+) -> Result<()> {
+    let names = |sql: &str| -> Result<Vec<String>> {
+        Ok(conn
+            .prepare(sql)?
+            .query_map([id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    out.holds =
+        names("SELECT name FROM resource_holds WHERE holder = ? ORDER BY acquired_at, name")?;
+    out.queues = names("SELECT name FROM resource_queue WHERE holder = ? ORDER BY seq, name")?;
+    for name in &out.holds {
+        conn.execute(
+            "DELETE FROM resource_holds WHERE name = ? AND holder = ?",
+            params![name, id],
+        )?;
+        let summary = format!("released {label}'s hold on \"{name}\" ({reason})");
+        log_resource(conn, name, "tuido", "released", summary, now)?;
     }
-    out
+    for name in &out.queues {
+        conn.execute(
+            "DELETE FROM resource_queue WHERE name = ? AND holder = ?",
+            params![name, id],
+        )?;
+        let summary = format!("took {label} out of the queue for \"{name}\" ({reason})");
+        log_resource(conn, name, "tuido", "released", summary, now)?;
+    }
+    for name in out.holds.iter().chain(&out.queues) {
+        out.grants.extend(grant_free_in(conn, name, now)?);
+    }
+    Ok(())
+}
+
+/// The notice for an agent whose claims or holds were just released:
+/// `tuido: released (<reason>): claim on "a", hold on "pi"; …`, naming at
+/// most three, then "and N more". `None` when nothing was released.
+fn release_notice(reason: &str, rel: &Released) -> Option<String> {
+    const SHOWN: usize = 3;
+    let items: Vec<String> = rel
+        .claims
+        .iter()
+        .map(|c| format!("claim on \"{}\"", c.2))
+        .chain(rel.holds.iter().map(|n| format!("hold on \"{n}\"")))
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    let mut list = items[..items.len().min(SHOWN)].join(", ");
+    if items.len() > SHOWN {
+        list.push_str(&format!(" and {} more", items.len() - SHOWN));
+    }
+    let again = match (rel.claims.is_empty(), rel.holds.is_empty()) {
+        (false, false) => "claim and acquire again",
+        (false, true) => "claim again",
+        _ => "acquire again",
+    };
+    Some(format!(
+        "tuido: released ({reason}): {list}; {again} before resuming"
+    ))
 }
 
 /// The `hc_state` sentinel for "a nudge was typed; hc hasn't reported the
@@ -868,7 +931,7 @@ mod tests {
             assert_eq!(
                 nudge_text(&s, "a1"),
                 format!(
-                    "tuido: your claims were released ({reason}): \"Fix the parser\", \"Other\"; claim again before resuming"
+                    "tuido: released ({reason}): claim on \"Fix the parser\", claim on \"Other\"; claim again before resuming"
                 )
             );
         }
@@ -886,8 +949,132 @@ mod tests {
             .unwrap();
         assert_eq!(
             nudge_text(&s, "a1"),
-            "tuido: your claims were released (timed out): \"One\", \"Two\", \"Three\" and 2 more; claim again before resuming"
+            "tuido: released (timed out): claim on \"One\", claim on \"Two\", claim on \"Three\" and 2 more; claim again before resuming"
         );
+    }
+
+    fn holds(s: &Store, name: &str) -> Vec<String> {
+        s.list_resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == name)
+            .unwrap()
+            .holders
+            .into_iter()
+            .map(|h| h.holder)
+            .collect()
+    }
+
+    fn queue(s: &Store, name: &str) -> Vec<String> {
+        s.list_resources()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.name == name)
+            .unwrap()
+            .queue
+            .into_iter()
+            .map(|h| h.holder)
+            .collect()
+    }
+
+    #[test]
+    fn timed_out_notice_lists_holds() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("a1", &k), "claude", t0()).unwrap();
+        claimed(&mut s, &k, "Fix the parser", "a1", t0());
+        s.define_resource("pi", None, None, "u", t0()).unwrap();
+        s.define_resource("gpu", None, None, "u", t0()).unwrap();
+        s.acquire("pi", "a1", Some("flash it"), t0()).unwrap();
+        s.acquire("gpu", "user", None, t0()).unwrap();
+        // Waiting for gpu: leaves the queue, but that's no hold.
+        s.acquire("gpu", "a1", None, t0()).unwrap();
+        let rel = s.mark_gone("a1", "timed out", t0()).unwrap();
+        assert_eq!(rel.holds, ["pi"]);
+        assert_eq!(rel.queues, ["gpu"]);
+        assert!(rel.grants.is_empty());
+        assert_eq!(
+            nudge_text(&s, "a1"),
+            "tuido: released (timed out): claim on \"Fix the parser\", hold on \"pi\"; \
+             claim and acquire again before resuming"
+        );
+        assert!(holds(&s, "pi").is_empty());
+        assert_eq!(holds(&s, "gpu"), ["user"]);
+        assert!(queue(&s, "gpu").is_empty());
+        let acts = s.resource_activity(10).unwrap();
+        assert!(
+            acts.iter().any(|a| a.name == "pi"
+                && a.actor == "tuido"
+                && a.action == "released"
+                && a.summary == "released claude's hold on \"pi\" (timed out)"),
+            "{acts:?}"
+        );
+    }
+
+    #[test]
+    fn notice_for_holds_alone() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("a1", &k), "claude", t0()).unwrap();
+        s.define_resource("pi", None, None, "u", t0()).unwrap();
+        s.acquire("pi", "a1", None, t0()).unwrap();
+        s.mark_gone("a1", "exited", t0()).unwrap();
+        assert_eq!(
+            nudge_text(&s, "a1"),
+            "tuido: released (exited): hold on \"pi\"; acquire again before resuming"
+        );
+    }
+
+    #[test]
+    fn gone_holder_grants_next_skipping_gone() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        for id in ["a", "b", "c"] {
+            s.register_agent(reg(id, &k), "claude", t0()).unwrap();
+        }
+        s.define_resource("pi", None, None, "u", t0()).unwrap();
+        s.acquire("pi", "a", None, t0()).unwrap();
+        s.acquire("pi", "b", None, t0()).unwrap();
+        s.acquire("pi", "c", None, t0()).unwrap();
+        // b goes first: it leaves the queue, and a still holds.
+        let rel = s.mark_gone("b", "timed out", t0()).unwrap();
+        assert!(rel.holds.is_empty() && rel.grants.is_empty());
+        assert_eq!(rel.queues, ["pi"]);
+        assert_eq!(queue(&s, "pi"), ["c"]);
+        // b had no claims or holds: no notice for it.
+        let n: i64 = s
+            .conn
+            .query_row(
+                "SELECT count(*) FROM nudges WHERE agent_id = 'b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0);
+        let rel = s.mark_gone("a", "timed out", t0()).unwrap();
+        assert_eq!(rel.holds, ["pi"]);
+        assert_eq!(
+            rel.grants,
+            [crate::resources::Grant {
+                name: "pi".into(),
+                holder: "c".into()
+            }]
+        );
+        assert_eq!(holds(&s, "pi"), ["c"]);
+        assert!(queue(&s, "pi").is_empty());
+    }
+
+    #[test]
+    fn prune_gone_ignores_resource_tables() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("a1", &k), "claude", t0()).unwrap();
+        s.define_resource("pi", None, None, "u", t0()).unwrap();
+        s.acquire("pi", "user", None, t0()).unwrap();
+        s.acquire("pi", "a1", None, t0()).unwrap();
+        s.mark_gone("a1", "timed out", t0()).unwrap();
+        assert_eq!(s.prune_gone(t0() + Duration::days(8)).unwrap(), 1);
+        assert_eq!(holds(&s, "pi"), ["user"]);
     }
 
     #[test]

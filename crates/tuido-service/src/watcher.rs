@@ -14,6 +14,7 @@ use crate::ServiceError;
 use crate::agents::{NUDGED, NudgeBatch, NudgeTarget, is_idle_state};
 use crate::herdr::{HcError, Herdr, SendOutcome, TerminalInfo};
 use crate::liveness::released_events;
+use crate::resources::{Grant, USER};
 use crate::server::State;
 use crate::store::Store;
 
@@ -81,7 +82,7 @@ fn publish(state: &State, events: Vec<Event>) {
     }
 }
 
-async fn reconcile(state: &State, herdr: &dyn Herdr) {
+async fn reconcile(state: &Arc<State>, herdr: &dyn Herdr) {
     let agents = with_store(state, "live_agents", |s| s.live_agents()).unwrap_or_default();
     let mut checked = 0;
     for a in agents {
@@ -93,7 +94,7 @@ async fn reconcile(state: &State, herdr: &dyn Herdr) {
     tracing::debug!(agents = checked, "hc watcher reconciled");
 }
 
-async fn on_address(state: &State, herdr: &dyn Herdr, addr: &str) {
+async fn on_address(state: &Arc<State>, herdr: &dyn Herdr, addr: &str) {
     let agents =
         with_store(state, "agents_on_terminal", |s| s.agents_on_terminal(addr)).unwrap_or_default();
     for a in agents {
@@ -101,7 +102,7 @@ async fn on_address(state: &State, herdr: &dyn Herdr, addr: &str) {
     }
 }
 
-async fn check(state: &State, herdr: &dyn Herdr, agent_id: &str, terminal: &str) {
+async fn check(state: &Arc<State>, herdr: &dyn Herdr, agent_id: &str, terminal: &str) {
     let got = herdr.get(terminal).await;
     if on_terminal(state, agent_id, got, Utc::now()) {
         try_nudge(state, herdr, agent_id).await;
@@ -112,7 +113,7 @@ async fn check(state: &State, herdr: &dyn Herdr, agent_id: &str, terminal: &str)
 /// `live` marks the agent gone; an hc error changes nothing. Otherwise the
 /// facts are stored. True when the agent just turned idle.
 pub(crate) fn on_terminal(
-    state: &State,
+    state: &Arc<State>,
     agent_id: &str,
     got: Result<Option<TerminalInfo>, HcError>,
     now: DateTime<Utc>,
@@ -122,18 +123,22 @@ pub(crate) fn on_terminal(
         Err(_) => false,
         Ok(Some(info)) if info.state == "live" => record(state, agent_id, &info, now),
         Ok(_) => {
-            let events = with_store(state, "mark_gone", |s| {
+            let r = with_store(state, "mark_gone", |s| {
                 let rel = s.mark_gone(agent_id, "terminal ended", now)?;
                 if !rel.keys.is_empty() {
                     tracing::info!(
                         agent = %agent_id,
                         released = rel.claims.len(),
+                        holds = rel.holds.len(),
                         "agent gone: terminal ended"
                     );
                 }
                 Ok(released_events(s, rel))
             });
-            publish(state, events.unwrap_or_default());
+            let (events, grants) = r.unwrap_or_default();
+            publish(state, events);
+            // The store lock is released: enqueue_nudge takes it.
+            notify_grants(state, grants);
             false
         }
     }
@@ -317,6 +322,31 @@ pub fn enqueue_nudge(
         });
     }
     Ok(id)
+}
+
+/// Tell each agent just granted a resource that it is theirs (the user,
+/// who sees it in the TUI, gets no nudge), and tell subscribers. Call only
+/// after the store lock is released: `enqueue_nudge` takes it.
+pub(crate) fn notify_grants(state: &Arc<State>, grants: Vec<Grant>) {
+    if grants.is_empty() {
+        return;
+    }
+    for g in &grants {
+        if g.holder == USER {
+            continue;
+        }
+        let text = format!("tuido: resource \"{}\" is yours now", g.name);
+        match enqueue_nudge(state, NudgeTarget::Agent(&g.holder), &text) {
+            Ok(_) => tracing::info!(agent = %g.holder, resource = %g.name, "resource granted"),
+            Err(e) => tracing::warn!(
+                agent = %g.holder,
+                resource = %g.name,
+                code = e.code().as_str(),
+                "grant nudge failed"
+            ),
+        }
+    }
+    publish(state, vec![Event::ResourcesChanged]);
 }
 
 #[cfg(test)]
@@ -756,6 +786,45 @@ mod tests {
         assert_eq!(hc_state(&state, "a1").as_deref(), Some("idle"));
         assert_eq!(idle_since(&state, "a1"), Some(t0() - secs(5)));
         assert_eq!(pending(&state, "a1"), 1);
+    }
+
+    #[tokio::test]
+    async fn gone_holder_grants_next_and_nudges_it() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a", "t1", "working");
+        agent(&state, &fake, "b", "t2", "working");
+        agent(&state, &fake, "c", "t3", "idle");
+        {
+            let mut s = state.store.lock().unwrap();
+            s.define_resource("pi", None, None, "u", t0()).unwrap();
+            for h in ["a", "b", "c"] {
+                s.acquire("pi", h, None, t0()).unwrap();
+            }
+        }
+        let mut rx = state.events.subscribe();
+        // b's terminal ends first: it leaves the queue; a still holds.
+        on_terminal(&state, "b", Ok(None), t0());
+        on_terminal(&state, "a", Ok(None), t0());
+        let r = state.store.lock().unwrap().list_resources().unwrap();
+        let holders: Vec<&str> = r[0].holders.iter().map(|h| h.holder.as_str()).collect();
+        assert_eq!(holders, ["c"]);
+        assert!(r[0].queue.is_empty());
+        eventually("the grant nudge", || !fake.sends().is_empty()).await;
+        assert_eq!(
+            fake.sends(),
+            [(
+                "t3".to_string(),
+                "tuido: resource \"pi\" is yours now".to_string()
+            )]
+        );
+        let mut evs = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            evs.push(e);
+        }
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::ResourcesChanged)),
+            "{evs:?}"
+        );
     }
 
     #[tokio::test]

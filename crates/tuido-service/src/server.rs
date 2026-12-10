@@ -311,7 +311,7 @@ fn concerns(ev: &Event, key: &ListKey) -> bool {
         | Event::NotesChanged { key: k }
         | Event::AgentsChanged { key: k } => k == key,
         Event::ListMoved { from, to } => from == key || to == key,
-        Event::Restarting => true,
+        Event::ResourcesChanged | Event::Restarting => true,
     }
 }
 
@@ -329,6 +329,8 @@ struct Effects {
     notices: Vec<String>,
     /// (agent id, terminal) to look up with `hc get` after replying.
     lookup: Option<(String, String)>,
+    /// Resource grants to announce once the store lock is released.
+    grants: Vec<crate::resources::Grant>,
 }
 
 /// Execute one request against the store and publish any resulting event.
@@ -358,6 +360,8 @@ pub fn handle(state: &Arc<State>, env: Envelope) -> Reply {
     if let Some((agent_id, terminal)) = fx.lookup {
         spawn_lookup(state, agent_id, terminal);
     }
+    // `run` has returned, so the store lock is free for enqueue_nudge.
+    crate::watcher::notify_grants(state, fx.grants);
     finish(&state.metrics, &span, kind, action, &body, start);
     Reply {
         id,
@@ -684,9 +688,15 @@ fn execute(
         },
         Request::DeregisterAgent { agent_id } => {
             let rel = store.deregister_agent(&agent_id, Utc::now())?;
-            tracing::info!(agent = %agent_id, released = rel.claims.len(), "agent deregistered");
-            fx.events
-                .extend(crate::liveness::released_events(store, rel));
+            tracing::info!(
+                agent = %agent_id,
+                released = rel.claims.len(),
+                holds = rel.holds.len(),
+                "agent deregistered"
+            );
+            let (events, grants) = crate::liveness::released_events(store, rel);
+            fx.events.extend(events);
+            fx.grants.extend(grants);
             (Response::Ok, None)
         }
         Request::ListAgents { key, all } => (
@@ -1217,6 +1227,46 @@ mod tests {
             evs.iter().any(|e| matches!(e, Event::AgentsChanged { .. })),
             "{evs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn grant_nudge_falls_back_to_notice() {
+        // No herdr: the grant nudge rides on C's next successful reply.
+        let (_t, state) = state();
+        register(&state, "a1");
+        register(&state, "c1");
+        {
+            let mut s = state.store.lock().unwrap();
+            s.define_resource("pi", None, None, "u", Utc::now())
+                .unwrap();
+            s.acquire("pi", "a1", None, Utc::now()).unwrap();
+            s.acquire("pi", "c1", None, Utc::now()).unwrap();
+        }
+        let mut rx = state.events.subscribe();
+        let de = Request::DeregisterAgent {
+            agent_id: "a1".into(),
+        };
+        assert_eq!(
+            handle(&state, as_agent(de, "a1")).body,
+            ReplyBody::Ok(Response::Ok)
+        );
+        let mut evs = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            evs.push(e);
+        }
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::ResourcesChanged)),
+            "{evs:?}"
+        );
+        let r = handle(&state, as_agent(Request::GetList { key: key() }, "c1"));
+        assert_eq!(r.notices, ["tuido: resource \"pi\" is yours now"], "{r:?}");
+        let r = handle(&state, as_agent(Request::GetList { key: key() }, "c1"));
+        assert!(r.notices.is_empty(), "{r:?}");
+    }
+
+    #[test]
+    fn resources_changed_concerns_every_list() {
+        assert!(concerns(&Event::ResourcesChanged, &key()));
     }
 
     #[tokio::test]

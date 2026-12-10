@@ -14,7 +14,8 @@ use crate::model::{Activity, Agent, ListKey, Status, Todo, TodoList};
 /// A service older than this drops new fields silently (serde ignores
 /// unknown fields), so clients refuse it; see `client::ensure_running`.
 /// 1: the MVP (no `Version` request). 2: links, url, description, search. 3: notes. 4: agents and claims.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: shared resources.
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// A client request with its correlation id and the acting identity.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -344,6 +345,9 @@ pub enum Event {
     AgentsChanged {
         key: ListKey,
     },
+    /// A shared resource's holders or queue changed. Resources are global, so
+    /// every subscriber gets it.
+    ResourcesChanged,
     /// A new service binary was installed; the service is about to restart.
     Restarting,
 }
@@ -569,6 +573,16 @@ mod tests {
             serde_json::from_str(r#"{"type":"ListAgents","key":{"project":"p","branch":null}}"#)
                 .unwrap();
         assert!(matches!(r, Request::ListAgents { all: false, .. }));
+    }
+
+    #[test]
+    fn resources_changed_event_wire() {
+        let f = EventFrame {
+            event: Event::ResourcesChanged,
+        };
+        let s = serde_json::to_string(&f).unwrap();
+        assert_eq!(s, r#"{"event":{"type":"ResourcesChanged"}}"#);
+        assert_eq!(serde_json::from_str::<EventFrame>(&s).unwrap(), f);
     }
 
     #[test]

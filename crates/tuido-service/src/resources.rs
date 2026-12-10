@@ -14,7 +14,7 @@ const NAME_MAX: usize = 64;
 const DESCRIPTION_MAX: usize = 1024;
 const SLOTS_MAX: u32 = 64;
 /// The holder id used by the CLI/TUI user.
-const USER: &str = "user";
+pub(crate) const USER: &str = "user";
 
 /// The outcome of `acquire`.
 #[derive(Debug, Clone, PartialEq)]
@@ -41,7 +41,7 @@ fn valid_name(name: &str) -> bool {
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
 }
 
-fn log_resource(
+pub(crate) fn log_resource(
     conn: &Connection,
     name: &str,
     actor: &str,
@@ -115,7 +115,11 @@ fn load(conn: &Connection, name: &str) -> Result<Resource> {
     })
 }
 
-fn grant_free_in(conn: &Connection, name: &str, now: DateTime<Utc>) -> Result<Vec<Grant>> {
+pub(crate) fn grant_free_in(
+    conn: &Connection,
+    name: &str,
+    now: DateTime<Utc>,
+) -> Result<Vec<Grant>> {
     let slots = slots_of(conn, name)?;
     let mut grants = Vec::new();
     loop {

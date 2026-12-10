@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use tuido_core::protocol::Event;
 
 use crate::agents::Released;
+use crate::resources::Grant;
 use crate::server::State;
 use crate::store::Store;
 
@@ -140,16 +141,19 @@ pub async fn gc_loop(state: Arc<State>, tick: Duration, timeout: Duration) {
     loop {
         interval.tick().await;
         let now = Utc::now();
-        let events = gc_once(&state, now, prev, tick, timeout, &mut last_prune);
+        let (events, grants) = gc_once(&state, now, prev, tick, timeout, &mut last_prune);
         prev = Some(now);
         for ev in events {
             // No subscribers is fine.
             let _ = state.events.send(ev);
         }
+        // After gc_once: the store lock is released.
+        crate::watcher::notify_grants(&state, grants);
     }
 }
 
-/// One synchronous GC step; the store lock is not held past it.
+/// One synchronous GC step; the store lock is not held past it. Returns the
+/// events to publish and the resource grants to `notify_grants`.
 fn gc_once(
     state: &State,
     now: DateTime<Utc>,
@@ -157,17 +161,17 @@ fn gc_once(
     tick: Duration,
     timeout: Duration,
     last_prune: &mut Option<DateTime<Utc>>,
-) -> Vec<Event> {
+) -> (Vec<Event>, Vec<Grant>) {
     let mut events = Vec::new();
     let Ok(mut store) = state.store.lock() else {
         tracing::warn!("agent gc: store lock poisoned");
-        return events;
+        return (events, Vec::new());
     };
     let hosts = match store.agent_hosts() {
         Ok(h) => h,
         Err(e) => {
             tracing::warn!("agent gc: {e}");
-            return events;
+            return (events, Vec::new());
         }
     };
     let agents: Vec<AgentLiveness> = hosts
@@ -194,18 +198,32 @@ fn gc_once(
     for (id, reason) in &plan.gone {
         match store.mark_gone(id, reason, now) {
             Ok(rel) => {
-                tracing::info!(agent = %id, reason, released = rel.claims.len(), "agent gone");
+                tracing::info!(
+                    agent = %id,
+                    reason,
+                    released = rel.claims.len(),
+                    holds = rel.holds.len(),
+                    "agent gone"
+                );
                 for k in rel.keys {
                     if !released.keys.contains(&k) {
                         released.keys.push(k);
                     }
                 }
                 released.claims.extend(rel.claims);
+                released.holds.extend(rel.holds);
+                released.queues.extend(rel.queues);
+                released.grants.extend(rel.grants);
             }
             Err(e) => tracing::warn!(agent = %id, "agent gc: {e}"),
         }
     }
-    events.extend(released_events(&store, released));
+    // A grant to an agent released later in this tick went on down the queue.
+    released
+        .grants
+        .retain(|g| !plan.gone.iter().any(|(id, _)| *id == g.holder));
+    let (evs, grants) = released_events(&store, released);
+    events.extend(evs);
     if last_prune.is_none_or(|p| now - p >= PRUNE_EVERY) {
         *last_prune = Some(now);
         match store.prune_gone(now - KEEP_GONE) {
@@ -214,12 +232,15 @@ fn gc_once(
             Err(e) => tracing::warn!("agent gc: {e}"),
         }
     }
-    events
+    (events, grants)
 }
 
 /// The events telling subscribers what `mark_gone` released: each released
-/// todo, then `AgentsChanged` for every affected list.
-pub(crate) fn released_events(store: &Store, rel: Released) -> Vec<Event> {
+/// todo, then `AgentsChanged` for every affected list, then
+/// `ResourcesChanged` if holds or queue entries went and nobody was granted
+/// (grants are announced by `notify_grants`). Returns the grants, for
+/// `notify_grants` once the store lock is released.
+pub(crate) fn released_events(store: &Store, rel: Released) -> (Vec<Event>, Vec<Grant>) {
     let mut events = Vec::new();
     for (key, todo_id, _title) in rel.claims {
         // Titles stay out of logs; the event carries the todo itself.
@@ -228,7 +249,10 @@ pub(crate) fn released_events(store: &Store, rel: Released) -> Vec<Event> {
         }
     }
     events.extend(rel.keys.into_iter().map(|key| Event::AgentsChanged { key }));
-    events
+    if rel.grants.is_empty() && !(rel.holds.is_empty() && rel.queues.is_empty()) {
+        events.push(Event::ResourcesChanged);
+    }
+    (events, rel.grants)
 }
 
 #[cfg(test)]
@@ -364,14 +388,83 @@ mod tests {
         dead.wait().unwrap();
         register_host(&state, "dead", dead_pid, t0());
         let mut prune = None;
-        gc_once(&state, now, None, TICK, T, &mut prune);
+        let _ = gc_once(&state, now, None, TICK, T, &mut prune);
         assert_eq!(live_ids(&state), ["live"]);
         let next = now + secs(30);
-        gc_once(&state, next, Some(now), TICK, T, &mut prune);
+        let _ = gc_once(&state, next, Some(now), TICK, T, &mut prune);
         assert_eq!(
             live_ids(&state),
             ["live"],
             "second tick timed out a live agent"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn user_hold_survives_gc() {
+        let (_t, state) = gc_state();
+        register_host(&state, "a1", std::process::id(), t0());
+        register_host(&state, "a2", std::process::id(), t0());
+        {
+            let mut s = state.store.lock().unwrap();
+            s.define_resource("pi", None, None, "u", t0()).unwrap();
+            s.define_resource("gpu", None, None, "u", t0()).unwrap();
+            s.acquire("pi", "user", None, t0()).unwrap();
+            s.acquire("pi", "a1", None, t0()).unwrap();
+            s.acquire("gpu", "a2", None, t0()).unwrap();
+            s.acquire("gpu", "user", None, t0()).unwrap();
+        }
+        // Every agent is stale: both time out.
+        let now = t0() + chrono::Duration::minutes(20);
+        let mut prune = None;
+        let (events, grants) = gc_once(&state, now, Some(now - secs(30)), TICK, T, &mut prune);
+        assert!(live_ids(&state).is_empty());
+        let r = state.store.lock().unwrap().list_resources().unwrap();
+        let holders = |name: &str| -> Vec<String> {
+            let res = r.iter().find(|x| x.name == name).unwrap();
+            assert!(res.queue.is_empty(), "{res:?}");
+            res.holders.iter().map(|h| h.holder.clone()).collect()
+        };
+        assert_eq!(holders("pi"), ["user"]);
+        // a2's gpu hold went to the user, queued behind it: no nudge.
+        assert_eq!(holders("gpu"), ["user"]);
+        assert_eq!(
+            grants,
+            [crate::resources::Grant {
+                name: "gpu".into(),
+                holder: "user".into()
+            }]
+        );
+        // There were grants: notify_grants (in gc_loop) announces them.
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::ResourcesChanged)),
+            "{events:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn grant_to_an_agent_gone_in_the_same_tick_is_dropped() {
+        let (_t, state) = gc_state();
+        register_host(&state, "a1", std::process::id(), t0());
+        register_host(&state, "a2", std::process::id(), t0());
+        {
+            let mut s = state.store.lock().unwrap();
+            s.define_resource("pi", None, None, "u", t0()).unwrap();
+            s.acquire("pi", "a1", None, t0()).unwrap();
+            s.acquire("pi", "a2", None, t0()).unwrap();
+            s.acquire("pi", "user", None, t0()).unwrap();
+        }
+        let now = t0() + chrono::Duration::minutes(20);
+        let mut prune = None;
+        let (_, grants) = gc_once(&state, now, Some(now - secs(30)), TICK, T, &mut prune);
+        // a1 → a2 (gone too) → user: only the user's grant stands.
+        assert_eq!(
+            grants,
+            [crate::resources::Grant {
+                name: "pi".into(),
+                holder: "user".into()
+            }]
         );
     }
 

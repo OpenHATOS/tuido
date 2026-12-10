@@ -18,7 +18,9 @@
   Besides requests it runs a **GC task** (every 30 s, on the serve runtime, so
   it is rebuilt with each in-place upgrade): it marks agents gone when their
   host process has exited or they missed heartbeats for `agents.timeout_secs`
-  (releasing their claims and queueing a notice), and prunes agents gone for
+  (releasing their claims and resource holds, taking them out of resource
+  queues, handing freed slots to the next in line, and queueing a notice),
+  and prunes agents gone for
   more than 7 days (on its first tick, then hourly). After a service suspend
   or downtime (a gap of more than two ticks, or the first tick after start)
   it only releases agents whose host process is dead, never timeouts, so

@@ -57,8 +57,10 @@ carry `claimed_by` while claimed.
 
 **Footer.** Every successful reply may end with a final text block of lines
 beginning `tuido: `: notices for this agent, joined with ` · `. Today these
-are claim-release notices and nudges queued for this agent; list-wide nudges
-arrive with later features. They are delivered once, are
+are release notices (`tuido: released (timed out): claim on "…", hold on
+"pi"; claim and acquire again before resuming`), resource grants
+(`tuido: resource "pi" is yours now`) and nudges queued for this agent;
+list-wide nudges arrive with later features. They are delivered once, are
 also typed into an idle agent's terminal when `hc` is available, and an error
 reply carries none (they stay pending until the next success).
 
