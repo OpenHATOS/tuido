@@ -354,7 +354,7 @@ pub fn render_agents(agents: &[Agent], now: DateTime<Utc>) -> String {
             "{}  {}  {}  {}  seen {}\n",
             a.label(),
             a.actor,
-            a.hc_state.as_deref().unwrap_or("-"),
+            a.shown_state().unwrap_or("-"),
             a.key.branch.as_deref().unwrap_or("-"),
             ago(a.last_seen, now)
         ));
@@ -446,6 +446,35 @@ pub fn render_hits(hits: &[SearchHit], current: &ListKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_agents_shows_nudged_as_working() {
+        let now = Utc::now();
+        let a = tuido_core::model::Agent {
+            id: "a".into(),
+            actor: "claude".into(),
+            key: tuido_core::model::ListKey {
+                project: "p".into(),
+                branch: Some("main".into()),
+            },
+            pid: 1,
+            host_pid: 2,
+            hc_terminal: None,
+            hc_space: None,
+            hc_tab: None,
+            hc_where: Some("work/api".into()),
+            hc_state: Some("nudged".into()),
+            registered_at: now,
+            last_seen: now,
+            gone_at: None,
+            idea_batch: None,
+        };
+        let s = render_agents(&[a], now);
+        assert!(
+            s.starts_with("work/api  claude  working  main  seen"),
+            "{s}"
+        );
+    }
 
     #[test]
     fn command_names() {

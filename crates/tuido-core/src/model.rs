@@ -106,6 +106,15 @@ impl Agent {
             .or_else(|| self.hc_terminal.clone())
             .unwrap_or_else(|| self.actor.clone())
     }
+
+    /// `hc_state` as shown to people. The service's `nudged` (a nudge was
+    /// typed, the turn hasn't been reported yet) shows as `working`.
+    pub fn shown_state(&self) -> Option<&str> {
+        match self.hc_state.as_deref() {
+            Some("nudged") => Some("working"),
+            s => s,
+        }
+    }
 }
 
 /// Todos whose `blocked_by` contains `id`, in input order.
@@ -235,6 +244,35 @@ mod tests {
         assert_eq!(a.label(), "term");
         a.hc_terminal = None;
         assert_eq!(a.label(), "claude");
+    }
+
+    #[test]
+    fn agent_shown_state_counts_nudged_as_working() {
+        let now = Utc::now();
+        let mut a = Agent {
+            id: "a".into(),
+            actor: "claude".into(),
+            key: ListKey {
+                project: "p".into(),
+                branch: None,
+            },
+            pid: 1,
+            host_pid: 2,
+            hc_terminal: None,
+            hc_space: None,
+            hc_tab: None,
+            hc_where: None,
+            hc_state: Some("nudged".into()),
+            registered_at: now,
+            last_seen: now,
+            gone_at: None,
+            idea_batch: None,
+        };
+        assert_eq!(a.shown_state(), Some("working"));
+        a.hc_state = Some("idle".into());
+        assert_eq!(a.shown_state(), Some("idle"));
+        a.hc_state = None;
+        assert_eq!(a.shown_state(), None);
     }
 
     #[test]

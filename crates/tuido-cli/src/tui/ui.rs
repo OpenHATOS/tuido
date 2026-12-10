@@ -168,7 +168,7 @@ fn agents_strip(app: &App) -> Vec<Span<'static>> {
     let dim = Style::new().fg(Color::DarkGray);
     let mut spans = vec![Span::styled("agents:", dim)];
     for a in &app.agents {
-        let working = a.hc_state.as_deref() == Some("working");
+        let working = a.shown_state() == Some("working");
         let (dot, color) = if working {
             ("●", Color::Green)
         } else {
@@ -643,9 +643,10 @@ mod tests {
         app.set_agents(vec![
             agent("agent:a", Some("work/api"), Some("working")),
             agent("agent:b", None, None),
+            agent("agent:c", None, Some("nudged")),
         ]);
-        let s = screen(&mut app, 100, 12);
-        assert!(s.contains("agents: work/api ● agent:b ○"), "{s}");
+        let s = screen(&mut app, 120, 12);
+        assert!(s.contains("agents: work/api ● agent:b ○ agent:c ●"), "{s}");
         assert!(s.contains("Implement auth flow ⚑ work/api"), "{s}");
     }
 

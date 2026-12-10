@@ -54,6 +54,18 @@ pub struct AgentHost {
     pub last_seen: DateTime<Utc>,
 }
 
+/// What `begin_nudge` took for one send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NudgeBatch {
+    pub terminal: String,
+    pub key: ListKey,
+    /// `hc_state` and `idle_since` before the sentinel, for `end_nudge_unsent`.
+    pub prev_state: Option<String>,
+    pub prev_idle_since: Option<DateTime<Utc>>,
+    /// (nudge id, text), oldest first, already marked delivered.
+    pub nudges: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum NudgeTarget<'a> {
     Agent(&'a str),
@@ -474,16 +486,7 @@ impl Store {
     /// Undelivered nudges for `agent_id`: its own, plus its list's unless it is a
     /// helper (list-level nudges go to non-helper agents only). Oldest first.
     pub fn pending_nudges_for(&self, agent_id: &str) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT n.id, n.text FROM nudges n, agents a \
-             WHERE a.id = ?1 AND n.delivered_at IS NULL \
-               AND (n.agent_id = a.id OR (n.agent_id IS NULL AND a.idea_batch IS NULL \
-                                          AND n.project = a.project AND n.branch IS a.branch)) \
-             ORDER BY n.created_at, n.id",
-        )?;
-        Ok(stmt
-            .query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?)
+        pending_nudges(&self.conn, agent_id)
     }
 
     /// Mark a nudge delivered. True only for the call that delivered it.
@@ -502,6 +505,20 @@ impl Store {
     }
 }
 
+/// Undelivered nudges for `agent_id` (see `Store::pending_nudges_for`).
+fn pending_nudges(conn: &rusqlite::Connection, agent_id: &str) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT n.id, n.text FROM nudges n, agents a \
+         WHERE a.id = ?1 AND n.delivered_at IS NULL \
+           AND (n.agent_id = a.id OR (n.agent_id IS NULL AND a.idea_batch IS NULL \
+                                      AND n.project = a.project AND n.branch IS a.branch)) \
+         ORDER BY n.created_at, n.id",
+    )?;
+    Ok(stmt
+        .query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 /// At most three quoted titles, then "and N more".
 fn title_list<'a>(titles: impl ExactSizeIterator<Item = &'a str>) -> String {
     const SHOWN: usize = 3;
@@ -513,6 +530,10 @@ fn title_list<'a>(titles: impl ExactSizeIterator<Item = &'a str>) -> String {
     }
     out
 }
+
+/// The `hc_state` sentinel for "a nudge was typed; hc hasn't reported the
+/// turn yet". Not idle, so nothing else types; clients show it as working.
+pub const NUDGED: &str = "nudged";
 
 /// `hc_state` values that mean the agent is idle (apps differ).
 pub fn is_idle_state(s: &str) -> bool {
@@ -559,14 +580,73 @@ impl Store {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// A nudge was just typed into the agent's terminal: count it busy
-    /// (`working`, no `idle_since`) until hc reports its next idle transition.
-    pub fn mark_nudged(&mut self, id: &str) -> Result<()> {
+    /// Take `id`'s pending nudges for one send, atomically with the idle
+    /// check: only for a live agent on a terminal whose `hc_state` is idle.
+    /// The nudges are marked delivered and the agent gets the `nudged`
+    /// sentinel (send time in `idle_since`), so nothing else types to it
+    /// until hc reports the turn. `None`: not idle, or nothing to send.
+    pub fn begin_nudge(&mut self, id: &str, now: DateTime<Utc>) -> Result<Option<NudgeBatch>> {
+        let tx = self.conn.transaction()?;
+        let Some(a) = get_agent(&tx, id)?
+            .filter(|a| a.gone_at.is_none() && a.hc_state.as_deref().is_some_and(is_idle_state))
+        else {
+            return Ok(None);
+        };
+        let Some(terminal) = a.hc_terminal else {
+            return Ok(None);
+        };
+        let prev_idle_since: Option<DateTime<Utc>> =
+            tx.query_row("SELECT idle_since FROM agents WHERE id = ?", [id], |r| {
+                r.get(0)
+            })?;
+        let nudges = pending_nudges(&tx, id)?;
+        if nudges.is_empty() {
+            return Ok(None);
+        }
+        for (nid, _) in &nudges {
+            tx.execute(
+                "UPDATE nudges SET delivered_at = ?, delivered_to = ? WHERE id = ?",
+                params![now, id, nid],
+            )?;
+        }
+        tx.execute(
+            "UPDATE agents SET hc_state = ?, idle_since = ? WHERE id = ?",
+            params![NUDGED, now, id],
+        )?;
+        tx.commit()?;
+        Ok(Some(NudgeBatch {
+            terminal,
+            key: a.key,
+            prev_state: a.hc_state,
+            prev_idle_since,
+            nudges,
+        }))
+    }
+
+    /// Undo `begin_nudge`'s sentinel after a send that didn't happen. Only
+    /// while the sentinel is still there: a newer hc reading wins.
+    pub fn end_nudge_unsent(
+        &mut self,
+        id: &str,
+        prev_state: Option<&str>,
+        prev_idle_since: Option<DateTime<Utc>>,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE agents SET hc_state = 'working', idle_since = NULL WHERE id = ?",
-            [id],
+            "UPDATE agents SET hc_state = ?, idle_since = ? WHERE id = ? AND hc_state = ?",
+            params![prev_state, prev_idle_since, id, NUDGED],
         )?;
         Ok(())
+    }
+
+    /// When the agent last turned idle (or, while `nudged`, when it was typed to).
+    pub fn idle_since(&self, id: &str) -> Result<Option<DateTime<Utc>>> {
+        Ok(self
+            .conn
+            .query_row("SELECT idle_since FROM agents WHERE id = ?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten())
     }
 
     /// Record when the agent last turned idle.
