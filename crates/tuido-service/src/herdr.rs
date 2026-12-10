@@ -157,6 +157,7 @@ pub fn parse_events_line(line: &str) -> Vec<String> {
 #[derive(Debug, Clone)]
 pub struct HcCli {
     path: PathBuf,
+    call_timeout: Duration,
 }
 
 struct Finished {
@@ -174,6 +175,7 @@ impl HcCli {
         }
         let cli = HcCli {
             path: cfg.path.clone().unwrap_or_else(|| PathBuf::from("hc")),
+            call_timeout: CALL_TIMEOUT,
         };
         match cli.exec(&["server", "status"], &[], DETECT_TIMEOUT).await {
             Ok(f) if f.code == Some(0) => Some(cli),
@@ -211,27 +213,29 @@ impl HcCli {
     }
 
     async fn get_inner(&self, t: &str) -> Result<Option<TerminalInfo>, HcError> {
-        let f = self.exec(&["get", t, "--json"], &[], CALL_TIMEOUT).await?;
+        let f = self
+            .exec(&["get", t, "--json"], &[], self.call_timeout)
+            .await?;
         match f.code {
             Some(0) => parse_get_json(&f.stdout).map(Some),
             Some(EXIT_NOT_FOUND) => Ok(None),
-            c if f.stdout.contains("not_found") || f.stderr.contains("not_found") => {
-                let _ = c;
-                Ok(None)
-            }
+            _ if f.stdout.contains("not_found") || f.stderr.contains("not_found") => Ok(None),
             c => Err(HcError::Exit(c)),
         }
     }
 
     async fn send_inner(&self, t: &str, text: &str) -> Result<SendOutcome, HcError> {
         let f = self
-            .exec(&["send", "--if", "idle", t, text], &[], CALL_TIMEOUT)
+            .exec(
+                &["send", "--if", "idle", t, "--", text],
+                &[],
+                self.call_timeout,
+            )
             .await?;
         match f.code {
             Some(0) => Ok(SendOutcome::Sent),
             Some(EXIT_STATUS_MISMATCH) => Ok(SendOutcome::NotIdle),
-            c if f.stdout.contains("status_mismatch") || f.stderr.contains("status_mismatch") => {
-                let _ = c;
+            _ if f.stdout.contains("status_mismatch") || f.stderr.contains("status_mismatch") => {
                 Ok(SendOutcome::NotIdle)
             }
             c => Err(HcError::Exit(c)),
@@ -262,7 +266,7 @@ impl HcCli {
         }
         args.push("--");
         args.extend(spec.argv.iter().map(String::as_str));
-        let f = self.exec(&args, &spec.env, CALL_TIMEOUT).await?;
+        let f = self.exec(&args, &spec.env, self.call_timeout).await?;
         if f.code != Some(0) {
             return Err(HcError::Exit(f.code));
         }
@@ -285,15 +289,30 @@ impl HcCli {
         let stdout = child.stdout.take().ok_or(HcError::BadOutput)?;
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                for addr in parse_events_line(&line) {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                let n = tokio::select! {
+                    // Receiver gone: return, and dropping `child` kills hc.
+                    _ = tx.closed() => return,
+                    n = reader.read_until(b'\n', &mut buf) => n,
+                };
+                if !matches!(n, Ok(n) if n > 0) {
+                    break;
+                }
+                // A non-UTF-8 line is skipped, not fatal.
+                let Ok(line) = std::str::from_utf8(&buf) else {
+                    continue;
+                };
+                for addr in parse_events_line(line) {
                     if tx.send(addr).await.is_err() {
-                        // Receiver gone; dropping `child` kills hc.
                         return;
                     }
                 }
             }
+            // Stream over: close the channel, then reap the child.
+            drop(tx);
             let _ = child.wait().await;
         });
         Ok(rx)
@@ -415,6 +434,12 @@ impl Herdr for FakeHerdr {
         let mut s = self.st();
         s.runs.push(spec);
         let addr = format!("t{}", s.runs.len());
+        let info = TerminalInfo {
+            address: addr.clone(),
+            state: "live".into(),
+            ..Default::default()
+        };
+        s.terminals.insert(addr.clone(), info);
         Box::pin(async move { Ok(addr) })
     }
 
@@ -537,6 +562,96 @@ esac"#,
             .await
             .unwrap();
         assert_eq!(a, "t7");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn events_child_is_killed_when_receiver_dropped() {
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("pid");
+        let p = fake_hc(
+            d.path(),
+            &format!(
+                r#"case "$1" in
+server) exit 0;;
+events) echo $$ > {pf}; echo '{{"terminals":[{{"address":"t1"}}]}}'; exec sleep 60;;
+esac"#,
+                pf = pidfile.display()
+            ),
+        );
+        let cli = HcCli::detect(&HcConfig {
+            enabled: None,
+            path: Some(p),
+        })
+        .await
+        .unwrap();
+        let mut rx = cli.events().await.unwrap();
+        assert_eq!(rx.recv().await.as_deref(), Some("t1"));
+        let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+        assert!(std::path::Path::new(&format!("/proc/{pid}")).exists());
+        drop(rx);
+        let proc = format!("/proc/{pid}");
+        let mut gone = false;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if !std::path::Path::new(&proc).exists() {
+                gone = true;
+                break;
+            }
+        }
+        assert!(gone, "hc events child outlived its receiver");
+    }
+
+    #[tokio::test]
+    async fn call_timeout_errors_and_kills_the_child() {
+        let d = tempfile::tempdir().unwrap();
+        let pidfile = d.path().join("pid");
+        let p = fake_hc(
+            d.path(),
+            &format!(
+                r#"case "$1" in
+server) exit 0;;
+get) echo $$ > {pf}; exec sleep 60;;
+esac"#,
+                pf = pidfile.display()
+            ),
+        );
+        let mut cli = HcCli::detect(&HcConfig {
+            enabled: None,
+            path: Some(p),
+        })
+        .await
+        .unwrap();
+        cli.call_timeout = Duration::from_millis(300);
+        let e = cli.get("t1").await.unwrap_err();
+        assert!(matches!(e, HcError::Timeout));
+        #[cfg(target_os = "linux")]
+        {
+            let pid = std::fs::read_to_string(&pidfile).unwrap().trim().to_owned();
+            let proc = format!("/proc/{pid}");
+            let mut gone = false;
+            for _ in 0..20 {
+                if !std::path::Path::new(&proc).exists() {
+                    gone = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(gone, "timed-out hc child leaked");
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_run_registers_a_live_terminal() {
+        let f = FakeHerdr::new();
+        let a = f
+            .run(RunSpec {
+                name: "n".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(f.get(&a).await.unwrap().unwrap().state, "live");
     }
 
     #[tokio::test]
