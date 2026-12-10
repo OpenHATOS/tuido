@@ -19,6 +19,9 @@ const KEYS: &str =
     "q quit  j/k move  space status  a add  b blocker  A child  e edit  d del  ⏎ fold";
 const ACTIVITY_ROWS: usize = 3;
 
+/// Footer notice while a restart waits for the open prompt.
+pub const RESTART_PENDING: &str = "new version installed — restarting after this edit";
+
 pub fn render(frame: &mut Frame, app: &App) {
     let activity_rows = app.activity.len().min(ACTIVITY_ROWS) as u16;
     let [header, sep1, body, sep2, activity, footer] = Layout::vertical([
@@ -90,6 +93,10 @@ pub fn render(frame: &mut Frame, app: &App) {
         .collect();
     frame.render_widget(Paragraph::new(lines), activity);
 
+    // Derived from state, not kept in `message`, which every key clears.
+    let pending = app
+        .restart_pending
+        .then(|| Span::styled(RESTART_PENDING, Style::new().fg(Color::Magenta)));
     let foot = match (&app.mode, &app.message) {
         (Mode::Input { purpose, buffer }, _) => {
             let verb = match purpose {
@@ -98,15 +105,22 @@ pub fn render(frame: &mut Frame, app: &App) {
                 InputPurpose::AddBlocker { .. } => "blocker",
                 InputPurpose::EditUrl { .. } => "url",
             };
-            Line::from(vec![
-                Span::styled(format!("{verb}: "), Style::new().fg(Color::Yellow)),
-                Span::raw(format!("{buffer}▏  (⏎ save, esc cancel)")),
-            ])
+            let mut spans: Vec<Span> = pending.into_iter().collect();
+            if !spans.is_empty() {
+                spans.push(Span::raw("  "));
+            }
+            spans.push(Span::styled(
+                format!("{verb}: "),
+                Style::new().fg(Color::Yellow),
+            ));
+            spans.push(Span::raw(format!("{buffer}▏  (⏎ save, esc cancel)")));
+            Line::from(spans)
         }
         (Mode::ConfirmDelete { title, .. }, _) => Line::from(Span::styled(
             format!("delete \"{title}\" and its children? y/n"),
             Style::new().fg(Color::Red),
         )),
+        _ if pending.is_some() => Line::from(pending.into_iter().collect::<Vec<_>>()),
         (Mode::Normal, Some(msg)) => {
             Line::from(Span::styled(msg.clone(), Style::new().fg(Color::Red)))
         }
@@ -245,5 +259,21 @@ mod tests {
         assert!(s.contains("⧗ waiting on: Rate limiting"), "{s}");
         assert!(s.contains("Write docs ≡ ↗"), "{s}");
         assert!(s.contains("b blocker"), "{s}");
+    }
+
+    #[test]
+    fn pending_restart_notice_in_footer() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.on_key(KeyEvent::from(KeyCode::Char('a')));
+        app.on_key(KeyEvent::from(KeyCode::Char('x')));
+        assert_eq!(app.restart_requested(), None);
+        let s = screen(&app, 120, 12);
+        assert!(
+            s.contains("new version installed — restarting after this edit  add: x▏"),
+            "{s}"
+        );
     }
 }

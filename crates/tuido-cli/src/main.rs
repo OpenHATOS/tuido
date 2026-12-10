@@ -34,7 +34,13 @@ fn run() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         match cli.command {
-            None => tui::run(paths, config, key).await,
+            None => {
+                let restore = tui::Restore {
+                    select: cli.select,
+                    restarted: cli.restarted,
+                };
+                tui::run(paths, config, key, restore).await
+            }
             Some(cmd) => commands::run(cmd, &paths, &config, key).await,
         }
     })

@@ -87,13 +87,12 @@ tuido -b other-branch ls             # another branch's list
 
 ### Upgrading
 
-Installing new binaries doesn't restart a service that's already running.
-If clients report "the running tuido-service is older", restart it; the next
-client starts the new one:
+`cargo install` is enough. Within about 15 s the running service notices its
+new binary and restarts itself in place, and every open TUI pane restarts
+with it (same pane, same selected todo; a pane with a half-typed prompt waits
+until you finish it). Run `/mcp` in Claude Code to reconnect `tuido-mcp`.
 
-```sh
-kill $(cat ~/.tuido/serve.lock)
-```
+Panes started before this feature need one manual restart.
 
 ## Documentation
 

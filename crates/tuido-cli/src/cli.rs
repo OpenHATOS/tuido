@@ -11,6 +11,12 @@ pub struct Cli {
     /// Use this branch's list instead of the current branch's.
     #[arg(short, long, global = true)]
     pub branch: Option<String>,
+    /// Select this todo on start (set by the TUI when it restarts itself).
+    #[arg(long, hide = true)]
+    pub select: Option<String>,
+    /// This process is a self-restart: say so once in the footer.
+    #[arg(long, hide = true)]
+    pub restarted: bool,
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -149,5 +155,13 @@ mod tests {
             Some(Command::Search { words, all: true, done: true }) if words == ["oauth", "secret"]
         ));
         assert!(Cli::try_parse_from(["tuido", "search"]).is_err());
+    }
+
+    #[test]
+    fn parses_hidden_restart_flags() {
+        let c = Cli::try_parse_from(["tuido", "--select", "abc", "--restarted"]).unwrap();
+        assert!(c.command.is_none());
+        assert_eq!(c.select.as_deref(), Some("abc"));
+        assert!(c.restarted);
     }
 }

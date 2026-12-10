@@ -72,6 +72,14 @@ Errors print `tuido: <message>` to stderr and exit 1.
 The pane is mostly for watching: edits go to the service like anyone else's,
 and the view updates from the resulting event.
 
+When a new version is installed, the service restarts itself and tells the
+pane, which re-execs its own (new) binary in place: same pid, same pane,
+same selected todo; folds and scroll reset, and the footer says
+`restarted: new version` once. If a prompt has text in it (or `$EDITOR` is
+open), the footer says `new version installed — restarting after this edit`
+and the restart runs as soon as you finish. If the exec fails, the pane keeps
+running the old version and the footer shows `restart failed: <error>`.
+
 ### In a Herdr pane
 
 ```sh

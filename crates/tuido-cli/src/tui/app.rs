@@ -79,6 +79,8 @@ pub enum Action {
         id: String,
         current: String,
     },
+    /// Re-exec the TUI: a new version is installed.
+    Restart,
 }
 
 pub struct App {
@@ -94,6 +96,11 @@ pub struct App {
     pub message: Option<String>,
     /// Todo id → title, for "waiting on" labels.
     pub titles: HashMap<String, String>,
+    /// The service restarted onto a new version while the user was typing;
+    /// the TUI restarts as soon as the prompt closes.
+    pub restart_pending: bool,
+    /// Todo to select once it appears in a snapshot (kept across a restart).
+    select_pending: Option<String>,
 }
 
 /// Space cycles pending → in_progress → done → pending; blocked resumes.
@@ -121,13 +128,45 @@ impl App {
             mode: Mode::Normal,
             message: None,
             titles: HashMap::new(),
+            restart_pending: false,
+            select_pending: None,
         }
+    }
+
+    /// The service is restarting. Some(Action::Restart) now, unless the user is
+    /// typing (Mode::Input with a non-empty buffer): then remember it and return None.
+    pub fn restart_requested(&mut self) -> Option<Action> {
+        if matches!(&self.mode, Mode::Input { buffer, .. } if !buffer.is_empty()) {
+            self.restart_pending = true;
+            None
+        } else {
+            Some(Action::Restart)
+        }
+    }
+
+    /// True once a deferred restart may run (the prompt closed); clears it.
+    pub fn take_due_restart(&mut self) -> bool {
+        if self.restart_pending && !matches!(self.mode, Mode::Input { .. }) {
+            self.restart_pending = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Select this todo when it first appears in a snapshot.
+    pub fn select_on_load(&mut self, id: String) {
+        self.select_pending = Some(id);
     }
 
     /// Replace the data, keeping the selection on the same todo if it still exists.
     pub fn set_snapshot(&mut self, todos: Vec<Todo>, activity: Vec<Activity>) {
         let keep = self.selected_node().map(|n| n.todo.id.clone());
         let ids: HashSet<String> = todos.iter().map(|t| t.id.clone()).collect();
+        let keep = match keep {
+            Some(id) => Some(id),
+            None => self.select_pending.take_if(|id| ids.contains(id)),
+        };
         self.folded.retain(|id| ids.contains(id));
         self.titles = todos
             .iter()
@@ -627,5 +666,56 @@ mod tests {
             app.titles.get("r").map(String::as_str),
             Some("Rate limiting")
         );
+    }
+
+    #[test]
+    fn restart_now_when_idle() {
+        let mut app = loaded();
+        assert_eq!(app.restart_requested(), Some(Action::Restart));
+        assert!(!app.restart_pending);
+    }
+
+    #[test]
+    fn restart_deferred_while_typing() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "x");
+        assert_eq!(app.restart_requested(), None);
+        assert!(app.restart_pending);
+        assert!(!app.take_due_restart());
+    }
+
+    #[test]
+    fn deferred_restart_fires_after_enter() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "x");
+        assert_eq!(app.restart_requested(), None);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Action::Add {
+                parent_id: None,
+                title: "x".into()
+            })
+        );
+        assert!(app.take_due_restart());
+        assert!(!app.take_due_restart());
+        assert!(!app.restart_pending);
+    }
+
+    #[test]
+    fn empty_prompt_does_not_defer() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.restart_requested(), Some(Action::Restart));
+    }
+
+    #[test]
+    fn select_on_load_selects_after_snapshot() {
+        let mut app = App::new(&key());
+        app.select_on_load("d".into());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        assert_eq!(app.selected_node().unwrap().todo.id, "d");
     }
 }

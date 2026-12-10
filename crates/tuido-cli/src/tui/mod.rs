@@ -7,18 +7,23 @@
 pub mod app;
 pub mod ui;
 
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event as TermEvent, KeyEvent, KeyEventKind};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tuido_core::client::{ServiceClient, ensure_running};
 use tuido_core::config::Config;
+use tuido_core::exec::check_exec_format;
 use tuido_core::model::{Activity, ListKey, Todo};
 use tuido_core::paths::Paths;
-use tuido_core::protocol::{Request, Response};
+use tuido_core::protocol::{Event, Request, Response};
 
 use crate::commands::USER;
 use app::{Action, App, Connection};
@@ -32,16 +37,43 @@ enum Msg {
     Snapshot(Vec<Todo>, Vec<Activity>),
     Connection(Connection),
     Error(String),
+    /// The service is about to exec a new version.
+    Restart,
 }
 
-pub async fn run(paths: Paths, config: Config, key: ListKey) -> Result<()> {
+/// State carried across a self-restart, from the hidden CLI flags.
+pub struct Restore {
+    pub select: Option<String>,
+    pub restarted: bool,
+}
+
+/// Footer notice in the process a restart started.
+const RESTARTED: &str = "restarted: new version";
+
+pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -> Result<()> {
+    // Captured first: once an upgrade replaces the file, /proc/self/exe
+    // names the deleted inode, not the new binary.
+    let exe = std::env::current_exe();
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (tx, mut rx) = unbounded_channel();
     let paused = Arc::new(AtomicBool::new(false));
     spawn_input(tx.clone(), paused.clone());
-    tokio::spawn(sync(paths.clone(), config.clone(), key.clone(), tx.clone()));
+    tokio::spawn(sync(
+        paths.clone(),
+        config.clone(),
+        key.clone(),
+        tx.clone(),
+        restore.restarted,
+    ));
 
     let mut terminal = ratatui::init();
     let mut app = App::new(&key);
+    if restore.restarted {
+        app.message = Some(RESTARTED.into());
+    }
+    if let Some(id) = restore.select {
+        app.select_on_load(id);
+    }
     let result = loop {
         if let Err(e) = terminal.draw(|f| ui::render(f, &app)) {
             break Err(e.into());
@@ -52,6 +84,20 @@ pub async fn run(paths: Paths, config: Config, key: ListKey) -> Result<()> {
         match msg {
             Msg::Key(k) => match app.on_key(k) {
                 Some(Action::Quit) => break Ok(()),
+                // The prompt that held a restart back just closed: send its
+                // edit first (awaited, so it lands before the exec), then go.
+                action if app.take_due_restart() => {
+                    if let Some(action) = action
+                        && let Err(e) = perform(&paths, &config, key.clone(), action).await
+                    {
+                        app.message = Some(e.to_string());
+                        continue;
+                    }
+                    let err = reexec(&exe, &args, &app);
+                    terminal = ratatui::init();
+                    app.message = Some(format!("restart failed: {err}"));
+                }
+                Some(Action::Restart) => {}
                 Some(Action::OpenUrl { url }) => {
                     if let Err(e) = open_url(&url) {
                         app.message = Some(e.to_string());
@@ -69,26 +115,24 @@ pub async fn run(paths: Paths, config: Config, key: ListKey) -> Result<()> {
                     paused.store(false, Ordering::SeqCst);
                     match edited {
                         Ok(Ok(Some(description))) => {
-                            let (paths, config, key, tx) =
-                                (paths.clone(), config.clone(), key.clone(), tx.clone());
-                            tokio::spawn(async move {
-                                let req = Request::UpdateTodo {
-                                    key,
-                                    id,
-                                    title: None,
-                                    note: None,
-                                    status: None,
-                                    url: None,
-                                    description: Some(description),
-                                };
-                                let r = async {
-                                    ensure_running(&paths, &config).await?.call(USER, req).await
-                                }
-                                .await;
-                                if let Err(e) = r {
-                                    let _ = tx.send(Msg::Error(e.to_string()));
-                                }
-                            });
+                            // Awaited, not spawned: a restart queued while the
+                            // editor was open runs next and must not lose it.
+                            let req = Request::UpdateTodo {
+                                key: key.clone(),
+                                id,
+                                title: None,
+                                note: None,
+                                status: None,
+                                url: None,
+                                description: Some(description),
+                            };
+                            let r = async {
+                                ensure_running(&paths, &config).await?.call(USER, req).await
+                            }
+                            .await;
+                            if let Err(e) = r {
+                                app.message = Some(e.to_string());
+                            }
                         }
                         Ok(Ok(None)) => {}
                         Ok(Err(e)) => app.message = Some(format!("{e:#}")),
@@ -110,10 +154,62 @@ pub async fn run(paths: Paths, config: Config, key: ListKey) -> Result<()> {
             Msg::Snapshot(todos, activity) => app.set_snapshot(todos, activity),
             Msg::Connection(c) => app.connection = c,
             Msg::Error(e) => app.message = Some(e),
+            Msg::Restart => {
+                if let Some(Action::Restart) = app.restart_requested() {
+                    let err = reexec(&exe, &args, &app);
+                    terminal = ratatui::init();
+                    app.message = Some(format!("restart failed: {err}"));
+                }
+            }
         }
     };
     ratatui::restore();
     result
+}
+
+/// Hand the terminal back and replace this process with `exe`, keeping the
+/// selection. Returns only on failure, with the terminal restored (the caller
+/// re-inits it).
+fn reexec(exe: &std::io::Result<PathBuf>, args: &[OsString], app: &App) -> std::io::Error {
+    let selected = app.selected_node().map(|n| n.todo.id.clone());
+    ratatui::restore();
+    let exe = match exe {
+        Ok(p) => p,
+        Err(e) => return std::io::Error::new(e.kind(), e.to_string()),
+    };
+    // `exec` runs non-ELF files with /bin/sh (execvp's ENOEXEC fallback), so
+    // refuse those rather than become a shell.
+    if let Err(e) = check_exec_format(exe) {
+        return e;
+    }
+    Command::new(exe)
+        .args(restart_args(args, selected.as_deref()))
+        .exec()
+}
+
+/// Original args minus any --select <v> / --restarted, plus `--restarted` and `--select <id>` if given.
+fn restart_args(original: &[OsString], select: Option<&str>) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(original.len() + 3);
+    let mut it = original.iter();
+    while let Some(a) = it.next() {
+        if a == "--restarted" {
+            continue;
+        }
+        if a == "--select" {
+            it.next();
+            continue;
+        }
+        if a.to_str().is_some_and(|s| s.starts_with("--select=")) {
+            continue;
+        }
+        out.push(a.clone());
+    }
+    out.push("--restarted".into());
+    if let Some(id) = select {
+        out.push("--select".into());
+        out.push(id.into());
+    }
+    out
 }
 
 /// How often the input thread checks whether it is paused.
@@ -146,9 +242,23 @@ fn spawn_input(tx: UnboundedSender<Msg>, paused: Arc<AtomicBool>) {
     });
 }
 
+/// After a self-restart, how long reconnect errors stay out of the footer.
+/// The new process starts while the old service is still in its pre-exec
+/// grace period, so its first connection is usually reset.
+const RESTART_QUIET: Duration = Duration::from_secs(3);
+
 /// Keep the pane current: fetch, subscribe, refetch on each event; on any
-/// failure show offline and retry every second.
-async fn sync(paths: Paths, config: Config, key: ListKey, tx: UnboundedSender<Msg>) {
+/// failure show offline and retry every second. When `restarted`, errors
+/// before the first live connection (within `RESTART_QUIET`) are not shown,
+/// so they don't replace the "restarted" notice.
+async fn sync(
+    paths: Paths,
+    config: Config,
+    key: ListKey,
+    tx: UnboundedSender<Msg>,
+    restarted: bool,
+) {
+    let mut quiet_until = restarted.then(|| Instant::now() + RESTART_QUIET);
     loop {
         let result: tuido_core::Result<()> = async {
             let mut client = ensure_running(&paths, &config).await?;
@@ -158,8 +268,14 @@ async fn sync(paths: Paths, config: Config, key: ListKey, tx: UnboundedSender<Ms
                 .await?;
             send_snapshot(&mut client, &key, &tx).await?;
             let _ = tx.send(Msg::Connection(Connection::Live));
+            quiet_until = None;
             while let Some(ev) = events.next().await {
-                ev?;
+                if let Event::Restarting = ev? {
+                    // The connection drops next; if the restart is deferred,
+                    // the usual reconnect follows.
+                    let _ = tx.send(Msg::Restart);
+                    continue;
+                }
                 send_snapshot(&mut client, &key, &tx).await?;
             }
             Ok(())
@@ -168,7 +284,9 @@ async fn sync(paths: Paths, config: Config, key: ListKey, tx: UnboundedSender<Ms
         if tx.send(Msg::Connection(Connection::Offline)).is_err() {
             return;
         }
-        if let Err(e) = result {
+        if let Err(e) = result
+            && !quiet_until.is_some_and(|t| Instant::now() < t)
+        {
             let _ = tx.send(Msg::Error(e.to_string()));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -264,8 +382,10 @@ async fn perform(
             url: Some(url),
             description: None,
         },
-        // Handled in the event loop: they need the terminal.
-        Action::OpenUrl { .. } | Action::EditDescription { .. } => return Ok(()),
+        // Handled in the event loop: they need the terminal or the process.
+        Action::OpenUrl { .. } | Action::EditDescription { .. } | Action::Restart => {
+            return Ok(());
+        }
     };
     ensure_running(paths, config).await?.call(USER, req).await?;
     Ok(())
@@ -286,4 +406,26 @@ fn open_url(url: &str) -> std::io::Result<()> {
         .spawn()?;
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_args_replaces_old_flags() {
+        let orig: Vec<OsString> = ["-b", "main", "--select", "old", "--restarted"]
+            .map(Into::into)
+            .into();
+        assert_eq!(
+            restart_args(&orig, Some("new")),
+            ["-b", "main", "--restarted", "--select", "new"]
+                .map(OsString::from)
+                .to_vec()
+        );
+        assert_eq!(
+            restart_args(&orig, None),
+            ["-b", "main", "--restarted"].map(OsString::from).to_vec()
+        );
+    }
 }
