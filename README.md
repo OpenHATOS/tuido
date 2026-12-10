@@ -115,3 +115,13 @@ cargo fmt --all --check
 ```
 
 Linux and macOS only (Unix domain sockets). MIT licensed.
+
+## Package for HATOS
+
+Install the Rust `x86_64-unknown-linux-musl` target, a native x86-64 musl C compiler, and Python 3.11 or newer. Point `HATOS_SOURCE` at a HATOS checkout containing the [Hat Rack package builder](https://github.com/OpenHATOS/hatos/wiki/Hat-Rack-RFC).
+
+```sh
+HATOS_SOURCE=/path/to/hatos scripts/package-hatos.sh
+```
+
+The archive is written under `target/hatos/`. The **Package for HATOS** workflow builds the same archive and attaches it to a manual run. Supply the HATOS builder commit when dispatching the workflow. The build produces an application archive for the catalog publisher to hash and include in a signed bundle. The package includes the sibling user-space service for automatic startup and the MCP command.
