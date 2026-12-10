@@ -36,11 +36,12 @@ what went wrong. The MCP session itself never fails.
 | `move_todo` | `id, parent_id?, position?, branch?, actor?` | `{"todo":{…}}` (compact); omit `parent_id` for top level |
 | `delete_todo` | `id, branch?, actor?` | `{"deleted":"<id>"}` (children too) |
 | `get_activity` | `limit?, branch?` | `{"activity":[{actor,action,summary,at,…}]}`, newest first |
-| `get_notes` | `branch?` | `{"body":"…","updated_at":"<rfc3339> or null"}`; the user's notes for the list (read-only for agents) |
+| `get_notes` | `branch?` | `{"body":"…","updated_at":"<rfc3339> or null"}`; the user's draft ideas for the list (read-only for agents); a brainstorming agent turns them into tasks, others don't act on them unless the user asks |
 | `list_agents` | `all?` | `[{agent,actor,state,you}]`: agents working in this list. `agent` is where it runs (`hc_where`, else the terminal, else the actor), `state` the hc state if known (`working`, `idle`, `done`, …; just after a nudge was typed it shows `working`), `you` true for this session; gone agents only with `all: true` |
 | `list_resources` | — | `{"resources":[{name,slots,description?,held_by,queue}]}`: shared resources (global, not per list). `held_by` and `queue` are lines like `"tuido / 3: running smoke tests (4m)"` (`who: purpose (how long)`) |
 | `define_resource` | `name, slots?, description?` | `{"resource":{…}}`; creates or updates. `name` is `[a-z0-9._-]{1,64}`, `slots` 1–64 (default 1) |
 | `acquire_resource` | `name, purpose?` | `{"held":true}`, or `{"queued":2,"held_by":["tuido / 3: running smoke tests (4m)"]}` followed by the text `you'll get a 'tuido:' notice when it's yours` |
+| `finish_ideas` | `summary` | `{"tasks":N}`. Listed only for a brainstorming helper (a process started with `TUIDO_IDEA_BATCH`); archives the user's ideas and nudges one idle agent if `N` > 0. Helpers can't set `in_progress`/`done` or acquire resources |
 | `release_resource` | `name` | `{"released":"<name>"}`; gives back your hold (the next in line gets it) or leaves the queue |
 
 Statuses shown are effective: `pending`, `in_progress`, `done`, or `blocked`
@@ -102,6 +103,13 @@ The server sends these instructions to the agent at initialization:
 > for you. Before using shared hardware or another exclusive resource,
 > `acquire_resource` it; if queued, do other work until a `tuido:` notice
 > says it's yours. Release it as soon as you're done.
+
+For a brainstorming helper (`TUIDO_IDEA_BATCH` set) the instructions start
+with: "You were started to brainstorm the user's ideas (read them with
+get_notes) into tasks on this branch, interactively with the user in this
+terminal. Add and update todos; don't start or finish any, and don't change
+todos another agent has claimed. Call finish_ideas with a one-line summary
+when the user is satisfied."
 
 ## Attribution
 

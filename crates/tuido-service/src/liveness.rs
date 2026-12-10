@@ -229,6 +229,9 @@ fn gc_once(
     released
         .grants
         .retain(|g| !gone.contains(&g.holder.as_str()));
+    for (_, batch) in &released.abandoned {
+        crate::ideas::remove_batch_file(state.ideas.as_ref(), batch);
+    }
     let (evs, grants) = released_events(&store, released);
     events.extend(evs);
     if last_prune.is_none_or(|p| now - p >= PRUNE_EVERY) {
@@ -257,7 +260,7 @@ pub(crate) fn released_events(store: &Store, rel: Released) -> (Vec<Event>, Vec<
     }
     events.extend(rel.keys.into_iter().map(|key| Event::AgentsChanged { key }));
     // The draft unlocked: the batch and the notes both changed.
-    for key in rel.abandoned {
+    for (key, _) in rel.abandoned {
         events.push(Event::IdeasChanged { key: key.clone() });
         events.push(Event::NotesChanged { key });
     }

@@ -13,7 +13,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tokio::task::JoinSet;
 use tracing::field::Empty;
-use tuido_core::model::ListKey;
+use tuido_core::model::{ListKey, Status};
 use tuido_core::protocol::{
     Envelope, ErrorBody, ErrorCode, Event, EventFrame, Reply, ReplyBody, Request, Response,
 };
@@ -359,6 +359,10 @@ struct Effects {
     grants: Vec<crate::resources::Grant>,
     /// (agent id, text) nudges to store once the store lock is released.
     nudges: Vec<(String, String)>,
+    /// (list, text) nudges for one idle agent on the list, likewise.
+    list_nudges: Vec<(ListKey, String)>,
+    /// Batches whose `<id>.md` file should go, once the store lock is released.
+    batch_files: Vec<String>,
 }
 
 /// Execute one request against the store and publish any resulting event.
@@ -395,6 +399,16 @@ pub fn handle(state: &Arc<State>, env: Envelope) -> Reply {
         {
             tracing::warn!(agent = %agent_id, code = e.code().as_str(), "nudge failed");
         }
+    }
+    for (key, text) in &fx.list_nudges {
+        if let Err(e) =
+            crate::watcher::enqueue_nudge(state, crate::agents::NudgeTarget::List(key), text)
+        {
+            tracing::warn!(code = e.code().as_str(), "list nudge failed");
+        }
+    }
+    for batch in &fx.batch_files {
+        crate::ideas::remove_batch_file(state.ideas.as_ref(), batch);
     }
     crate::watcher::notify_grants(state, fx.grants);
     finish(&state.metrics, &span, kind, action, &body, start);
@@ -452,7 +466,11 @@ fn run(
         }
     }
     let caller = Caller { actor, agent };
-    let (resp, event) = execute(&mut store, caller, req, state.herdr.is_some(), fx)?;
+    let hc = Hc {
+        agents: state.herdr.is_some(),
+        ideas: state.herdr.is_some() && state.ideas.is_some(),
+    };
+    let (resp, event) = execute(&mut store, caller, req, hc, fx)?;
     fx.events.extend(event);
     if let Some(a) = agent {
         // Only on success: clients drop the notices of an error reply. The
@@ -566,13 +584,46 @@ pub(crate) fn change_action(req: &Request) -> Option<&'static str> {
     }
 }
 
+/// What hc makes possible.
+#[derive(Clone, Copy)]
+struct Hc {
+    /// hc is on: agents' terminals can be looked up.
+    agents: bool,
+    /// hc is on and the ideas directory is set up: Send works.
+    ideas: bool,
+}
+
+/// The message for a brainstorming helper that tries to start or finish work.
+const HELPER_PLANS: &str = "brainstorming agents plan; they don't start or finish todos";
+
+/// Refuse `what` from a brainstorming helper (the agent bound to a batch).
+fn refuse_helper(store: &Store, caller: Caller<'_>, msg: &str) -> Result<(), ServiceError> {
+    match caller.agent {
+        Some(a) if store.batch_for_agent(a)?.is_some() => Err(ServiceError::Invalid(msg.into())),
+        _ => Ok(()),
+    }
+}
+
+/// Record that the caller's batch (if it is a helper) touched todo `id`. The
+/// request has already committed, so a failure here is only logged.
+fn note_batch_change(store: &mut Store, caller: Caller<'_>, id: &str, change: &str) {
+    let Some(agent) = caller.agent else { return };
+    let r = store
+        .batch_for_agent(agent)
+        .and_then(|b| b.map_or(Ok(()), |b| store.record_batch_change(&b, id, change)));
+    if let Err(e) = r {
+        tracing::warn!(agent = %agent, code = e.code().as_str(), "batch change not recorded");
+    }
+}
+
 fn execute(
     store: &mut Store,
     caller: Caller<'_>,
     req: Request,
-    has_hc: bool,
+    hc: Hc,
     fx: &mut Effects,
 ) -> Result<(Response, Option<Event>), ServiceError> {
+    let has_hc = hc.agents;
     let actor = caller.actor;
     Ok(match req {
         Request::Ping => (Response::Pong, None),
@@ -604,6 +655,7 @@ fn execute(
                 blocks: blocks.as_deref(),
             };
             let todo = store.add_todo(&key, new, actor)?;
+            note_batch_change(store, caller, &todo.id, "added");
             changed(key, todo)
         }
         Request::UpdateTodo {
@@ -615,6 +667,9 @@ fn execute(
             url,
             description,
         } => {
+            if matches!(status, Some(Status::InProgress | Status::Done)) {
+                refuse_helper(store, caller, HELPER_PLANS)?;
+            }
             let ch = TodoChanges {
                 title: title.as_deref(),
                 note: note.as_deref(),
@@ -623,6 +678,7 @@ fn execute(
                 description: description.as_deref(),
             };
             let todo = store.update_todo(&key, &id, ch, caller)?;
+            note_batch_change(store, caller, &todo.id, "updated");
             changed(key, todo)
         }
         Request::MoveTodo {
@@ -632,6 +688,7 @@ fn execute(
             position,
         } => {
             let todo = store.move_todo(&key, &id, parent_id.as_deref(), position, caller)?;
+            note_batch_change(store, caller, &todo.id, "updated");
             changed(key, todo)
         }
         Request::DeleteTodo { key, id } => {
@@ -660,6 +717,7 @@ fn execute(
             blocker_id,
         } => {
             let todo = store.add_link(&key, &id, &blocker_id, actor)?;
+            note_batch_change(store, caller, &todo.id, "updated");
             changed(key, todo)
         }
         Request::RemoveLink {
@@ -742,6 +800,8 @@ fn execute(
                 holds = rel.holds.len(),
                 "agent deregistered"
             );
+            fx.batch_files
+                .extend(rel.abandoned.iter().map(|(_, b)| b.clone()));
             let (events, grants) = crate::liveness::released_events(store, rel);
             fx.events.extend(events);
             fx.grants.extend(grants);
@@ -793,6 +853,11 @@ fn execute(
             (Response::Ok, Some(Event::ResourcesChanged))
         }
         Request::AcquireResource { name, purpose } => {
+            refuse_helper(
+                store,
+                caller,
+                "brainstorming agents plan; they don't acquire resources",
+            )?;
             let holder = holder_of(store, caller)?;
             let acquired = store.acquire(&name, &holder, purpose.as_deref(), Utc::now())?;
             let resp = match acquired {
@@ -875,21 +940,41 @@ fn execute(
                 .ok_or_else(|| ServiceError::NotFound("batch".into()))?;
             store.abandon_batch(&b.id, "cancelled", Utc::now())?;
             tracing::info!(batch = %b.id, "idea batch cancelled");
+            fx.batch_files.push(b.id.clone());
             fx.events.push(Event::IdeasChanged { key: key.clone() });
             (
-                ideas_response(store, &key, IDEAS_HISTORY, has_hc)?,
+                ideas_response(store, &key, IDEAS_HISTORY, hc.ideas)?,
                 Some(Event::NotesChanged { key }),
             )
         }
         Request::GetIdeas { key, history } => (
-            ideas_response(store, &key, history.unwrap_or(IDEAS_HISTORY), has_hc)?,
+            ideas_response(store, &key, history.unwrap_or(IDEAS_HISTORY), hc.ideas)?,
             None,
         ),
-        // Task 3 replaces this stub.
-        Request::FinishIdeas { .. } => {
-            return Err(ServiceError::Invalid(
-                "finishing ideas is not available yet".into(),
-            ));
+        Request::FinishIdeas { summary } => {
+            // The summary is free text: stored, never logged.
+            let batch = caller
+                .agent
+                .map(|a| store.batch_for_agent(a))
+                .transpose()?
+                .flatten()
+                .ok_or_else(|| {
+                    ServiceError::Invalid("only a brainstorming agent can finish ideas".into())
+                })?;
+            let (b, n) = store.finish_batch(&batch, &summary, Utc::now())?;
+            tracing::info!(batch = %b.id, tasks = n, "idea batch finished");
+            fx.batch_files.push(b.id);
+            fx.events.push(Event::IdeasChanged { key: b.key.clone() });
+            if n > 0 {
+                fx.list_nudges.push((
+                    b.key.clone(),
+                    format!("tuido: {n} new tasks from your ideas — see list_todos"),
+                ));
+            }
+            (
+                Response::IdeasFinished { tasks: n },
+                Some(Event::NotesChanged { key: b.key }),
+            )
         }
     })
 }
@@ -999,10 +1084,18 @@ async fn send_ideas(
     let (Some(herdr), Some(setup)) = (state.herdr.clone(), state.ideas.clone()) else {
         return Err(ServiceError::Invalid("sending ideas needs hc".into()));
     };
+    // A bad helper command fails before anything is created.
+    setup
+        .config
+        .helper_argv(Path::new("batch.md"), "batch")
+        .map_err(|e| ServiceError::Invalid(e.to_string()))?;
     let batch = lock_store(state)?.begin_batch(&key, actor, Utc::now())?;
     tracing::info!(batch = %batch.id, bytes = batch.body.len(), "idea batch started");
+    // The draft is locked from here on: tell the TUIs now.
+    publish_ideas(state, &key);
 
-    // Everything from here on abandons the batch if it fails.
+    // Everything from here until the helper is attached abandons the batch
+    // if it fails.
     let started = async {
         let file = write_batch_file(&setup.dir, &batch.id, &batch.body).map_err(|e| {
             ServiceError::Io(std::io::Error::new(
@@ -1010,7 +1103,10 @@ async fn send_ideas(
                 "could not write the ideas file",
             ))
         })?;
-        let argv = setup.config.helper_argv(&file, &batch.id)?;
+        let argv = setup
+            .config
+            .helper_argv(&file, &batch.id)
+            .map_err(|e| ServiceError::Invalid(e.to_string()))?;
         let spec = crate::herdr::RunSpec {
             name: format!("tuido-ideas-{}", batch_tail(&batch.id)),
             cwd,
@@ -1018,37 +1114,53 @@ async fn send_ideas(
             env: vec![("TUIDO_IDEA_BATCH".into(), batch.id.clone())],
             labels: vec![("tuido.batch".into(), batch.id.clone())],
         };
-        match herdr.run(spec).await {
-            Ok(addr) => Ok((file, addr)),
-            Err(e) => {
-                // hc may have created the terminal before timing out.
-                tracing::warn!(
-                    batch = %batch.id,
-                    error = e.kind(),
-                    "starting the ideas helper failed; a helper terminal may be left running"
-                );
-                let _ = std::fs::remove_file(&file);
-                Err(ServiceError::Io(std::io::Error::other(format!(
-                    "could not start the helper: {e}"
-                ))))
-            }
-        }
+        herdr.run(spec).await.map_err(|e| {
+            // hc may have created the terminal before timing out.
+            tracing::warn!(
+                batch = %batch.id,
+                error = e.kind(),
+                "starting the ideas helper failed; a helper terminal may be left running"
+            );
+            ServiceError::Io(std::io::Error::other(format!(
+                "could not start the helper: {e}"
+            )))
+        })
     }
     .await;
     let addr = match started {
-        Ok((_file, addr)) => addr,
+        Ok(addr) => addr,
         Err(e) => {
             if let Err(a) = lock_store(state)?.abandon_batch(&batch.id, "spawn failed", Utc::now())
             {
                 tracing::warn!(batch = %batch.id, code = a.code().as_str(), "abandon failed");
             }
-            let _ = std::fs::remove_file(setup.dir.join(format!("{}.md", batch.id)));
+            crate::ideas::remove_batch_file(Some(&setup), &batch.id);
             // The batch changed (and unlocked the draft) either way.
-            let _ = state.events.send(Event::IdeasChanged { key: key.clone() });
-            let _ = state.events.send(Event::NotesChanged { key });
+            publish_ideas(state, &key);
             return Err(e);
         }
     };
+
+    // Record the terminal at once, so the watcher can see it end. A cancel
+    // may have won the race while hc was starting the terminal.
+    let attached = lock_store(state)?.attach_helper(&batch.id, &addr, None);
+    match attached {
+        Ok(()) => {}
+        Err(ServiceError::Invalid(_)) => {
+            tracing::warn!(
+                batch = %batch.id,
+                terminal = %addr,
+                "batch ended while its helper started; the helper terminal is left running"
+            );
+            let resp = {
+                let store = lock_store(state)?;
+                ideas_response(&store, &key, IDEAS_HISTORY, true)?
+            };
+            publish_ideas(state, &key);
+            return Ok(resp);
+        }
+        Err(e) => return Err(e),
+    }
 
     // `where` is a nicety for the lock message; an hc failure just omits it.
     let info = herdr.get(&addr).await.ok().flatten();
@@ -1056,16 +1168,31 @@ async fn send_ideas(
     let ended = info.as_ref().is_some_and(|i| i.state != "live");
     let resp = {
         let mut store = lock_store(state)?;
-        store.attach_helper(&batch.id, &addr, helper_where.as_deref())?;
+        // Invalid: the batch ended meanwhile; nothing left to record.
+        if let Some(w) = helper_where.as_deref() {
+            match store.attach_helper(&batch.id, &addr, Some(w)) {
+                Ok(()) | Err(ServiceError::Invalid(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
         if ended {
-            store.abandon_batch(&batch.id, "helper gone", Utc::now())?;
+            match store.abandon_batch(&batch.id, "helper gone", Utc::now()) {
+                Ok(_) => crate::ideas::remove_batch_file(Some(&setup), &batch.id),
+                Err(ServiceError::Invalid(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         ideas_response(&store, &key, IDEAS_HISTORY, true)?
     };
     tracing::info!(batch = %batch.id, terminal = %addr, "ideas helper started");
-    let _ = state.events.send(Event::IdeasChanged { key: key.clone() });
-    let _ = state.events.send(Event::NotesChanged { key });
+    publish_ideas(state, &key);
     Ok(resp)
+}
+
+/// Tell subscribers the batch and the notes lock changed.
+fn publish_ideas(state: &State, key: &ListKey) {
+    let _ = state.events.send(Event::IdeasChanged { key: key.clone() });
+    let _ = state.events.send(Event::NotesChanged { key: key.clone() });
 }
 
 /// Who holds or queues for a resource on this caller's behalf: its agent
@@ -1934,5 +2061,477 @@ mod tests {
         for span in &spans {
             assert!(!leaks(span, "Secret nudge 4d2"), "{span:?}");
         }
+    }
+
+    // ---- brainstorming helpers (plan F, task 3) ----
+
+    use crate::herdr::{FakeHerdr, TerminalInfo};
+    use crate::ideas::IdeasSetup;
+    use crate::store::Store as TStore;
+    use tuido_core::model::{BatchStatus, IdeaBatch};
+
+    fn ideas_state() -> (tempfile::TempDir, Arc<FakeHerdr>, Arc<State>) {
+        let t = tempfile::tempdir().unwrap();
+        let store = TStore::open(&t.path().join("tuido.db")).unwrap();
+        let fake = Arc::new(FakeHerdr::new());
+        let herdr: Arc<dyn Herdr> = fake.clone();
+        let setup = IdeasSetup {
+            dir: t.path().join("ideas"),
+            config: tuido_core::config::IdeasConfig::default(),
+        };
+        let state = State::with_herdr(store, Some(herdr)).with_ideas(Some(setup));
+        (t, fake, Arc::new(state))
+    }
+
+    fn body_ok(r: Reply) -> Response {
+        match r.body {
+            ReplyBody::Ok(resp) => resp,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn send_req() -> Request {
+        Request::SendIdeas {
+            key: key(),
+            cwd: "/work".into(),
+            hc_terminal: None,
+        }
+    }
+
+    fn active_of(state: &State) -> Option<IdeaBatch> {
+        state.store.lock().unwrap().active_batch(&key()).unwrap()
+    }
+
+    fn batch_file(t: &tempfile::TempDir, id: &str) -> std::path::PathBuf {
+        t.path().join("ideas").join(format!("{id}.md"))
+    }
+
+    /// Draft some notes, send them, and register `helper` bound to the batch.
+    async fn start_helper(state: &Arc<State>, helper: &str) -> String {
+        let r = handle(
+            state,
+            env(
+                Request::SetNotes {
+                    key: key(),
+                    body: "ideas".into(),
+                },
+                None,
+            ),
+        );
+        body_ok(r);
+        body_ok(handle_send_ideas(state, env(send_req(), None)).await);
+        let id = active_of(state).expect("active batch").id;
+        let reg = Request::RegisterAgent {
+            agent_id: helper.into(),
+            key: key(),
+            pid: 1,
+            host_pid: std::process::id(),
+            hc_terminal: None,
+            idea_batch: Some(id.clone()),
+        };
+        body_ok(handle(state, as_agent(reg, helper)));
+        id
+    }
+
+    fn change_of(state: &State, todo_id: &str) -> Option<String> {
+        active_of(state)?
+            .todos
+            .into_iter()
+            .find(|t| t.todo_id == todo_id)
+            .map(|t| t.change)
+    }
+
+    fn user_todo(state: &Arc<State>, title: &str) -> String {
+        added_id(handle(state, env(add(title, None), None)))
+    }
+
+    #[tokio::test]
+    async fn helper_is_planner_only() {
+        let (_t, _fake, state) = ideas_state();
+        start_helper(&state, "h1").await;
+        let existing = user_todo(&state, "Existing");
+
+        // Adding is allowed and recorded as added.
+        let added = added_id(handle(&state, as_agent(add("Planned", None), "h1")));
+        assert_eq!(change_of(&state, &added).as_deref(), Some("added"));
+
+        // Starting and finishing are refused, with the same message.
+        for status in [Status::InProgress, Status::Done] {
+            let req = Request::UpdateTodo {
+                key: key(),
+                id: added.clone(),
+                title: None,
+                note: None,
+                status: Some(status),
+                url: None,
+                description: None,
+            };
+            let r = handle(&state, as_agent(req, "h1"));
+            assert_eq!(err_code(&r), ErrorCode::Invalid);
+            match r.body {
+                ReplyBody::Err(e) => assert!(
+                    e.message
+                        .ends_with("brainstorming agents plan; they don't start or finish todos"),
+                    "{}",
+                    e.message
+                ),
+                other => panic!("{other:?}"),
+            }
+        }
+        let r = handle(
+            &state,
+            as_agent(
+                Request::AcquireResource {
+                    name: "pi".into(),
+                    purpose: None,
+                },
+                "h1",
+            ),
+        );
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+
+        // A title edit, a move and a link on a user's todo are allowed and
+        // recorded as updated.
+        let edit = Request::UpdateTodo {
+            key: key(),
+            id: existing.clone(),
+            title: Some("Renamed".into()),
+            note: None,
+            status: None,
+            url: None,
+            description: None,
+        };
+        body_ok(handle(&state, as_agent(edit, "h1")));
+        assert_eq!(change_of(&state, &existing).as_deref(), Some("updated"));
+
+        let other = user_todo(&state, "Other");
+        let mv = Request::MoveTodo {
+            key: key(),
+            id: other.clone(),
+            parent_id: Some(existing.clone()),
+            position: None,
+        };
+        body_ok(handle(&state, as_agent(mv, "h1")));
+        assert_eq!(change_of(&state, &other).as_deref(), Some("updated"));
+
+        let third = user_todo(&state, "Third");
+        let link = Request::AddLink {
+            key: key(),
+            id: third.clone(),
+            blocker_id: added.clone(),
+        };
+        body_ok(handle(&state, as_agent(link, "h1")));
+        assert_eq!(change_of(&state, &third).as_deref(), Some("updated"));
+        // A non-helper agent's changes are not recorded.
+        register(&state, "a1");
+        let by_a1 = added_id(handle(&state, as_agent(add("Not planned", None), "a1")));
+        assert_eq!(change_of(&state, &by_a1), None);
+    }
+
+    /// Register `id` on terminal `t` with `status`, optionally bound to batch.
+    fn term_agent(state: &State, fake: &FakeHerdr, id: &str, t: &str, status: &str) {
+        let mut s = state.store.lock().unwrap();
+        let k = key();
+        s.register_agent(
+            AgentReg {
+                id,
+                key: &k,
+                pid: 1,
+                host_pid: 1,
+                host_start: None,
+                hc_terminal: Some(t),
+                idea_batch: None,
+            },
+            "claude",
+            Utc::now(),
+        )
+        .unwrap();
+        let i = TerminalInfo {
+            address: t.into(),
+            state: "live".into(),
+            status: Some(status.into()),
+            ..Default::default()
+        };
+        s.set_agent_hc(id, &i).unwrap();
+        fake.set(t, Some(i));
+    }
+
+    fn go_idle(state: &Arc<State>, fake: &FakeHerdr, id: &str, t: &str) -> bool {
+        let i = TerminalInfo {
+            address: t.into(),
+            state: "live".into(),
+            status: Some("idle".into()),
+            ..Default::default()
+        };
+        fake.set(t, Some(i.clone()));
+        crate::watcher::on_terminal(state, id, Ok(Some(i)), Utc::now())
+    }
+
+    const NUDGE: &str = "tuido: 1 new tasks from your ideas — see list_todos";
+
+    #[tokio::test]
+    async fn finish_nudges_one_idle_non_helper() {
+        let (t, fake, state) = ideas_state();
+        let batch = start_helper(&state, "h1").await;
+        term_agent(&state, &fake, "a1", "t1", "working");
+        term_agent(&state, &fake, "a2", "t2", "working");
+        // The helper's own terminal is idle: it must never get the list nudge.
+        {
+            let mut s = state.store.lock().unwrap();
+            let i = TerminalInfo {
+                address: "th".into(),
+                state: "live".into(),
+                status: Some("idle".into()),
+                ..Default::default()
+            };
+            let k = key();
+            s.register_agent(
+                AgentReg {
+                    id: "h1",
+                    key: &k,
+                    pid: 1,
+                    host_pid: 1,
+                    host_start: None,
+                    hc_terminal: Some("th"),
+                    idea_batch: Some(&batch),
+                },
+                "claude",
+                Utc::now(),
+            )
+            .unwrap();
+            s.set_agent_hc("h1", &i).unwrap();
+            fake.set("th", Some(i));
+        }
+        body_ok(handle(&state, as_agent(add("Planned", None), "h1")));
+        assert!(batch_file(&t, &batch).exists());
+
+        let fin = Request::FinishIdeas {
+            summary: "Secret summary 5e1".into(),
+        };
+        let r = handle(&state, as_agent(fin, "h1"));
+        assert_eq!(body_ok(r), Response::IdeasFinished { tasks: 1 });
+        assert!(!batch_file(&t, &batch).exists(), "batch file removed");
+        assert!(active_of(&state).is_none());
+        // Everyone non-helper is working: nothing sent yet.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(fake.sends().is_empty(), "{:?}", fake.sends());
+
+        // The first to go idle gets exactly one send.
+        assert!(go_idle(&state, &fake, "a2", "t2"));
+        assert_eq!(crate::watcher::try_nudge(&state, &*fake, "a2").await, 1);
+        assert!(go_idle(&state, &fake, "a1", "t1"));
+        assert_eq!(crate::watcher::try_nudge(&state, &*fake, "a1").await, 0);
+        assert_eq!(fake.sends(), [("t2".to_string(), NUDGE.to_string())]);
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .pending_nudges_for("h1")
+                .unwrap(),
+            []
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_sends_at_once_to_an_idle_agent() {
+        let (_t, fake, state) = ideas_state();
+        start_helper(&state, "h1").await;
+        term_agent(&state, &fake, "a1", "t1", "idle");
+        body_ok(handle(&state, as_agent(add("Planned", None), "h1")));
+        let fin = Request::FinishIdeas {
+            summary: "done".into(),
+        };
+        body_ok(handle(&state, as_agent(fin, "h1")));
+        for _ in 0..200 {
+            if !fake.sends().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.sends(), [("t1".to_string(), NUDGE.to_string())]);
+    }
+
+    #[tokio::test]
+    async fn finish_with_no_changes_sends_no_nudge() {
+        let (_t, fake, state) = ideas_state();
+        start_helper(&state, "h1").await;
+        term_agent(&state, &fake, "a1", "t1", "idle");
+        let fin = Request::FinishIdeas {
+            summary: "nothing to do".into(),
+        };
+        let r = handle(&state, as_agent(fin, "h1"));
+        assert_eq!(body_ok(r), Response::IdeasFinished { tasks: 0 });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(fake.sends().is_empty());
+        let s = state.store.lock().unwrap();
+        assert!(s.pending_nudges_for("a1").unwrap().is_empty());
+        let b = s.list_batches(&key(), 5).unwrap();
+        assert_eq!(b[0].status, BatchStatus::Archived);
+        assert_eq!(b[0].summary.as_deref(), Some("nothing to do"));
+    }
+
+    #[tokio::test]
+    async fn finish_from_non_helper_refused() {
+        let (_t, _fake, state) = ideas_state();
+        start_helper(&state, "h1").await;
+        register(&state, "a1");
+        let fin = || Request::FinishIdeas {
+            summary: "x".into(),
+        };
+        let r = handle(&state, as_agent(fin(), "a1"));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+        // The user has no batch either.
+        let r = handle(&state, env(fin(), None));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+        // The batch is untouched, and the helper can still finish it.
+        assert!(active_of(&state).is_some());
+        let r = handle(&state, as_agent(fin(), "h1"));
+        assert_eq!(body_ok(r), Response::IdeasFinished { tasks: 0 });
+        // A second finish finds no batch.
+        let r = handle(&state, as_agent(fin(), "h1"));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+    }
+
+    #[tokio::test]
+    async fn finish_stays_off_spans() {
+        let (_t, _fake, state) = ideas_state();
+        start_helper(&state, "h1").await;
+        let cap = SpanCapture::start();
+        let fin = Request::FinishIdeas {
+            summary: "Secret summary 5e1".into(),
+        };
+        body_ok(handle(&state, as_agent(fin, "h1")));
+        let spans = cap.finish();
+        assert!(spans.iter().any(|s| s.name == "FinishIdeas"));
+        for span in &spans {
+            assert!(!leaks(span, "Secret summary 5e1"), "{span:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_attaches_the_helper_before_asking_hc_where_it_is() {
+        let (_t, fake, state) = ideas_state();
+        body_ok(handle(
+            &state,
+            env(
+                Request::SetNotes {
+                    key: key(),
+                    body: "ideas".into(),
+                },
+                None,
+            ),
+        ));
+        fake.hang_gets(true);
+        let st = state.clone();
+        let send = tokio::spawn(async move { handle_send_ideas(&st, env(send_req(), None)).await });
+        for _ in 0..200 {
+            if !fake.runs().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // `hc get` is still pending, but the terminal is already recorded.
+        let terminals = state.store.lock().unwrap().helper_terminals().unwrap();
+        assert_eq!(terminals.len(), 1, "{terminals:?}");
+        assert_eq!(terminals[0].1, "t1");
+        fake.hang_gets(false);
+        body_ok(send.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn cancel_while_the_helper_starts_ends_cleanly() {
+        let (t, fake, state) = ideas_state();
+        body_ok(handle(
+            &state,
+            env(
+                Request::SetNotes {
+                    key: key(),
+                    body: "ideas".into(),
+                },
+                None,
+            ),
+        ));
+        fake.hang_runs(true);
+        let st = state.clone();
+        let send = tokio::spawn(async move { handle_send_ideas(&st, env(send_req(), None)).await });
+        for _ in 0..200 {
+            if !fake.runs().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = active_of(&state).expect("batch while starting").id;
+        body_ok(handle(
+            &state,
+            env(Request::CancelIdeas { key: key() }, None),
+        ));
+        fake.hang_runs(false);
+        // The cancel won the race: not an error, and the batch stays cancelled.
+        let resp = body_ok(send.await.unwrap());
+        let Response::Ideas {
+            active, history, ..
+        } = resp
+        else {
+            panic!("expected Ideas")
+        };
+        assert!(active.is_none());
+        assert_eq!(history[0].summary.as_deref(), Some("cancelled"));
+        assert!(!batch_file(&t, &id).exists());
+    }
+
+    #[tokio::test]
+    async fn ideas_response_reports_hc_only_with_hc_and_ideas() {
+        // hc present but no ideas setup: Send is not possible.
+        let t = tempfile::tempdir().unwrap();
+        let store = TStore::open(&t.path().join("tuido.db")).unwrap();
+        let herdr: Arc<dyn Herdr> = Arc::new(FakeHerdr::new());
+        let state = Arc::new(State::with_herdr(store, Some(herdr)));
+        let r = handle(
+            &state,
+            env(
+                Request::GetIdeas {
+                    key: key(),
+                    history: None,
+                },
+                None,
+            ),
+        );
+        match body_ok(r) {
+            Response::Ideas { hc, .. } => assert!(!hc),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_helper_command_creates_no_batch() {
+        let (_t, _fake, state) = ideas_state();
+        let mut state = Arc::try_unwrap(state).ok().expect("sole owner");
+        if let Some(setup) = state.ideas.as_mut() {
+            setup.config.helper_command = Some("claude \"oops".into());
+        }
+        let state = Arc::new(state);
+        body_ok(handle(
+            &state,
+            env(
+                Request::SetNotes {
+                    key: key(),
+                    body: "ideas".into(),
+                },
+                None,
+            ),
+        ));
+        let r = handle_send_ideas(&state, env(send_req(), None)).await;
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .list_batches(&key(), 5)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

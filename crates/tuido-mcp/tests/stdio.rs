@@ -133,6 +133,16 @@ fn export_run_tool(c: &FakeCollector, tool: &str, log: Option<&str>) {
 }
 
 fn export_call(c: &FakeCollector, tool: &str, title: &str, log: Option<&str>) {
+    export_call_as(c, tool, title, log, None);
+}
+
+fn export_call_as(
+    c: &FakeCollector,
+    tool: &str,
+    title: &str,
+    log: Option<&str>,
+    batch: Option<&str>,
+) {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -154,6 +164,9 @@ fn export_call(c: &FakeCollector, tool: &str, title: &str, log: Option<&str>) {
         .stderr(Stdio::null());
     if let Some(l) = log {
         cmd.env("TUIDO_LOG", l);
+    }
+    if let Some(b) = batch {
+        cmd.env("TUIDO_IDEA_BATCH", b);
     }
     let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
@@ -429,6 +442,7 @@ impl Drop for Home {
 
 /// One live `tuido-mcp` child with its JSON-RPC pipes.
 struct Mcp {
+    init: Value,
     child: Child,
     stdin: Option<std::process::ChildStdin>,
     rx: mpsc::Receiver<Value>,
@@ -437,6 +451,16 @@ struct Mcp {
 
 impl Mcp {
     fn spawn(home: &Home, terminal: &str, heartbeat_ms: Option<&str>) -> Mcp {
+        Mcp::spawn_batch(home, terminal, heartbeat_ms, None)
+    }
+
+    /// Like `spawn`, with `TUIDO_IDEA_BATCH` set on the child (a helper).
+    fn spawn_batch(
+        home: &Home,
+        terminal: &str,
+        heartbeat_ms: Option<&str>,
+        batch: Option<&str>,
+    ) -> Mcp {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_tuido-mcp"));
         cmd.env("TUIDO_HOME", &home.paths.home)
             .env("HC_TERMINAL_ID", terminal)
@@ -448,6 +472,9 @@ impl Mcp {
             .stderr(Stdio::null());
         if let Some(ms) = heartbeat_ms {
             cmd.env("TUIDO_HEARTBEAT_MS", ms);
+        }
+        if let Some(b) = batch {
+            cmd.env("TUIDO_IDEA_BATCH", b);
         }
         let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
@@ -464,16 +491,39 @@ impl Mcp {
             }
         });
         let mut m = Mcp {
+            init: Value::Null,
             child,
             stdin,
             rx,
             next_id: 1,
         };
         m.raw(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#);
-        m.wait_for(1);
+        m.init = m.wait_for(1);
         m.raw(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
         m.next_id = 2;
         m
+    }
+
+    fn tool_names(&mut self) -> Vec<String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.raw(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#
+        ));
+        let list = self.wait_for(id);
+        list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn instructions(&self) -> String {
+        self.init["result"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
     }
 
     fn raw(&mut self, v: &str) {
@@ -716,4 +766,60 @@ fn acquire_queue_and_grant_between_two_mcp() {
     );
     a.close();
     b.close();
+}
+
+#[test]
+fn finish_ideas_listed_only_for_helper() {
+    let home = Home::new();
+    let mut plain = Mcp::spawn(&home, "ta", None);
+    let mut helper = Mcp::spawn_batch(&home, "tb", None, Some("B-1"));
+    assert!(!plain.tool_names().iter().any(|n| n == "finish_ideas"));
+    assert!(!plain.instructions().contains("brainstorm"));
+    assert!(helper.tool_names().iter().any(|n| n == "finish_ideas"));
+    assert!(
+        helper
+            .instructions()
+            .contains("You were started to brainstorm the user's ideas")
+    );
+    // Still has every other tool.
+    assert!(helper.tool_names().iter().any(|n| n == "add_todo"));
+    // A non-helper can't call it at all.
+    let r = plain.tool("finish_ideas", serde_json::json!({"summary": "x"}));
+    assert!(
+        r["result"]["isError"] == true || r.get("error").is_some(),
+        "{r}"
+    );
+    // The batch is unknown to the service, so the helper's call is refused
+    // as a tool error, not a protocol error.
+    let r = helper.tool("finish_ideas", serde_json::json!({"summary": "x"}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    plain.close();
+    helper.close();
+}
+
+#[test]
+fn finish_ideas_is_exported_by_name_only_for_a_helper() {
+    let c = FakeCollector::start();
+    export_call_as(&c, "finish_ideas", "Mcp secret 8aa", None, Some("B-1"));
+    assert!(
+        c.wait_until(Duration::from_secs(5), |c| c
+            .spans()
+            .iter()
+            .any(|s| s.name == "finish_ideas")),
+        "{:?}",
+        c.spans()
+    );
+    assert!(!c.any_body_contains("Mcp secret 8aa"));
+    // Without the batch the name is not a route: it collapses to `unknown`.
+    let c = FakeCollector::start();
+    export_call_as(&c, "finish_ideas", "x", None, None);
+    assert!(
+        c.wait_until(Duration::from_secs(5), |c| c
+            .spans()
+            .iter()
+            .any(|s| s.name == "unknown")),
+        "{:?}",
+        c.spans()
+    );
+    assert!(!c.spans().iter().any(|s| s.name == "finish_ideas"));
 }

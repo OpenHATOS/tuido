@@ -46,7 +46,10 @@ async fn run(paths: paths::Paths, cfg: config::Config) -> anyhow::Result<()> {
     // The service is not contacted here: each tool call connects on demand.
     let every = lifecycle::heartbeat_override(std::env::var("TUIDO_HEARTBEAT_MS").ok().as_deref())
         .unwrap_or_else(|| cfg.agents.heartbeat());
-    let server = TuidoMcp::new(key, paths, cfg, new_proc_id());
+    let mut server = TuidoMcp::new(key, paths, cfg, new_proc_id());
+    if lifecycle::idea_batch_from(|k| std::env::var(k).ok()).is_some() {
+        server = server.as_helper();
+    }
     let heartbeat = tokio::spawn(lifecycle::heartbeat_loop(server.clone(), every));
     let running = server.clone().serve(rmcp::transport::stdio()).await?;
     let waited = running.waiting().await;

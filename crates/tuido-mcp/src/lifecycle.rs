@@ -14,6 +14,11 @@ pub fn heartbeat_override(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+/// The brainstorming batch this process was started for, if any.
+pub fn idea_batch_from(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    env("TUIDO_IDEA_BATCH").filter(|v| !v.trim().is_empty())
+}
+
 /// The `RegisterAgent` request for this process, reading the environment
 /// through `env` so tests don't touch the process environment.
 pub fn registration_from(server: &TuidoMcp, env: impl Fn(&str) -> Option<String>) -> Request {
@@ -24,7 +29,7 @@ pub fn registration_from(server: &TuidoMcp, env: impl Fn(&str) -> Option<String>
         pid: std::process::id(),
         host_pid: std::os::unix::process::parent_id(),
         hc_terminal: nonblank("HC_TERMINAL_ID"),
-        idea_batch: nonblank("TUIDO_IDEA_BATCH"),
+        idea_batch: idea_batch_from(&env),
     }
 }
 

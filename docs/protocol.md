@@ -69,7 +69,18 @@ the resource requests (resources are global) carries a `ListKey` (`{"project":"�
 | `SendIdeas` | `key, cwd, hc_terminal?` | `Ideas { active, history, hc }`. User only (`invalid` with `agent`). Snapshots the notes draft into a batch, writes it to `<home>/ideas/<batch id>.md` (directory `0700`, file `0600`) and starts a helper agent with `hc run` (name `tuido-ideas-<last 6 of the batch id>`, label `tuido.batch=<id>`, env `TUIDO_IDEA_BATCH=<id>`, `--no-parent --outlive-parent`, working directory `cwd`; command from `[ideas] helper_command`). `invalid` without hc (`sending ideas needs hc`) and for a blank draft (`nothing to send`); `conflict` while the list has an active batch. If hc fails or times out, the batch is abandoned with the reason `spawn failed`, the file is removed, and the error is `internal` (hc may have created the terminal before timing out, so one may be left running). `hc_terminal` (the sender's `$HC_TERMINAL_ID`) is accepted but unused: `hc run` has no space or tab option |
 | `CancelIdeas` | `key` | `Ideas { … }` after abandoning the active batch with the reason `cancelled`; the draft is unlocked and unchanged, the helper keeps running. User only (`invalid` with `agent`); `not_found` without an active batch |
 | `GetIdeas` | `key, history?` | `Ideas { active: IdeaBatch\|null, history: [IdeaBatch], hc }`: the brainstorming batch, the finished ones (archived or abandoned) newest first (default 10, max 100), and whether the service has hc (so `SendIdeas` can work) |
-| `FinishIdeas` | `summary` | `IdeasFinished { tasks }`. Helper only: the batch comes from the envelope's `agent`. (Not implemented yet; answers `invalid`.) |
+| `FinishIdeas` | `summary` | `IdeasFinished { tasks }`. Helper only: the batch comes from the envelope's `agent` (`invalid` for anyone else, or when that agent's batch is no longer brainstorming). Archives the batch with `summary`, clears the notes draft, deletes the batch file, and publishes `IdeasChanged` and `NotesChanged`. `tasks` is the number of distinct todos the batch added or updated; if above 0, the list-level nudge `tuido: <tasks> new tasks from your ideas — see list_todos` goes to one idle non-helper agent on the list (longest idle first, falling through when one answers not idle; typed with the `nudged` sentinel), else waits for the first to go idle or make a request. The summary is stored, never logged |
+
+Helpers (an agent bound to a brainstorming batch) are planners: their
+`UpdateTodo` with status `in_progress` or `done`, and their `AcquireResource`,
+answer `invalid` (`brainstorming agents plan; they don't start or finish
+todos` / `…don't acquire resources`). Their `AddTodo` is recorded in the batch
+as `added`, and their `UpdateTodo`, `MoveTodo` and `AddLink` as `updated`. Only
+the first live agent registering with a batch id is bound to it; a later
+agent with the same `idea_batch` (the helper's own sub-agent) is not, and is
+only excluded from list-level nudges. The batch file is also deleted when a
+batch is cancelled, or abandoned because its helper is gone. `Ideas.hc` is
+true only when the service has hc and the ideas directory.
 
 Requests carrying `agent`:
 

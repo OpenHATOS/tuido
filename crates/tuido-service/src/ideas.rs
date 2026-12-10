@@ -112,13 +112,14 @@ fn require_brainstorming(conn: &Connection, batch_id: &str) -> Result<()> {
 }
 
 /// Abandon the brainstorming batch whose helper agent is `agent_id`, if any
-/// (inside the caller's transaction). Returns the list it was on.
+/// (inside the caller's transaction). Returns the list it was on and the
+/// batch id.
 pub(crate) fn abandon_for_agent(
     conn: &Connection,
     agent_id: &str,
     reason: &str,
     now: DateTime<Utc>,
-) -> Result<Option<ListKey>> {
+) -> Result<Option<(ListKey, String)>> {
     let found: Option<(String, String, Option<String>)> = conn
         .query_row(
             "SELECT b.id, l.project, l.branch FROM idea_batches b JOIN lists l ON l.id = b.list_id \
@@ -134,7 +135,18 @@ pub(crate) fn abandon_for_agent(
         "UPDATE idea_batches SET status = 'abandoned', summary = ?, finished_at = ? WHERE id = ?",
         params![reason, now, id],
     )?;
-    Ok(Some(ListKey { project, branch }))
+    Ok(Some((ListKey { project, branch }, id)))
+}
+
+/// Delete the batch's `<id>.md` file. A missing file is fine; any other
+/// failure is logged with the batch id only.
+pub(crate) fn remove_batch_file(setup: Option<&IdeasSetup>, batch_id: &str) {
+    let Some(setup) = setup else { return };
+    match std::fs::remove_file(setup.dir.join(format!("{batch_id}.md"))) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => tracing::warn!(batch = %batch_id, "could not remove the ideas file"),
+    }
 }
 
 impl Store {
@@ -187,7 +199,7 @@ impl Store {
             params![terminal, r#where, batch_id],
         )?;
         if n == 0 {
-            return Err(ServiceError::NotFound(format!("idea batch {batch_id}")));
+            return Err(ServiceError::NotFound("batch".into()));
         }
         Ok(())
     }
@@ -196,12 +208,29 @@ impl Store {
     /// `idea_batch` column is set by `RegisterAgent` itself.)
     pub fn bind_helper_agent(&mut self, batch_id: &str, agent_id: &str) -> Result<()> {
         require_brainstorming(&self.conn, batch_id)?;
+        // The helper's own sub-agents inherit TUIDO_IDEA_BATCH and register
+        // too: only the first live agent is the helper, and re-binding the
+        // same agent is fine.
+        let bound: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT a.id FROM idea_batches b JOIN agents a ON a.id = b.helper_agent_id \
+                 WHERE b.id = ? AND a.gone_at IS NULL",
+                [batch_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if bound.is_some_and(|b| b != agent_id) {
+            return Err(ServiceError::Invalid(
+                "batch already has a helper agent".into(),
+            ));
+        }
         let n = self.conn.execute(
             "UPDATE idea_batches SET helper_agent_id = ? WHERE id = ?",
             params![agent_id, batch_id],
         )?;
         if n == 0 {
-            return Err(ServiceError::NotFound(format!("idea batch {batch_id}")));
+            return Err(ServiceError::NotFound("batch".into()));
         }
         Ok(())
     }
@@ -592,6 +621,37 @@ mod tests {
         assert_eq!(s.batch_for_agent("agent-1").unwrap(), Some(b.id.clone()));
         s.abandon_batch(&b.id, "x", t1()).unwrap();
         assert_eq!(s.batch_for_agent("agent-1").unwrap(), None);
+    }
+
+    #[test]
+    fn bind_refuses_takeover_by_a_second_live_agent() {
+        use crate::agents::AgentReg;
+        let (_t, mut s) = store();
+        with_draft(&mut s, "main", "a");
+        let b = s.begin_batch(&key("main"), "user", t0()).unwrap();
+        let k = key("main");
+        for id in ["h1", "sub"] {
+            let reg = AgentReg {
+                id,
+                key: &k,
+                pid: 1,
+                host_pid: 1,
+                host_start: None,
+                hc_terminal: None,
+                idea_batch: Some(&b.id),
+            };
+            s.register_agent(reg, "claude", t0()).unwrap();
+        }
+        s.bind_helper_agent(&b.id, "h1").unwrap();
+        // The helper's own sub-agent inherits TUIDO_IDEA_BATCH: refused.
+        assert!(matches!(
+            s.bind_helper_agent(&b.id, "sub"),
+            Err(ServiceError::Invalid(_))
+        ));
+        assert_eq!(s.batch_for_agent("h1").unwrap(), Some(b.id.clone()));
+        assert_eq!(s.batch_for_agent("sub").unwrap(), None);
+        // The bound agent registering again is fine.
+        s.bind_helper_agent(&b.id, "h1").unwrap();
     }
 
     #[test]

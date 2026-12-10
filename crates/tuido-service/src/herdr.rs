@@ -375,6 +375,8 @@ struct FakeState {
     hang: bool,
     timeout_sends: bool,
     fail_run: bool,
+    hang_gets: bool,
+    hang_runs: bool,
     sends: Vec<(String, String)>,
     runs: Vec<RunSpec>,
     subscribers: Vec<mpsc::Sender<String>>,
@@ -430,6 +432,17 @@ impl FakeHerdr {
         self.st().fail_run = fail;
     }
 
+    /// While set, `get` waits (polling) until it is cleared again.
+    pub fn hang_gets(&self, hang: bool) {
+        self.st().hang_gets = hang;
+    }
+
+    /// While set, `run` records the call and then waits (polling) until it is
+    /// cleared again; it then succeeds.
+    pub fn hang_runs(&self, hang: bool) {
+        self.st().hang_runs = hang;
+    }
+
     /// Every `send_if_idle` call so far: (terminal, text).
     pub fn sends(&self) -> Vec<(String, String)> {
         self.st().sends.clone()
@@ -449,15 +462,18 @@ impl FakeHerdr {
 
 impl Herdr for FakeHerdr {
     fn get(&self, t: &str) -> BoxFut<'_, Result<Option<TerminalInfo>, HcError>> {
-        let r = {
+        let t = t.to_owned();
+        Box::pin(async move {
+            while self.st().hang_gets {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
             let s = self.st();
             if s.fail_get {
                 Err(HcError::Exit(Some(1)))
             } else {
-                Ok(s.terminals.get(t).cloned())
+                Ok(s.terminals.get(&t).cloned())
             }
-        };
-        Box::pin(async move { r })
+        })
     }
 
     /// Like [`HcCli`]: `Sent` only when the terminal's status is `idle` or
@@ -500,7 +516,13 @@ impl Herdr for FakeHerdr {
             ..Default::default()
         };
         s.terminals.insert(addr.clone(), info);
-        Box::pin(async move { Ok(addr) })
+        drop(s);
+        Box::pin(async move {
+            while self.st().hang_runs {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            Ok(addr)
+        })
     }
 
     fn events(&self) -> BoxFut<'_, Result<mpsc::Receiver<String>, HcError>> {

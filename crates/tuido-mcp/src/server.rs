@@ -43,6 +43,12 @@ change a todo you've claimed. Lines starting 'tuido:' at the end of a reply are 
 Before using shared hardware or another exclusive resource, acquire_resource it; if queued, do \
 other work until a 'tuido:' notice says it's yours. Release it as soon as you're done.";
 
+/// Added to the instructions of a brainstorming helper (`TUIDO_IDEA_BATCH`).
+const HELPER_PREAMBLE: &str = "You were started to brainstorm the user's ideas (read them with \
+get_notes) into tasks on this branch, interactively with the user in this terminal. Add and \
+update todos; don't start or finish any, and don't change todos another agent has claimed. Call \
+finish_ideas with a one-line summary when the user is satisfied. ";
+
 /// Status values accepted by the tools.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -209,6 +215,12 @@ pub struct AcquireResourceArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct FinishIdeasArgs {
+    /// One line on what you planned.
+    pub summary: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReleaseResourceArgs {
     /// Name of the resource.
     pub name: String,
@@ -227,6 +239,9 @@ pub struct TuidoMcp {
     /// lifecycle requests reuse it so the stored actor doesn't flip.
     actor_seen: Arc<Mutex<Option<String>>>,
     tool_router: ToolRouter<Self>,
+    /// Started to brainstorm ideas (`TUIDO_IDEA_BATCH`): gets `finish_ideas`
+    /// and the helper preamble.
+    helper: bool,
     /// `tuido.mcp.tool_calls{tool, outcome}`; a no-op unless `[otel]` is on.
     tool_calls: Counter<u64>,
 }
@@ -240,12 +255,27 @@ impl TuidoMcp {
             proc_id,
             registered: Arc::new(AtomicBool::new(false)),
             actor_seen: Arc::new(Mutex::new(None)),
-            tool_router: Self::tool_router(),
+            // `finish_ideas` is routed only for a helper (see `as_helper`), so
+            // listing, calling and telemetry all follow the router.
+            tool_router: {
+                let mut r = Self::tool_router();
+                r.remove_route("finish_ideas");
+                r
+            },
+            helper: false,
             tool_calls: opentelemetry::global::meter("tuido-mcp")
                 .u64_counter("tuido.mcp.tool_calls")
                 .with_description("MCP tool calls, by tool and outcome")
                 .build(),
         }
+    }
+
+    /// Make this a brainstorming helper: list and allow `finish_ideas` and
+    /// add the helper preamble to the instructions.
+    pub fn as_helper(mut self) -> TuidoMcp {
+        self.tool_router = Self::tool_router();
+        self.helper = true;
+        self
     }
 
     pub fn proc_id(&self) -> &str {
@@ -754,7 +784,7 @@ impl TuidoMcp {
     }
 
     #[tool(
-        description = "The user's notes for this branch: ideas and reminders left for agents. Read them when you start; turn an idea into a todo when you act on it. Agents can't edit notes."
+        description = "The user's draft ideas for this branch. A brainstorming agent turns them into tasks; don't act on them directly unless the user asks."
     )]
     async fn get_notes(
         &self,
@@ -883,6 +913,24 @@ impl TuidoMcp {
     }
 
     #[tool(
+        description = "Brainstorming agents only: you're done planning. Archives the user's ideas and tells one idle agent about the new tasks. Pass a one-line summary."
+    )]
+    async fn finish_ideas(
+        &self,
+        Parameters(a): Parameters<FinishIdeasArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let actor = self.actor(None, &ctx);
+        let r = self
+            .call(&actor, Request::FinishIdeas { summary: a.summary })
+            .await;
+        Ok(finish(r, |resp| match resp {
+            Response::IdeasFinished { tasks } => json(serde_json::json!({ "tasks": tasks })),
+            other => error(format!("unexpected reply: {other:?}")),
+        }))
+    }
+
+    #[tool(
         description = "Release a shared resource you hold (the next in line gets it), or leave its queue."
     )]
     async fn release_resource(
@@ -904,11 +952,16 @@ impl TuidoMcp {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for TuidoMcp {
     fn get_info(&self) -> ServerConfig {
+        let text = if self.helper {
+            format!("{HELPER_PREAMBLE}{INSTRUCTIONS}")
+        } else {
+            INSTRUCTIONS.to_string()
+        };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(text)
     }
 
     /// Runs the tool inside a `tool_call` span (so `ServiceClient` propagates

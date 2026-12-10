@@ -1166,6 +1166,13 @@ mod ideas {
         assert!(active.is_none());
         assert_eq!(history[0].status, BatchStatus::Abandoned);
         assert_eq!(history[0].summary.as_deref(), Some("helper gone"));
+        assert!(
+            !s.paths
+                .home
+                .join("ideas")
+                .join(format!("{}.md", b.id))
+                .exists()
+        );
         set_notes(&mut c, &k, "edited").await.unwrap();
         // The abandoned batch kept the original draft text.
         assert_eq!(history[0].body, "my draft");
@@ -1198,6 +1205,13 @@ mod ideas {
         let (_, history, _) = ideas_of(&mut c, &k).await;
         assert_eq!(history[0].id, b.id);
         assert_eq!(history[0].summary.as_deref(), Some("helper gone"));
+        assert!(
+            !s.paths
+                .home
+                .join("ideas")
+                .join(format!("{}.md", b.id))
+                .exists()
+        );
         set_notes(&mut c, &k, "free").await.unwrap();
     }
 
@@ -1219,6 +1233,8 @@ mod ideas {
         };
         assert!(active.is_none());
         assert_eq!(history[0].summary.as_deref(), Some("cancelled"));
+        let ideas_dir = s.paths.home.join("ideas");
+        assert_eq!(std::fs::read_dir(&ideas_dir).unwrap().count(), 0);
         set_notes(&mut c, &k, "draft 2").await.unwrap();
         // Nothing active: cancelling again is not found.
         let e = c
@@ -1226,6 +1242,67 @@ mod ideas {
             .await
             .unwrap_err();
         assert_eq!(code(e), ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn finish_archives_clears_and_removes_the_file() {
+        let s = svc(true).await;
+        let k = key("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "draft").await.unwrap();
+        let Response::Ideas { active, .. } = c.call("user", send(&k)).await.unwrap() else {
+            panic!("expected Ideas")
+        };
+        let b = active.unwrap();
+        c.call_as(
+            "claude",
+            Some("h1"),
+            register_helper(&k, "h1", &b.id, Some("t1")),
+        )
+        .await
+        .unwrap();
+        let added = c
+            .call_as(
+                "claude",
+                Some("h1"),
+                Request::AddTodo {
+                    key: k.clone(),
+                    parent_id: None,
+                    title: "Planned".into(),
+                    note: None,
+                    url: None,
+                    description: None,
+                    blocks: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(matches!(added.0, Response::Todo { .. }));
+        let r = c
+            .call_as(
+                "claude",
+                Some("h1"),
+                Request::FinishIdeas {
+                    summary: "one task".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.0, Response::IdeasFinished { tasks: 1 });
+        let (active, history, _) = ideas_of(&mut c, &k).await;
+        assert!(active.is_none());
+        assert_eq!(history[0].status, BatchStatus::Archived);
+        assert_eq!(history[0].summary.as_deref(), Some("one task"));
+        assert_eq!(history[0].todos.len(), 1);
+        assert!(
+            !s.paths
+                .home
+                .join("ideas")
+                .join(format!("{}.md", b.id))
+                .exists()
+        );
+        // The draft was cleared and is editable again.
+        set_notes(&mut c, &k, "next").await.unwrap();
     }
 
     #[tokio::test]

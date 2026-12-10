@@ -53,7 +53,7 @@ pub struct Released {
     pub grants: Vec<Grant>,
     /// Lists whose brainstorming batch was abandoned because its helper
     /// agent went away.
-    pub abandoned: Vec<ListKey>,
+    pub abandoned: Vec<(ListKey, String)>,
 }
 
 /// What the liveness GC needs about a live agent.
@@ -359,9 +359,9 @@ impl Store {
             out.claims.push((key, todo_id, title));
         }
         release_resources(&tx, id, &label, reason, now, &mut out)?;
-        if let Some(key) = crate::ideas::abandon_for_agent(&tx, id, "helper gone", now)? {
+        if let Some((key, batch)) = crate::ideas::abandon_for_agent(&tx, id, "helper gone", now)? {
             tracing::info!(agent = %id, "idea batch abandoned: helper gone");
-            out.abandoned.push(key);
+            out.abandoned.push((key, batch));
         }
         if let Some(text) = release_notice(reason, &out) {
             tx.execute(

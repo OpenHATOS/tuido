@@ -128,6 +128,7 @@ fn abandon_batch_of_gone_helper(state: &Arc<State>, batch: &str, terminal: &str)
     });
     if let Some(b) = abandoned {
         tracing::info!(batch = %batch, terminal = %terminal, "idea batch abandoned: helper terminal ended");
+        crate::ideas::remove_batch_file(state.ideas.as_ref(), batch);
         publish(
             state,
             vec![
@@ -168,6 +169,9 @@ pub(crate) fn on_terminal(
                         holds = rel.holds.len(),
                         "agent gone: terminal ended"
                     );
+                }
+                for (_, batch) in &rel.abandoned {
+                    crate::ideas::remove_batch_file(state.ideas.as_ref(), batch);
                 }
                 Ok(released_events(s, rel))
             });
@@ -673,6 +677,66 @@ mod tests {
             [("t2".to_string(), "tuido: for one".to_string())]
         );
         assert_eq!(pending(&state, "a1"), 0);
+    }
+
+    #[tokio::test]
+    async fn list_nudge_falls_through_when_the_first_is_not_idle() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "working");
+        agent(&state, &fake, "a2", "t2", "working");
+        // The store thinks both are idle (a2 longest), but a2's terminal is
+        // busy again by the time the send is tried.
+        assert!(on_terminal(
+            &state,
+            "a2",
+            Ok(Some(info("t2", "live", Some("idle")))),
+            t0()
+        ));
+        assert!(on_terminal(
+            &state,
+            "a1",
+            Ok(Some(info("t1", "live", Some("idle")))),
+            t0() + chrono::Duration::seconds(5)
+        ));
+        fake.set("t1", Some(info("t1", "live", Some("idle"))));
+        fake.set("t2", Some(info("t2", "live", Some("working"))));
+        enqueue_nudge(&state, NudgeTarget::List(&key()), "tuido: next one").unwrap();
+        eventually("two sends", || fake.sends().len() == 2).await;
+        assert_eq!(
+            fake.sends(),
+            [
+                ("t2".to_string(), "tuido: next one".to_string()),
+                ("t1".to_string(), "tuido: next one".to_string())
+            ]
+        );
+        eventually("delivery", || pending(&state, "a2") == 0).await;
+    }
+
+    #[test]
+    fn list_nudges_skip_helpers_in_the_footer() {
+        let (_t, _fake, state) = setup();
+        let mut s = state.store.lock().unwrap();
+        let k = key();
+        for (id, batch) in [("a1", None), ("h1", Some("b1"))] {
+            s.register_agent(
+                AgentReg {
+                    id,
+                    key: &k,
+                    pid: 1,
+                    host_pid: 1,
+                    host_start: None,
+                    hc_terminal: None,
+                    idea_batch: batch,
+                },
+                "claude",
+                t0(),
+            )
+            .unwrap();
+        }
+        s.add_nudge(NudgeTarget::List(&k), "tuido: for the list", t0())
+            .unwrap();
+        assert_eq!(s.pending_nudges_for("a1").unwrap().len(), 1);
+        assert!(s.pending_nudges_for("h1").unwrap().is_empty());
     }
 
     #[tokio::test]
