@@ -35,6 +35,19 @@ pub struct Grant {
     pub holder: String,
 }
 
+/// What `release` removed, and who was granted the freed room.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseOutcome {
+    /// True when a hold was given back; false when a queue entry was dropped.
+    pub was_held: bool,
+    pub grants: Vec<Grant>,
+}
+
+/// The nudge an agent gets when it is granted `name`.
+pub(crate) fn grant_text(name: &str) -> String {
+    format!("tuido: resource \"{name}\" is yours now")
+}
+
 fn valid_name(name: &str) -> bool {
     (1..=NAME_MAX).contains(&name.len())
         && name
@@ -74,7 +87,8 @@ fn label_of(conn: &Connection, holder: &str) -> Result<String> {
         .unwrap_or_else(|| holder.to_string()))
 }
 
-/// `table` is `resource_holds` or `resource_queue`, in grant order.
+/// The holders (`queue` false, by `acquired_at`) or the waiters (`queue`
+/// true, in grant order) of `name`.
 fn entries(conn: &Connection, name: &str, queue: bool) -> Result<Vec<ResourceHolder>> {
     let sql = if queue {
         "SELECT holder, purpose, enqueued_at FROM resource_queue WHERE name = ? ORDER BY seq"
@@ -170,8 +184,8 @@ pub(crate) fn grant_free_in(
 impl Store {
     /// Create or update a resource. `slots`/`description` of `None` keep the
     /// existing value (defaults: 1 slot, no description); an empty description
-    /// clears it. Shrinking never evicts holders. Growing frees slots, so the
-    /// caller follows up with `grant_free`.
+    /// clears it. Shrinking never evicts holders. Growing frees slots, which
+    /// go to the queue head in the same transaction; returns those grants.
     pub fn define_resource(
         &mut self,
         name: &str,
@@ -179,7 +193,7 @@ impl Store {
         description: Option<&str>,
         actor: &str,
         now: DateTime<Utc>,
-    ) -> Result<Resource> {
+    ) -> Result<(Resource, Vec<Grant>)> {
         if !valid_name(name) {
             return Err(ServiceError::Invalid(
                 "resource name must match [a-z0-9._-]{1,64}".into(),
@@ -230,9 +244,10 @@ impl Store {
             format!("defined \"{name}\" with {new_slots} slot(s)"),
             now,
         )?;
+        let grants = grant_free_in(&tx, name, now)?;
         let r = load(&tx, name)?;
         tx.commit()?;
-        Ok(r)
+        Ok((r, grants))
     }
 
     /// Remove a resource and its queue. Refused while anyone holds it.
@@ -355,18 +370,31 @@ impl Store {
         Ok(Acquired::Queued { position, held_by })
     }
 
-    /// Give back a hold, or leave the queue, then hand any free slot to the
-    /// queue head. Returns who was granted.
-    pub fn release(&mut self, name: &str, holder: &str, now: DateTime<Utc>) -> Result<Vec<Grant>> {
+    /// Give back `holder`'s hold, or take it out of the queue, then hand any
+    /// free slot to the queue head. `by` is who asked (`holder` itself, or
+    /// the user forcing it); the activity entry is credited to `by`.
+    pub fn release(
+        &mut self,
+        name: &str,
+        holder: &str,
+        by: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ReleaseOutcome> {
         let tx = self.conn.transaction()?;
         slots_of(&tx, name)?;
         let label = label_of(&tx, holder)?;
+        let forced = by != holder;
+        let by_label = label_of(&tx, by)?;
         let held = tx.execute(
             "DELETE FROM resource_holds WHERE name = ? AND holder = ?",
             params![name, holder],
-        )?;
-        let summary = if held > 0 {
-            format!("{label} released \"{name}\"")
+        )? > 0;
+        let summary = if held {
+            if forced {
+                format!("{by_label} released {label}'s hold on \"{name}\"")
+            } else {
+                format!("{label} released \"{name}\"")
+            }
         } else {
             let queued = tx.execute(
                 "DELETE FROM resource_queue WHERE name = ? AND holder = ?",
@@ -377,20 +405,19 @@ impl Store {
                     "{label} neither holds nor waits for resource {name}"
                 )));
             }
-            format!("{label} left the queue for \"{name}\"")
+            if forced {
+                format!("{by_label} removed {label} from the queue for \"{name}\"")
+            } else {
+                format!("{label} left the queue for \"{name}\"")
+            }
         };
-        log_resource(&tx, name, holder, "released", summary, now)?;
+        log_resource(&tx, name, by, "released", summary, now)?;
         let grants = grant_free_in(&tx, name, now)?;
         tx.commit()?;
-        Ok(grants)
-    }
-
-    /// While a slot is free and someone waits, move the queue head to holds.
-    pub fn grant_free(&mut self, name: &str, now: DateTime<Utc>) -> Result<Vec<Grant>> {
-        let tx = self.conn.transaction()?;
-        let grants = grant_free_in(&tx, name, now)?;
-        tx.commit()?;
-        Ok(grants)
+        Ok(ReleaseOutcome {
+            was_held: held,
+            grants,
+        })
     }
 
     /// Every resource with its holders and queue, by name.
@@ -486,12 +513,12 @@ mod tests {
             s.define_resource("pi", None, Some(&long), "u", t0()),
             Err(ServiceError::Invalid(_))
         ));
-        let r = s
+        let (r, _) = s
             .define_resource("pi-4.a_b", None, Some("a board"), "u", t0())
             .unwrap();
         assert_eq!((r.slots, r.description.as_deref()), (1, Some("a board")));
         // Update keeps what is not given.
-        let r = s
+        let (r, _) = s
             .define_resource("pi-4.a_b", Some(3), None, "u", t0())
             .unwrap();
         assert_eq!((r.slots, r.description.as_deref()), (3, Some("a board")));
@@ -571,7 +598,10 @@ mod tests {
             .unwrap();
         s.acquire("pi", "c", None, t0() + Duration::seconds(2))
             .unwrap();
-        let g = s.release("pi", "a", t0() + Duration::seconds(3)).unwrap();
+        let g = s
+            .release("pi", "a", "a", t0() + Duration::seconds(3))
+            .unwrap()
+            .grants;
         assert_eq!(
             g,
             [Grant {
@@ -583,9 +613,12 @@ mod tests {
         assert_eq!(queue(&s, "pi"), ["c"]);
         let r = &s.list_resources().unwrap()[0];
         assert_eq!(r.holders[0].purpose.as_deref(), Some("later"));
-        let g = s.release("pi", "b", t0() + Duration::seconds(4)).unwrap();
+        let g = s
+            .release("pi", "b", "b", t0() + Duration::seconds(4))
+            .unwrap()
+            .grants;
         assert_eq!(g[0].holder, "c");
-        assert!(s.release("pi", "c", t0()).unwrap().is_empty());
+        assert!(s.release("pi", "c", "c", t0()).unwrap().grants.is_empty());
     }
 
     #[test]
@@ -594,15 +627,15 @@ mod tests {
         defined(&mut s, "pi", 1);
         s.acquire("pi", "a", None, t0()).unwrap();
         s.acquire("pi", "b", None, t0()).unwrap();
-        assert!(s.release("pi", "b", t0()).unwrap().is_empty());
+        assert!(s.release("pi", "b", "b", t0()).unwrap().grants.is_empty());
         assert!(queue(&s, "pi").is_empty());
         assert_eq!(holders(&s, "pi"), ["a"]);
         assert!(matches!(
-            s.release("pi", "b", t0()),
+            s.release("pi", "b", "b", t0()),
             Err(ServiceError::NotFound(_))
         ));
         assert!(matches!(
-            s.release("nope", "b", t0()),
+            s.release("nope", "b", "b", t0()),
             Err(ServiceError::NotFound(_))
         ));
     }
@@ -632,24 +665,67 @@ mod tests {
             s.acquire("pi", h, None, t0()).unwrap();
         }
         s.acquire("pi", "d", None, t0()).unwrap();
-        let r = s.define_resource("pi", Some(1), None, "u", t0()).unwrap();
+        let (r, g) = s.define_resource("pi", Some(1), None, "u", t0()).unwrap();
+        assert!(g.is_empty());
         assert_eq!((r.slots, r.holders.len(), r.queue.len()), (1, 3, 1));
         // Two releases leave 1 hold = slots, so d still waits; the third frees it.
-        assert!(s.release("pi", "a", t0()).unwrap().is_empty());
-        assert!(s.release("pi", "b", t0()).unwrap().is_empty());
-        let g = s.release("pi", "c", t0()).unwrap();
+        assert!(s.release("pi", "a", "a", t0()).unwrap().grants.is_empty());
+        assert!(s.release("pi", "b", "b", t0()).unwrap().grants.is_empty());
+        let g = s.release("pi", "c", "c", t0()).unwrap().grants;
         assert_eq!(g[0].holder, "d");
     }
 
     #[test]
-    fn grow_slots_then_grant_free() {
+    fn growing_slots_grants_in_the_same_define() {
         let (_t, mut s) = store();
         defined(&mut s, "pi", 1);
         s.acquire("pi", "a", None, t0()).unwrap();
         s.acquire("pi", "b", None, t0()).unwrap();
-        s.define_resource("pi", Some(2), None, "u", t0()).unwrap();
-        let g = s.grant_free("pi", t0()).unwrap();
+        let (r, g) = s.define_resource("pi", Some(2), None, "u", t0()).unwrap();
         assert_eq!(g[0].holder, "b");
+        assert_eq!(r.holders.len(), 2, "the returned resource shows the grant");
+    }
+
+    #[test]
+    fn growing_1_to_3_with_3_queued_grants_2_fifo() {
+        let (_t, mut s) = store();
+        defined(&mut s, "pi", 1);
+        s.acquire("pi", "a", None, t0()).unwrap();
+        for (i, h) in ["b", "c", "d"].into_iter().enumerate() {
+            s.acquire("pi", h, None, t0() + Duration::seconds(i as i64 + 1))
+                .unwrap();
+        }
+        let (r, g) = s
+            .define_resource("pi", Some(3), None, "u", t0() + Duration::seconds(5))
+            .unwrap();
+        let granted: Vec<&str> = g.iter().map(|g| g.holder.as_str()).collect();
+        assert_eq!(granted, ["b", "c"]);
+        let held: Vec<&str> = r.holders.iter().map(|h| h.holder.as_str()).collect();
+        assert_eq!(held, ["a", "b", "c"]);
+        assert_eq!(queue(&s, "pi"), ["d"]);
+    }
+
+    #[test]
+    fn forced_release_is_credited_to_the_user() {
+        let (_t, mut s) = store();
+        defined(&mut s, "pi", 1);
+        s.acquire("pi", "a", None, t0()).unwrap();
+        s.acquire("pi", "b", None, t0()).unwrap();
+        let out = s.release("pi", "b", USER, t0()).unwrap();
+        assert!(!out.was_held && out.grants.is_empty());
+        let out = s.release("pi", "a", USER, t0()).unwrap();
+        assert!(out.was_held && out.grants.is_empty());
+        let acts = s.resource_activity(2).unwrap();
+        assert!(acts.iter().all(|a| a.actor == USER), "{acts:?}");
+        let summaries: Vec<&str> = acts.iter().map(|a| a.summary.as_str()).collect();
+        assert!(
+            summaries.contains(&"you released a's hold on \"pi\""),
+            "{summaries:?}"
+        );
+        assert!(
+            summaries.contains(&"you removed b from the queue for \"pi\""),
+            "{summaries:?}"
+        );
     }
 
     #[test]
@@ -662,8 +738,8 @@ mod tests {
             s.delete_resource("pi", "u", t0()),
             Err(ServiceError::Invalid(_))
         ));
-        s.release("pi", "a", t0()).unwrap();
-        s.release("pi", "b", t0()).unwrap();
+        s.release("pi", "a", "a", t0()).unwrap();
+        s.release("pi", "b", "b", t0()).unwrap();
         s.delete_resource("pi", "u", t0()).unwrap();
         assert!(s.list_resources().unwrap().is_empty());
         assert!(matches!(
@@ -694,7 +770,8 @@ mod tests {
         .unwrap();
         s.acquire("pi", "user", None, t0() + Duration::seconds(2))
             .unwrap();
-        s.release("pi", "a", t0() + Duration::seconds(3)).unwrap();
+        s.release("pi", "a", "a", t0() + Duration::seconds(3))
+            .unwrap();
         let acts = s.resource_activity(10).unwrap();
         let actions: Vec<&str> = acts.iter().map(|a| a.action.as_str()).collect();
         assert_eq!(

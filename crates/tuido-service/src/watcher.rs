@@ -231,7 +231,8 @@ pub(crate) fn record(
 /// idle `hc_state` is checked, the nudges are marked delivered and the
 /// `nudged` sentinel is set, all before sending; if hc refuses, fails, or
 /// the task is aborted mid-send, the nudges and the previous state are put
-/// back. Returns how many nudges went out.
+/// back. A send that timed out may have typed the text, so it keeps the
+/// sentinel and only puts the nudges back. Returns how many nudges went out.
 pub async fn try_nudge(state: &State, herdr: &dyn Herdr, agent_id: &str) -> usize {
     try_nudge_at(state, herdr, agent_id, Utc::now()).await
 }
@@ -262,19 +263,27 @@ pub(crate) async fn try_nudge_at(
         prev: Some((prev_state, prev_idle_since)),
     };
     // Not idle, or hc failed: the guard puts them back for the next idle
-    // transition or the footer. A send that timed out may already have
-    // typed the text, so the footer can repeat it; better than losing it.
+    // transition or the footer.
     let line = join_nudges(&texts);
-    if let Ok(SendOutcome::Sent) = herdr.send_if_idle(&terminal, &line).await {
-        guard.ids.clear();
-        guard.prev = None;
-        // The typed line starts a turn; hc will say so later. Until then
-        // the sentinel keeps everyone else from typing (see `record`).
-        publish(state, vec![Event::AgentsChanged { key }]);
-        tracing::info!(agent = %agent_id, terminal = %terminal, sent = texts.len(), "nudged");
-        return texts.len();
+    match herdr.send_if_idle(&terminal, &line).await {
+        Ok(SendOutcome::Sent) => {
+            guard.ids.clear();
+            guard.prev = None;
+            // The typed line starts a turn; hc will say so later. Until then
+            // the sentinel keeps everyone else from typing (see `record`).
+            publish(state, vec![Event::AgentsChanged { key }]);
+            tracing::info!(agent = %agent_id, terminal = %terminal, sent = texts.len(), "nudged");
+            texts.len()
+        }
+        Err(HcError::Timeout) => {
+            // The text may already be typed: keep the sentinel so nothing
+            // types mid-turn (the grace and the GC re-check end it), but
+            // put the nudges back for the footer, which may repeat them.
+            guard.prev = None;
+            0
+        }
+        _ => 0,
     }
-    0
 }
 
 /// Puts nudges back to pending, and the agent's state from before the
@@ -367,7 +376,7 @@ pub(crate) fn notify_grants(state: &Arc<State>, grants: Vec<Grant>) {
         if g.holder == USER {
             continue;
         }
-        let text = format!("tuido: resource \"{}\" is yours now", g.name);
+        let text = crate::resources::grant_text(&g.name);
         match enqueue_nudge(state, NudgeTarget::Agent(&g.holder), &text) {
             Ok(_) => tracing::info!(agent = %g.holder, resource = %g.name, "resource granted"),
             Err(e) => tracing::warn!(
@@ -845,6 +854,29 @@ mod tests {
         assert_eq!(hc_state(&state, "a1").as_deref(), Some("idle"));
         assert_eq!(idle_since(&state, "a1"), Some(t0() - secs(5)));
         assert_eq!(pending(&state, "a1"), 1);
+    }
+
+    #[tokio::test]
+    async fn timed_out_send_keeps_the_sentinel_but_undelivers() {
+        let (_t, fake, state) = setup();
+        agent(&state, &fake, "a1", "t1", "idle");
+        state
+            .store
+            .lock()
+            .unwrap()
+            .add_nudge(NudgeTarget::Agent("a1"), "tuido: x", t0())
+            .unwrap();
+        fake.timeout_sends(true);
+        assert_eq!(try_nudge_at(&state, &*fake, "a1", t0()).await, 0);
+        assert_eq!(fake.sends().len(), 1);
+        // The text may have been typed: never type again mid-turn ...
+        assert_eq!(hc_state(&state, "a1").as_deref(), Some("nudged"));
+        assert_eq!(idle_since(&state, "a1"), Some(t0()));
+        // ... but the nudge is pending again, for the footer.
+        assert_eq!(pending(&state, "a1"), 1);
+        fake.timeout_sends(false);
+        assert_eq!(try_nudge_at(&state, &*fake, "a1", t0()).await, 0);
+        assert_eq!(fake.sends().len(), 1, "sentinel blocks a second send");
     }
 
     #[tokio::test]

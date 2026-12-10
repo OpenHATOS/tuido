@@ -77,7 +77,10 @@ agent appears at most once per queue. When a slot frees up the queue head
 gets it at once, and the footer (or its idle terminal) says
 `tuido: resource "pi" is yours now`. Holds end with `release_resource`, when
 the agent goes gone, or when the user force-releases them (`tuido resources
-release <name> --holder …`, `R` in the TUI). Only the user deletes resources.
+release <name> --holder …`, `R` in the TUI); then the footer says
+`tuido: the user released your hold on "pi"; acquire again before using it`
+(or, taken out of a queue, `tuido: the user removed you from the queue for
+"pi"`). Only the user deletes resources.
 The user can also hold a resource (shown as `user` in `held_by` and `queue`); agents queue behind it.
 
 ## Intended use

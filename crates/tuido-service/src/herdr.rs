@@ -373,6 +373,7 @@ struct FakeState {
     fail_get: bool,
     not_idle: bool,
     hang: bool,
+    timeout_sends: bool,
     sends: Vec<(String, String)>,
     runs: Vec<RunSpec>,
     subscribers: Vec<mpsc::Sender<String>>,
@@ -414,6 +415,12 @@ impl FakeHerdr {
     /// While set, `send_if_idle` records the call and then never completes.
     pub fn hang_sends(&self, hang: bool) {
         self.st().hang = hang;
+    }
+
+    /// While set, `send_if_idle` records the call and then fails with
+    /// `HcError::Timeout` (the text may or may not have been typed).
+    pub fn timeout_sends(&self, timeout: bool) {
+        self.st().timeout_sends = timeout;
     }
 
     /// Every `send_if_idle` call so far: (terminal, text).
@@ -461,10 +468,13 @@ impl Herdr for FakeHerdr {
         } else {
             SendOutcome::Sent
         };
-        let hang = s.hang;
+        let (hang, timeout) = (s.hang, s.timeout_sends);
         Box::pin(async move {
             if hang {
                 std::future::pending::<()>().await;
+            }
+            if timeout {
+                return Err(HcError::Timeout);
             }
             Ok(r)
         })

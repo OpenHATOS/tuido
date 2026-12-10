@@ -6,7 +6,7 @@ use tuido_core::model::{Agent, ListKey, Todo, new_id};
 
 use crate::ServiceError;
 use crate::herdr::TerminalInfo;
-use crate::resources::{Grant, grant_free_in, log_resource};
+use crate::resources::{Grant, grant_free_in, grant_text, log_resource};
 use crate::store::{Caller, Store, find_list, get_todo, hydrate, log, log_at, require_list};
 
 type Result<T> = std::result::Result<T, ServiceError>;
@@ -531,8 +531,9 @@ fn pending_nudges(conn: &rusqlite::Connection, agent_id: &str) -> Result<Vec<(St
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Drop `id`'s resource holds and queue entries (into `out`), then give each
-/// affected resource's free slots to its queue head (`out.grants`).
+/// Drop `id`'s resource holds and queue entries (into `out`), and its
+/// undelivered grant nudges for the holds, then give each affected
+/// resource's free slots to its queue head (`out.grants`).
 fn release_resources(
     conn: &rusqlite::Connection,
     id: &str,
@@ -557,6 +558,11 @@ fn release_resources(
         )?;
         let summary = format!("released {label}'s hold on \"{name}\" ({reason})");
         log_resource(conn, name, "tuido", "released", summary, now)?;
+        // A "yours now" it hasn't seen would be stale if it returns.
+        conn.execute(
+            "DELETE FROM nudges WHERE agent_id = ? AND delivered_at IS NULL AND text = ?",
+            params![id, grant_text(name)],
+        )?;
     }
     for name in &out.queues {
         conn.execute(
@@ -1028,6 +1034,33 @@ mod tests {
         assert_eq!(
             nudge_text(&s, "a1"),
             "tuido: released (exited): hold on \"pi\"; acquire again before resuming"
+        );
+    }
+
+    #[test]
+    fn mark_gone_drops_undelivered_grant_nudges_for_released_holds() {
+        let (_t, mut s) = store();
+        let k = key("a");
+        s.register_agent(reg("a1", &k), "claude", t0()).unwrap();
+        s.define_resource("pi", None, None, "u", t0()).unwrap();
+        s.acquire("pi", "a1", None, t0()).unwrap();
+        for text in ["tuido: resource \"pi\" is yours now", "tuido: other"] {
+            s.add_nudge(NudgeTarget::Agent("a1"), text, t0()).unwrap();
+        }
+        s.mark_gone("a1", "exited", t0() + Duration::seconds(1))
+            .unwrap();
+        let texts: Vec<String> = s
+            .pending_nudges_for("a1")
+            .unwrap()
+            .into_iter()
+            .map(|n| n.1)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "tuido: other",
+                "tuido: released (exited): hold on \"pi\"; acquire again before resuming"
+            ]
         );
     }
 

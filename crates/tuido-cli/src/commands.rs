@@ -343,18 +343,22 @@ async fn resources(c: &mut ServiceClient, action: Option<ResourcesCommand>) -> R
     Ok(())
 }
 
-/// The holder (or waiter) of `name` whose id or label is `given`.
+/// The holder (or waiter) of `name` whose id, or else unique label, is `given`.
 pub fn resolve_holder(list: &[Resource], name: &str, given: &str) -> Result<ResourceHolder> {
     let Some(r) = list.iter().find(|r| r.name == name) else {
         bail!("no resource {name}");
     };
     let given = given.trim();
-    r.holders
-        .iter()
-        .chain(&r.queue)
-        .find(|h| h.holder == given || h.label == given)
-        .cloned()
-        .ok_or_else(|| anyhow::anyhow!("nobody called {given:?} holds or waits for {name}"))
+    let mut all = r.holders.iter().chain(&r.queue);
+    if let Some(h) = all.clone().find(|h| h.holder == given) {
+        return Ok(h.clone());
+    }
+    let mut by_label = all.by_ref().filter(|h| h.label == given);
+    match (by_label.next(), by_label.next()) {
+        (Some(h), None) => Ok(h.clone()),
+        (Some(_), Some(_)) => bail!("{given:?} is ambiguous: use the agent id"),
+        (None, _) => bail!("nobody called {given:?} holds or waits for {name}"),
+    }
 }
 
 /// `who: purpose (4m)`; without a purpose `who (4m)`.
@@ -680,6 +684,20 @@ mod tests {
         assert_eq!(resolve_holder(&list, "pi", "b").unwrap().holder, "b");
         assert!(resolve_holder(&list, "pi", "zz").is_err());
         assert!(resolve_holder(&list, "nope", "a1").is_err());
+    }
+
+    #[test]
+    fn resolve_holder_refuses_an_ambiguous_label() {
+        let list = vec![Resource {
+            name: "pi".into(),
+            slots: 1,
+            description: None,
+            holders: vec![res_holder("a1", "tuido / 3", None)],
+            queue: vec![res_holder("a2", "tuido / 3", None)],
+        }];
+        let e = resolve_holder(&list, "pi", "tuido / 3").unwrap_err();
+        assert!(e.to_string().contains("ambiguous: use the agent id"), "{e}");
+        assert_eq!(resolve_holder(&list, "pi", "a2").unwrap().holder, "a2");
     }
 
     #[test]

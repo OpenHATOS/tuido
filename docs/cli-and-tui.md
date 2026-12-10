@@ -25,7 +25,7 @@ position) picks another branch of the same repository.
 | `tuido resources` | shared resources (global, not per list), one line each: `<name>  <held>/<slots>  <holders>  [N queued]`, holders as `<label>: <purpose> (<age>)` or `free` (`no resources` when none) |
 | `tuido resources define <name> [--slots N] [--description <text>]` | create a resource or change it; prints `defined <name> (N slots)` |
 | `tuido resources acquire <name> [--purpose <text>]` | hold it yourself (as `user`, never garbage-collected): `acquired <name>`, or `queued for <name> (position N, held by …)` |
-| `tuido resources release <name> [--holder <label-or-id>]` | give back your hold or leave the queue; `--holder` force-releases an agent's hold (its label as shown, or its id): `released <name> from <label>` |
+| `tuido resources release <name> [--holder <label-or-id>]` | give back your hold or leave the queue; `--holder` force-releases an agent's hold (its label as shown, or its id; a label two entries share is refused as ambiguous: use the id): `released <name> from <label>` |
 | `tuido resources rm <name>` | delete it (refused while held) |
 | `tuido resources log` | resource activity, newest first: `<age>  <summary>` |
 

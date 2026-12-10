@@ -337,6 +337,8 @@ struct Effects {
     lookup: Option<(String, String)>,
     /// Resource grants to announce once the store lock is released.
     grants: Vec<crate::resources::Grant>,
+    /// (agent id, text) nudges to store once the store lock is released.
+    nudges: Vec<(String, String)>,
 }
 
 /// Execute one request against the store and publish any resulting event.
@@ -367,6 +369,13 @@ pub fn handle(state: &Arc<State>, env: Envelope) -> Reply {
         spawn_lookup(state, agent_id, terminal);
     }
     // `run` has returned, so the store lock is free for enqueue_nudge.
+    for (agent_id, text) in &fx.nudges {
+        if let Err(e) =
+            crate::watcher::enqueue_nudge(state, crate::agents::NudgeTarget::Agent(agent_id), text)
+        {
+            tracing::warn!(agent = %agent_id, code = e.code().as_str(), "nudge failed");
+        }
+    }
     crate::watcher::notify_grants(state, fx.grants);
     finish(&state.metrics, &span, kind, action, &body, start);
     Reply {
@@ -729,20 +738,11 @@ fn execute(
             slots,
             description,
         } => {
-            let now = Utc::now();
-            let r = store.define_resource(&name, slots, description.as_deref(), actor, now)?;
-            // More slots may have freed room for the queue.
-            let grants = store.grant_free(&name, now)?;
+            // More slots may have freed room for the queue: granted in the
+            // same transaction.
+            let (r, grants) =
+                store.define_resource(&name, slots, description.as_deref(), actor, Utc::now())?;
             tracing::info!(resource = %name, slots = r.slots, granted = grants.len(), "resource defined");
-            let r = if grants.is_empty() {
-                r
-            } else {
-                store
-                    .list_resources()?
-                    .into_iter()
-                    .find(|x| x.name == name)
-                    .unwrap_or(r)
-            };
             fx.grants.extend(grants);
             (
                 Response::Resources { resources: vec![r] },
@@ -777,18 +777,32 @@ fn execute(
             (resp, Some(Event::ResourcesChanged))
         }
         Request::ReleaseResource { name, holder } => {
-            let target = match (caller.agent, holder) {
-                (None, Some(h)) => h,
-                (Some(a), Some(h)) if h != a => {
-                    return Err(ServiceError::Invalid(
-                        "only the user can release another holder's hold".into(),
-                    ));
-                }
-                _ => holder_of(store, caller)?,
-            };
-            let grants = store.release(&name, &target, Utc::now())?;
-            tracing::info!(resource = %name, granted = grants.len(), "resource released");
-            fx.grants.extend(grants);
+            if let (Some(a), Some(h)) = (caller.agent, &holder)
+                && h != a
+            {
+                return Err(ServiceError::Invalid(
+                    "only the user can release another holder's hold".into(),
+                ));
+            }
+            // Who asked: the agent itself, or the user (who may name anyone).
+            let by = holder_of(store, caller)?;
+            let target = holder
+                .filter(|_| caller.agent.is_none())
+                .unwrap_or_else(|| by.clone());
+            let out = store.release(&name, &target, &by, Utc::now())?;
+            tracing::info!(resource = %name, granted = out.grants.len(), "resource released");
+            // The user evicted an agent: tell it, so it doesn't carry on.
+            if by != target && store.agent(&target)?.is_some() {
+                let text = if out.was_held {
+                    format!(
+                        "tuido: the user released your hold on \"{name}\"; acquire again before using it"
+                    )
+                } else {
+                    format!("tuido: the user removed you from the queue for \"{name}\"")
+                };
+                fx.nudges.push((target, text));
+            }
+            fx.grants.extend(out.grants);
             (Response::Ok, Some(Event::ResourcesChanged))
         }
         Request::ListResources => (
@@ -815,11 +829,11 @@ fn execute(
 }
 
 /// Who holds or queues for a resource on this caller's behalf: its agent
-/// (which the service must know; `not_found` makes tuido-mcp register again),
-/// else the user.
+/// (which must be known and live; `not_found` makes tuido-mcp register
+/// again), else the user.
 fn holder_of(store: &Store, caller: Caller<'_>) -> Result<String, ServiceError> {
     match caller.agent {
-        Some(a) => match store.agent(a)? {
+        Some(a) => match store.agent(a)?.filter(|ag| ag.gone_at.is_none()) {
             Some(_) => Ok(a.to_string()),
             None => Err(ServiceError::NotFound("agent".into())),
         },
@@ -1491,6 +1505,93 @@ mod tests {
         // No herdr: c1's grant rides on its next reply.
         let r = handle(&state, as_agent(Request::ListResources, "c1"));
         assert_eq!(r.notices, ["tuido: resource \"pi\" is yours now"], "{r:?}");
+    }
+
+    fn activity(state: &Arc<State>) -> Vec<tuido_core::model::ResourceActivity> {
+        match handle(state, env(Request::ResourceActivity { limit: None }, None)).body {
+            ReplyBody::Ok(Response::ResourceActivity { entries }) => entries,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn user_force_release_tells_the_evicted_agent() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        register(&state, "b1");
+        handle(&state, env(define("pi", None), None));
+        handle(&state, as_agent(acquire("pi"), "a1"));
+        handle(&state, as_agent(acquire("pi"), "b1"));
+        let r = handle(&state, env(release("pi", Some("a1")), None));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok), "{r:?}");
+        let r = handle(&state, as_agent(Request::ListResources, "a1"));
+        assert_eq!(
+            r.notices,
+            ["tuido: the user released your hold on \"pi\"; acquire again before using it"],
+            "{r:?}"
+        );
+        let released = activity(&state)
+            .into_iter()
+            .find(|a| a.action == "released")
+            .unwrap();
+        assert_eq!(released.actor, "user");
+        assert_eq!(released.summary, "you released claude's hold on \"pi\"");
+    }
+
+    #[tokio::test]
+    async fn user_removing_an_agent_from_the_queue_tells_it() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        register(&state, "b1");
+        handle(&state, env(define("pi", None), None));
+        handle(&state, as_agent(acquire("pi"), "a1"));
+        handle(&state, as_agent(acquire("pi"), "b1"));
+        let r = handle(&state, env(release("pi", Some("b1")), None));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok), "{r:?}");
+        let r = handle(&state, as_agent(Request::ListResources, "b1"));
+        assert_eq!(
+            r.notices,
+            ["tuido: the user removed you from the queue for \"pi\""],
+            "{r:?}"
+        );
+        let acts = activity(&state);
+        assert_eq!(acts[0].actor, "user");
+        assert_eq!(
+            acts[0].summary,
+            "you removed claude from the queue for \"pi\""
+        );
+        // a1 was not touched: nothing for it.
+        let r = handle(&state, as_agent(Request::ListResources, "a1"));
+        assert!(r.notices.is_empty(), "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn own_release_is_credited_to_the_holder_without_a_notice() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        handle(&state, env(define("pi", None), None));
+        handle(&state, as_agent(acquire("pi"), "a1"));
+        let r = handle(&state, as_agent(release("pi", Some("a1")), "a1"));
+        assert!(r.notices.is_empty(), "{r:?}");
+        let acts = activity(&state);
+        assert_eq!(acts[0].actor, "a1");
+        assert_eq!(acts[0].summary, "claude released \"pi\"");
+    }
+
+    #[tokio::test]
+    async fn holder_of_refuses_a_gone_agent() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let mut s = state.store.lock().unwrap();
+        s.mark_gone("a1", "exited", Utc::now()).unwrap();
+        let caller = Caller {
+            actor: "claude",
+            agent: Some("a1"),
+        };
+        assert!(
+            matches!(holder_of(&s, caller), Err(ServiceError::NotFound(m)) if m == "agent"),
+            "gone agent must not hold"
+        );
     }
 
     #[tokio::test]
