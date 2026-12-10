@@ -531,6 +531,62 @@ async fn serve_has_closed_the_store_when_it_returns() {
     assert_eq!(open_fds_on(&db), 0, "the store outlived serve");
 }
 
+/// Connection tasks hold the shared state too: with clients still connected,
+/// `serve` must not return until they are gone, or the store is closed later
+/// on a runtime thread (during shutdown, racing the next `Store::open`).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn serve_closes_the_store_with_clients_still_connected() {
+    for why in [Stop::Shutdown, Stop::Upgrade(fake_fingerprint())] {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(tmp.path().to_path_buf());
+        let store = Store::open(&paths.db).unwrap();
+        let db = paths.db.canonicalize().unwrap();
+        let listener = bind(&paths.socket).await.unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(serve(
+            listener,
+            store,
+            ServeOptions::default(),
+            async move {
+                let _ = rx.await;
+                why
+            },
+        ));
+        let mut sub = ServiceClient::connect(&paths)
+            .await
+            .unwrap()
+            .subscribe("t", key("main"))
+            .await
+            .unwrap();
+        let mut idle = ServiceClient::connect(&paths).await.unwrap();
+        assert_eq!(idle.call("t", Request::Ping).await.unwrap(), Response::Pong);
+
+        tx.send(()).unwrap();
+        assert_eq!(server.await.unwrap().unwrap(), why);
+        assert_eq!(open_fds_on(&db), 0, "the store outlived serve ({why:?})");
+        if let Stop::Upgrade(_) = why {
+            assert_eq!(sub.next().await.unwrap().unwrap(), Event::Restarting);
+        }
+        // Their connections were closed, not left to the runtime.
+        assert!(sub.next().await.is_none(), "subscriber still open");
+        assert!(
+            idle.call("t", Request::Ping).await.is_err(),
+            "client still served"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fake_fingerprint() -> tuido_service::upgrade::Fingerprint {
+    tuido_service::upgrade::Fingerprint {
+        dev: 0,
+        ino: 0,
+        len: 0,
+        mtime_ns: 0,
+    }
+}
+
 /// Serve `store` at `paths` with `opts` until the returned sender fires.
 async fn start_with(
     paths: &Paths,

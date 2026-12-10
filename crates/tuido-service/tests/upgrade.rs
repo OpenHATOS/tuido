@@ -12,8 +12,16 @@ use tuido_core::paths::Paths;
 use tuido_core::protocol::{Event, PROTOCOL_VERSION, Request, Response};
 use tuido_core::test_util::{copy_executable, write_executable};
 
-/// A temp dir on the target disk: each test copies the ~60 MB debug binary
-/// twice, too much for a tmpfs `/tmp` with a per-user quota.
+/// How long to wait for the service before failing. Only failures pay it.
+/// Each step that passes through SQLite fsyncs: under heavy disk writeback
+/// (a workspace build or test run linking 100+ MB binaries) a store open
+/// was measured at up to 20 s and a close at 8.6 s, so seconds-tight
+/// deadlines flake while the service is merely slow.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// A temp dir on the target disk: the binary is hard-linked from there and a
+/// restart test copies the 130+ MB debug binary, too much for a tmpfs `/tmp`
+/// with a per-user quota.
 fn tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
 }
@@ -32,8 +40,15 @@ impl Svc {
         let bin_dir = tmp.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let bin = bin_dir.join("tuido-service");
-        // Never written in-process: see `write_executable` on ETXTBSY.
-        copy_executable(Path::new(env!("CARGO_BIN_EXE_tuido-service")), &bin);
+        // A hard link writes no data. Three tests start at once, and copying
+        // the 130+ MB debug binary each left that much dirty data for the
+        // services' first fsyncs (ext4 data=ordered) to wait on. Renaming
+        // over `bin` later replaces only this name, never the cargo artifact.
+        let built = Path::new(env!("CARGO_BIN_EXE_tuido-service"));
+        if fs::hard_link(built, &bin).is_err() {
+            // Never written in-process: see `write_executable` on ETXTBSY.
+            copy_executable(built, &bin);
+        }
 
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
@@ -58,9 +73,13 @@ impl Svc {
             paths,
             child,
         };
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while ServiceClient::connect(&svc.paths).await.is_err() {
-            assert!(Instant::now() < deadline, "service did not start");
+            assert!(
+                Instant::now() < deadline,
+                "service did not start:\n{}",
+                svc.log()
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         svc
@@ -76,6 +95,10 @@ impl Svc {
             }
             NewBinary::Garbage => write_executable(&new, b"not a binary\n"),
         }
+        // Flush the copy before the service can see it. Left dirty, its
+        // writeback lands inside the timed window: the service's store
+        // close and reopen fsyncs wait on it, for seconds on a busy disk.
+        fs::File::open(&new).unwrap().sync_all().unwrap();
         fs::rename(&new, &self.bin).unwrap();
     }
 
@@ -124,9 +147,9 @@ enum NewBinary {
 }
 
 async fn next_event(s: &mut EventStream) -> Event {
-    timeout(Duration::from_secs(15), s.next())
+    timeout(PATIENCE, s.next())
         .await
-        .expect("no event within 15 s")
+        .expect("no event in time")
         .expect("stream closed")
         .unwrap()
 }
@@ -139,7 +162,7 @@ async fn restarts_in_place_on_new_binary() {
 
     assert_eq!(next_event(&mut sub).await, Event::Restarting);
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + PATIENCE;
     let protocol = loop {
         if let Ok(mut c) = ServiceClient::connect(&svc.paths).await
             && let Ok(Response::Version { protocol }) = c.call("t", Request::Version).await
@@ -184,7 +207,7 @@ async fn failed_exec_keeps_serving() {
     let mut svc = Svc::start().await;
     svc.replace_with(NewBinary::Garbage);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + PATIENCE;
     while !svc.log().contains("upgrade failed") {
         assert!(
             Instant::now() < deadline,
@@ -193,7 +216,7 @@ async fn failed_exec_keeps_serving() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + PATIENCE;
     loop {
         if let Ok(mut c) = ServiceClient::connect(&svc.paths).await
             && let Ok(Response::Pong) = c.call("t", Request::Ping).await

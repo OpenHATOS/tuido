@@ -167,9 +167,11 @@ pub async fn serve(
             .herdr
             .map(|h| tokio::spawn(crate::watcher::watch(state.clone(), h))),
     );
+    let mut connections = JoinSet::new();
     // These tasks hold an Arc<State>: join them before returning so the store
     // closes here, not later on a worker thread (the next Store::open races it).
-    let result = accept_until(&listener, &state, stop).await;
+    let result = accept_until(&listener, &state, &mut connections, stop).await;
+    connections.shutdown().await;
     gc.stop().await;
     watcher.stop().await;
     state.stop_tasks().await;
@@ -179,10 +181,13 @@ pub async fn serve(
 async fn accept_until(
     listener: &UnixListener,
     state: &Arc<State>,
+    connections: &mut JoinSet<()>,
     stop: impl Future<Output = Stop>,
 ) -> Result<Stop, ServiceError> {
     tokio::pin!(stop);
     loop {
+        // Reap finished ones so the set doesn't grow.
+        while connections.try_join_next().is_some() {}
         tokio::select! {
             why = &mut stop => {
                 if let Stop::Upgrade(_) = why {
@@ -195,7 +200,7 @@ async fn accept_until(
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 let state = state.clone();
-                tokio::spawn(async move {
+                connections.spawn(async move {
                     // `e` is only I/O or serialization: it must never carry store
                     // errors (they name todos by title), since this reaches OTLP at debug.
                     if let Err(e) = connection(state, stream).await {
