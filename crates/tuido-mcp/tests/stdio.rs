@@ -859,3 +859,27 @@ fn registration_uses_the_client_name_without_any_tool_call() {
     );
     mcp.close();
 }
+
+/// Item already fixed by plan D (`compact_todo`); this pins it end to end.
+#[test]
+fn write_tools_reply_with_the_compact_todo_only() {
+    let home = Home::new();
+    let mut mcp = Mcp::spawn(&home, "t94", None);
+    let added = mcp.tool("add_todo", serde_json::json!({"title": "one", "note": "n"}));
+    let v: Value = serde_json::from_str(&text_of(&added)).unwrap();
+    let id = v["todo"]["id"].as_str().unwrap().to_string();
+    let moved = mcp.tool("move_todo", serde_json::json!({"id": id}));
+    let updated = mcp.tool(
+        "update_todo",
+        serde_json::json!({"id": id, "status": "in_progress"}),
+    );
+    for reply in [&added, &moved, &updated] {
+        let v: Value = serde_json::from_str(&text_of(reply)).unwrap();
+        for gone in ["list_id", "created_at", "updated_at", "created_by"] {
+            assert!(v["todo"].get(gone).is_none(), "{gone} in {v}");
+        }
+        assert_eq!(v["todo"]["id"], id.as_str());
+        assert!(v["todo"]["title"].is_string() && v["todo"]["status"].is_string());
+    }
+    mcp.close();
+}
