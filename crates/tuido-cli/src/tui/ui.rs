@@ -11,7 +11,9 @@ use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
 use tuido_core::model::Status;
 use tuido_core::tree::TodoNode;
 
-use super::app::{App, Connection, Detail, InputPurpose, LinkKind, Mode, SearchView, View};
+use edtui::{EditorTheme, EditorView};
+
+use super::app::{App, Connection, Detail, InputPurpose, LinkKind, Mode, SearchView, Tab, View};
 use crate::commands::{status_glyph, status_name};
 
 /// Most important first: narrow panes truncate from the right.
@@ -19,18 +21,22 @@ const KEYS: &str = "q quit  j/k move  space status  a add  b blocker  / search  
 const SEARCH_KEYS: &str = "esc back  ⏎ search/open  ↑/↓ hits  tab this list/all  ctrl-d done";
 const DETAIL_KEYS: &str =
     "esc back  ↑/↓ link  ⏎ open  space status  e edit  u url  E describe  o open url";
+const NOTES_KEYS: &str = "NORMAL  i insert  1 todos  / search  q quit";
 const ACTIVITY_ROWS: usize = 3;
 
 /// Footer notice while a restart waits for the open prompt.
 pub const RESTART_PENDING: &str = "new version installed — restarting after this edit";
 
-pub fn render(frame: &mut Frame, app: &App) {
+pub fn render(frame: &mut Frame, app: &mut App) {
     match app.stack.last() {
         Some(View::Detail(d)) => return render_detail(frame, app, d),
         Some(View::Search(s)) => return render_search(frame, app, s),
         None => {}
     }
-    let activity_rows = app.activity.len().min(ACTIVITY_ROWS) as u16;
+    let activity_rows = match app.tab {
+        Tab::Todos => app.activity.len().min(ACTIVITY_ROWS) as u16,
+        Tab::Notes => 0,
+    };
     let [header, sep1, body, sep2, activity, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -48,13 +54,12 @@ pub fn render(frame: &mut Frame, app: &App) {
         Constraint::Length((SEARCH_HINT.chars().count() + dot.chars().count()) as u16 + 1),
     ])
     .areas(header);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("tuido", Style::new().add_modifier(Modifier::BOLD)),
-            Span::raw(format!(" · {}", app.title)),
-        ])),
-        left,
-    );
+    let mut title = vec![
+        Span::styled("tuido", Style::new().add_modifier(Modifier::BOLD)),
+        Span::raw(format!(" · {}  ", app.title)),
+    ];
+    title.extend(tabs(app));
+    frame.render_widget(Paragraph::new(Line::from(title)), left);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(SEARCH_HINT, Style::new().fg(Color::DarkGray)),
@@ -68,6 +73,10 @@ pub fn render(frame: &mut Frame, app: &App) {
     let dim = Style::new().fg(Color::DarkGray);
     frame.render_widget(Paragraph::new(Span::styled(rule.clone(), dim)), sep1);
     frame.render_widget(Paragraph::new(Span::styled(rule, dim)), sep2);
+
+    if app.tab == Tab::Notes {
+        return render_notes(frame, app, body, footer);
+    }
 
     let rows = app.visible();
     if rows.is_empty() {
@@ -104,6 +113,61 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     let foot = footer_line(app, KEYS);
     frame.render_widget(Paragraph::new(foot), footer);
+}
+
+/// `[Todos] Notes` or `Todos [Notes]`; the Notes label carries `•` when
+/// dirty, or `· saved HH:MM` after this pane's own save.
+fn tabs(app: &App) -> Vec<Span<'static>> {
+    let notes = if app.notes.dirty() {
+        "Notes •".to_string()
+    } else if let Some(at) = app.notes.saved_at {
+        format!("Notes · saved {}", at.with_timezone(&Local).format("%H:%M"))
+    } else {
+        "Notes".to_string()
+    };
+    let label = |name: String, on: bool| {
+        if on {
+            Span::styled(
+                format!("[{name}]"),
+                Style::new().add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(name, Style::new().fg(Color::DarkGray))
+        }
+    };
+    vec![
+        label("Todos".into(), app.tab == Tab::Todos),
+        Span::raw(" "),
+        label(notes, app.tab == Tab::Notes),
+    ]
+}
+
+fn render_notes(
+    frame: &mut Frame,
+    app: &mut App,
+    body: ratatui::layout::Rect,
+    footer: ratatui::layout::Rect,
+) {
+    if app.notes.loaded {
+        frame.render_widget(
+            EditorView::new(&mut app.notes.editor)
+                .theme(EditorTheme::default().hide_status_line())
+                .wrap(true),
+            body,
+        );
+    } else {
+        let dim = Style::new().fg(Color::DarkGray);
+        frame.render_widget(Paragraph::new(Span::styled("loading…", dim)), body);
+    }
+    let hint = if app.notes.editing() {
+        format!(
+            "{}  esc normal",
+            app.notes.editor.mode.name().to_uppercase()
+        )
+    } else {
+        NOTES_KEYS.to_string()
+    };
+    frame.render_widget(Paragraph::new(footer_line(app, &hint)), footer);
 }
 
 /// The footer every view shares: the open prompt, the delete confirmation, the
@@ -146,7 +210,13 @@ pub fn footer_line<'a>(app: &App, hint: &'a str) -> Line<'a> {
             }
             Line::from(spans)
         }
-        _ if pending.is_some() => Line::from(pending.into_iter().collect::<Vec<_>>()),
+        // The notice goes in front of the hint (Notes editor, search query).
+        (Mode::Normal, None) if pending.is_some() => {
+            let mut spans: Vec<Span> = pending.into_iter().collect();
+            spans.push(Span::raw("  "));
+            spans.push(Span::styled(hint, dim));
+            Line::from(spans)
+        }
         (Mode::Normal, None) => Line::from(Span::styled(hint, dim)),
     }
 }
@@ -391,7 +461,7 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
-    fn screen(app: &App, w: u16, h: u16) -> String {
+    fn screen(app: &mut App, w: u16, h: u16) -> String {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         term.draw(|f| render(f, app)).unwrap();
         let buf = term.backend().buffer().clone();
@@ -411,7 +481,7 @@ mod tests {
         let (t, a) = sample();
         app.set_snapshot(t, a);
         app.connection = Connection::Live;
-        let s = screen(&app, 90, 14);
+        let s = screen(&mut app, 90, 14);
         assert!(s.contains("tuido · hatos/tuido @ feat/auth"), "{s}");
         assert!(s.contains("[/ search] ● live"), "{s}");
         assert!(s.contains("/ search  v open"), "{s}");
@@ -425,8 +495,8 @@ mod tests {
 
     #[test]
     fn offline_and_empty() {
-        let app = App::new(&key());
-        let s = screen(&app, 64, 10);
+        let mut app = App::new(&key());
+        let s = screen(&mut app, 64, 10);
         assert!(s.contains("○ offline"), "{s}");
         assert!(s.contains("No todos yet"), "{s}");
     }
@@ -439,7 +509,7 @@ mod tests {
         app.on_key(ratatui::crossterm::event::KeyEvent::from(
             ratatui::crossterm::event::KeyCode::Enter,
         ));
-        let s = screen(&app, 64, 12);
+        let s = screen(&mut app, 64, 12);
         assert!(s.contains("▸ [~] Implement auth flow (4)"), "{s}");
     }
 
@@ -448,7 +518,7 @@ mod tests {
         let mut app = App::new(&key());
         let (t, a) = sample();
         app.set_snapshot(t, a);
-        let s = screen(&app, 80, 12);
+        let s = screen(&mut app, 80, 12);
         assert!(s.contains("[!] OAuth callback"), "{s}");
         assert!(s.contains("⧗ waiting on: Rate limiting"), "{s}");
         assert!(s.contains("Write docs ≡ ↗"), "{s}");
@@ -464,7 +534,7 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Char('a')));
         app.on_key(KeyEvent::from(KeyCode::Char('x')));
         assert_eq!(app.restart_requested(), None);
-        let s = screen(&app, 120, 12);
+        let s = screen(&mut app, 120, 12);
         assert!(
             s.contains("new version installed — restarting after this edit  add: x▏"),
             "{s}"
@@ -479,7 +549,7 @@ mod tests {
         app.message = Some("save failed: boom".into());
         app.hold_restart();
         assert_eq!(app.restart_requested(), None);
-        let s = screen(&app, 120, 12);
+        let s = screen(&mut app, 120, 12);
         assert!(s.contains("save failed: boom"), "{s}");
         assert!(s.contains("new version installed"), "{s}");
     }
@@ -490,7 +560,7 @@ mod tests {
         let (t, a) = sample();
         app.set_snapshot(t, a);
         app.open_detail("o".into());
-        let s = screen(&app, 80, 20);
+        let s = screen(&mut app, 80, 20);
         for want in [
             "← back",
             "OAuth callback",
@@ -505,7 +575,7 @@ mod tests {
         let (t, a) = sample();
         app.set_snapshot(t, a);
         app.open_detail("d".into());
-        let s = screen(&app, 80, 20);
+        let s = screen(&mut app, 80, 20);
         assert!(s.contains("url: https://github.com/o/r/issues/7"), "{s}");
         assert!(s.contains("Cover the CLI."), "{s}");
     }
@@ -519,7 +589,7 @@ mod tests {
         let mut t = t;
         t.retain(|x| x.id != "d");
         app.set_snapshot(t, a);
-        let s = screen(&app, 80, 10);
+        let s = screen(&mut app, 80, 10);
         assert!(s.contains("deleted — esc to go back"), "{s}");
     }
 
@@ -532,7 +602,7 @@ mod tests {
         let (t, a) = sample();
         app.set_snapshot(t, a);
         app.on_key(KeyEvent::from(KeyCode::Char('/')));
-        let s = screen(&app, 90, 12);
+        let s = screen(&mut app, 90, 12);
         assert!(s.contains("← back"), "{s}");
         assert!(
             s.contains("[this list]") && s.contains("[open only]"),
@@ -544,7 +614,7 @@ mod tests {
         }
         app.on_key(KeyEvent::from(KeyCode::Enter));
         app.set_hits(1, Vec::new());
-        let s = screen(&app, 90, 12);
+        let s = screen(&mut app, 90, 12);
         assert!(s.contains("no matches"), "{s}");
         assert!(s.contains("/ oauth") && !s.contains('▏'), "{s}");
         app.on_key(KeyEvent::from(KeyCode::Tab));
@@ -559,12 +629,71 @@ mod tests {
             snippet: "the snip".into(),
         };
         app.set_hits(2, vec![hit]);
-        let s = screen(&app, 90, 12);
+        let s = screen(&mut app, 90, 12);
         assert!(s.contains("[all lists]"), "{s}");
         assert!(s.contains("[ ] Elsewhere"), "{s}");
         assert!(s.contains("the snip"), "{s}");
         assert!(s.contains("· tuido @ main"), "{s}");
         assert!(s.contains("esc back  ⏎ search/open"), "{s}");
         assert!(!s.contains("no matches"), "{s}");
+    }
+
+    #[test]
+    fn notes_tab_shows_dirty_marker_and_saved_time() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.set_notes(String::new());
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("[Todos] Notes"), "{s}");
+        for c in ['2', 'i', 'x'] {
+            app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("Todos [Notes •]"), "{s}");
+        assert!(
+            !s.contains("agent:abc"),
+            "no activity on the Notes tab\n{s}"
+        );
+        assert!(s.contains("INSERT  esc normal"), "{s}");
+        let at = chrono::Utc::now();
+        app.notes_saved("x".into(), Some(at));
+        let s = screen(&mut app, 90, 12);
+        let hm = at.with_timezone(&Local).format("%H:%M").to_string();
+        assert!(s.contains(&format!("[Notes · saved {hm}]")), "{s}");
+    }
+
+    #[test]
+    fn notes_editor_renders_text_and_mode() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(&key());
+        app.on_key(KeyEvent::from(KeyCode::Char('2')));
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("loading…"), "{s}");
+        app.set_notes("first idea".into());
+        let s = screen(&mut app, 90, 12);
+        assert!(s.contains("first idea"), "{s}");
+        let footer = s.lines().last().unwrap();
+        assert!(
+            footer.starts_with("NORMAL  i insert  1 todos  / search  q quit"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn restart_notice_precedes_notes_mode() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(&key());
+        app.set_notes(String::new());
+        for c in ['2', 'i', 'x'] {
+            app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        assert_eq!(app.restart_requested(), None);
+        let s = screen(&mut app, 120, 12);
+        assert!(
+            s.contains("new version installed — restarting after this edit  INSERT  esc normal"),
+            "{s}"
+        );
     }
 }

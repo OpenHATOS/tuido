@@ -30,7 +30,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 ## TUI
 
 ```
- tuido · hatos/tuido @ feat/auth                    ● live
+ tuido · hatos/tuido @ feat/auth  [Todos] Notes     ● live
  ─────────────────────────────────────────────────────────
  ▾ [~] Implement auth flow
      [x] Add users table migration
@@ -44,7 +44,8 @@ Errors print `tuido: <message>` to stderr and exit 1.
  q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  ⏎ fold
 ```
 
-- Header: repository (last two path parts) and branch; `[/ search]` and `● live` while
+- Header: repository (last two path parts) and branch, then the tabs
+  (`[Todos] Notes`, the active one bracketed); `[/ search]` and `● live` while
   subscribed to the service, `○ offline` otherwise (it retries every second,
   starting the service if needed).
 - Tree: `[ ]` pending, `[~]` in progress, `[x]` done, `[!]` blocked (waiting
@@ -70,7 +71,41 @@ Errors print `tuido: <message>` to stderr and exit 1.
 | `d` then `y` | delete (any other key cancels) |
 | `v` | open the detail view of the selected todo |
 | `/` | open the search view |
+| `2` | switch to the Notes tab |
 | `q` / `Ctrl-C` | quit (`q` only from the main view; `Esc` no longer quits, it cancels input or goes back one view) |
+
+### Notes tab
+
+`2` shows this branch's notes (the same document as `tuido notes`) in a
+vim-style editor ([edtui](https://crates.io/crates/edtui)); `1` goes back to
+the todos. The activity pane is hidden on this tab. Until the first answer
+from the service arrives the body says `loading…` and only `q`, `1` and `/`
+work, so text typed offline can't overwrite saved notes.
+
+The tab label is `Notes •` while there are unsaved changes, and
+`Notes · saved HH:MM` (local time) after this pane's own save succeeds.
+
+| Key | Action |
+|---|---|
+| `i`, `a`, `o`, `v`, … | edtui's vim keys: insert, append, open line, visual, motions, `u` undo |
+| `Esc` | back to normal mode |
+| `1` (normal mode) | back to the todos; saves unsaved changes first |
+| `/` (normal mode) | open the search view |
+| `q` (normal mode) / `Ctrl-C` | quit |
+
+In insert, visual or search mode every key except `Ctrl-C` goes to the
+editor, so `q`, `1`, `2` and `/` are text. The footer shows the mode:
+`NORMAL  i insert  1 todos  / search  q quit`, or `INSERT  esc normal`.
+
+Autosave: 2 s after the last keystroke that changed the text, the notes are
+written to the service (cursor motion doesn't count). A failed save shows
+`notes not saved: <error>` and retries 2 s later. When the notes change
+elsewhere (`tuido notes edit`, another pane) and this pane has no unsaved
+changes, the editor shows the new text, keeping the cursor row; with unsaved
+changes, the local text wins and is saved.
+
+Quitting saves unsaved notes first. If that fails, the pane stays open with
+`notes not saved: <error> — q again quits anyway`.
 
 ### Detail view
 
@@ -120,7 +155,10 @@ pane, which re-execs its own (new) binary in place: same pid, same pane,
 same selected todo; folds and scroll reset, and the footer says
 `restarted: new version` once. If a prompt has text in it (or `$EDITOR` is
 open), the footer says `new version installed — restarting after this edit`
-and the restart runs as soon as you finish. If the exec fails, the pane keeps
+and the restart runs as soon as you finish. The same holds while the Notes
+editor is out of normal mode, or while a search query is being typed.
+Unsaved notes are saved before the re-exec; if that save fails, the footer
+shows `notes not saved: <error>` and the restart waits for your next key. If the exec fails, the pane keeps
 running the old version and the footer shows `restart failed: <error>`.
 
 ### In a Herdr pane

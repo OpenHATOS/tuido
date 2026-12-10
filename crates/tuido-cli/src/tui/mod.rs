@@ -5,6 +5,7 @@
 //! change, and short-lived tasks that send the user's edits.
 
 pub mod app;
+pub mod notes;
 pub mod ui;
 
 use std::ffi::OsString;
@@ -16,6 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{self, Event as TermEvent, KeyEvent, KeyEventKind};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tuido_core::client::{ServiceClient, ensure_running};
@@ -48,6 +50,13 @@ enum Msg {
         id: String,
         todos: Vec<Todo>,
     },
+    /// The list's notes, from `GetNotes`.
+    Notes(String),
+    NotesSaved {
+        body: String,
+        updated_at: Option<DateTime<Utc>>,
+    },
+    NotesSaveFailed(String),
 }
 
 /// State carried across a self-restart, from the hidden CLI flags.
@@ -84,15 +93,40 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
         app.select_on_load(id);
     }
     let result = loop {
-        if let Err(e) = terminal.draw(|f| ui::render(f, &app)) {
+        if let Err(e) = terminal.draw(|f| ui::render(f, &mut app)) {
             break Err(e.into());
         }
-        let Some(msg) = rx.recv().await else {
+        let deadline = app.save_deadline();
+        let msg = tokio::select! {
+            msg = rx.recv() => msg,
+            () = async {
+                match deadline {
+                    Some(d) => tokio::time::sleep_until(d.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(action) = app.autosave_due(Instant::now()) {
+                    spawn_action(&paths, &config, &key, &tx, action);
+                }
+                continue;
+            }
+        };
+        let Some(msg) = msg else {
             break Ok(());
         };
         match msg {
             Msg::Key(k) => match app.on_key(k) {
-                Some(Action::Quit) => break Ok(()),
+                Some(Action::Quit) => {
+                    let save = match app.unsaved_notes() {
+                        Some(body) if !app.quit_anyway => {
+                            save_notes(&paths, &config, &key, body).await
+                        }
+                        _ => Ok(()),
+                    };
+                    if quit_now(&mut app, save) {
+                        break Ok(());
+                    }
+                }
                 // The prompt that held a restart back just closed: send its
                 // edit first (awaited, so it lands before the exec), then go.
                 action if app.take_due_restart() => {
@@ -110,6 +144,10 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                                 continue;
                             }
                         }
+                    }
+                    let save = save_unsaved(&paths, &config, &key, &app).await;
+                    if !restart_after_save(&mut app, save) {
+                        continue;
                     }
                     let err = reexec(&exe, &args, &app);
                     terminal = ratatui::init();
@@ -160,21 +198,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                         Err(e) => app.message = Some(e.to_string()),
                     }
                 }
-                Some(action) => {
-                    let (paths, config, key, tx) =
-                        (paths.clone(), config.clone(), key.clone(), tx.clone());
-                    tokio::spawn(async move {
-                        match perform(&paths, &config, key, action).await {
-                            Ok(Some(msg)) => {
-                                let _ = tx.send(msg);
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                let _ = tx.send(Msg::Error(e.to_string()));
-                            }
-                        }
-                    });
-                }
+                Some(action) => spawn_action(&paths, &config, &key, &tx, action),
                 None => {}
             },
             Msg::Redraw => {}
@@ -183,8 +207,19 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
             Msg::Error(e) => app.message = Some(e),
             Msg::SearchResults { seq, hits } => app.set_hits(seq, hits),
             Msg::Other { key, id, todos } => app.show_other(key, id, todos),
+            Msg::Notes(body) => {
+                if let Some(action) = app.set_notes(body) {
+                    spawn_action(&paths, &config, &key, &tx, action);
+                }
+            }
+            Msg::NotesSaved { body, updated_at } => app.notes_saved(body, updated_at),
+            Msg::NotesSaveFailed(err) => app.notes_save_failed(err, Instant::now()),
             Msg::Restart => {
                 if let Some(Action::Restart) = app.restart_requested() {
+                    let save = save_unsaved(&paths, &config, &key, &app).await;
+                    if !restart_after_save(&mut app, save) {
+                        continue;
+                    }
                     let err = reexec(&exe, &args, &app);
                     terminal = ratatui::init();
                     app.message = Some(format!("restart failed: {err}"));
@@ -194,6 +229,85 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
     };
     ratatui::restore();
     result
+}
+
+/// Run `action` on a task; its reply (or error) comes back on `tx`.
+fn spawn_action(
+    paths: &Paths,
+    config: &Config,
+    key: &ListKey,
+    tx: &UnboundedSender<Msg>,
+    action: Action,
+) {
+    let (paths, config, key, tx) = (paths.clone(), config.clone(), key.clone(), tx.clone());
+    tokio::spawn(async move {
+        match perform(&paths, &config, key, action).await {
+            Ok(Some(msg)) => {
+                let _ = tx.send(msg);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = tx.send(Msg::Error(e.to_string()));
+            }
+        }
+    });
+}
+
+/// Write `body` as this list's notes, awaited.
+async fn save_notes(
+    paths: &Paths,
+    config: &Config,
+    key: &ListKey,
+    body: String,
+) -> std::result::Result<(), String> {
+    match perform(paths, config, key.clone(), Action::SaveNotes { body }).await {
+        Ok(Some(Msg::NotesSaveFailed(e))) => Err(e),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Save the unsaved notes, if any, before a re-exec.
+async fn save_unsaved(
+    paths: &Paths,
+    config: &Config,
+    key: &ListKey,
+    app: &App,
+) -> std::result::Result<(), String> {
+    match app.unsaved_notes() {
+        Some(body) => save_notes(paths, config, key, body).await,
+        None => Ok(()),
+    }
+}
+
+/// Whether to quit, given the save of unsaved notes (`Ok` when none was
+/// needed). A failed save keeps the pane open once; the next quit goes.
+fn quit_now(app: &mut App, save: std::result::Result<(), String>) -> bool {
+    if app.quit_anyway {
+        return true;
+    }
+    match save {
+        Ok(()) => true,
+        Err(e) => {
+            app.quit_anyway = true;
+            app.message = Some(format!("notes not saved: {e} — q again quits anyway"));
+            false
+        }
+    }
+}
+
+/// Whether to re-exec, given the save of unsaved notes. A failed save shows
+/// the error and holds the restart until the next key.
+fn restart_after_save(app: &mut App, save: std::result::Result<(), String>) -> bool {
+    match save {
+        Ok(()) => true,
+        Err(e) => {
+            app.message = Some(format!("notes not saved: {e}"));
+            app.hold_restart();
+            let _ = app.restart_requested(); // re-arm: now pending
+            false
+        }
+    }
 }
 
 /// Hand the terminal back and replace this process with `exe`, keeping the
@@ -350,6 +464,15 @@ async fn send_snapshot(
         ));
     };
     let _ = tx.send(Msg::Snapshot(todos, entries));
+    let Response::Notes { body, .. } = client
+        .call(USER, Request::GetNotes { key: key.clone() })
+        .await?
+    else {
+        return Err(tuido_core::Error::Protocol(
+            "unexpected reply to GetNotes".into(),
+        ));
+    };
+    let _ = tx.send(Msg::Notes(body));
     Ok(())
 }
 
@@ -453,6 +576,27 @@ async fn perform(
             };
             return Ok(Some(Msg::Other { key, id, todos }));
         }
+        // A failure comes back as a message, so the editor can retry.
+        Action::SaveNotes { body } => {
+            let reply = async {
+                ensure_running(paths, config)
+                    .await?
+                    .call(
+                        USER,
+                        Request::SetNotes {
+                            key,
+                            body: body.clone(),
+                        },
+                    )
+                    .await
+            }
+            .await;
+            return Ok(Some(match reply {
+                Ok(Response::Notes { updated_at, .. }) => Msg::NotesSaved { body, updated_at },
+                Ok(_) => Msg::NotesSaveFailed("unexpected reply to SetNotes".into()),
+                Err(e) => Msg::NotesSaveFailed(e.to_string()),
+            }));
+        }
     };
     ensure_running(paths, config).await?.call(USER, req).await?;
     Ok(None)
@@ -494,5 +638,55 @@ mod tests {
             restart_args(&orig, None),
             ["-b", "main", "--restarted"].map(OsString::from).to_vec()
         );
+    }
+
+    fn with_unsaved_notes() -> App {
+        use ratatui::crossterm::event::KeyCode;
+        let mut app = App::new(&app::fixtures::key());
+        app.set_notes(String::new());
+        for c in ['2', 'i', 'x'] {
+            app.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(app.unsaved_notes(), Some("x".into()));
+        app
+    }
+
+    #[test]
+    fn quit_saves_unsaved_notes_first() {
+        let mut app = with_unsaved_notes();
+        assert!(quit_now(&mut app, Ok(())));
+    }
+
+    #[test]
+    fn quit_after_failed_save_needs_second_q() {
+        let mut app = with_unsaved_notes();
+        assert!(!quit_now(&mut app, Err("offline".into())));
+        assert!(app.quit_anyway);
+        assert_eq!(
+            app.message.as_deref(),
+            Some("notes not saved: offline — q again quits anyway")
+        );
+        assert!(quit_now(&mut app, Ok(())));
+    }
+
+    #[test]
+    fn restart_waits_when_notes_save_fails() {
+        use ratatui::crossterm::event::KeyCode;
+        let mut app = with_unsaved_notes();
+        assert_eq!(app.restart_requested(), Some(Action::Restart));
+        assert!(!restart_after_save(&mut app, Err("offline".into())));
+        assert_eq!(app.message.as_deref(), Some("notes not saved: offline"));
+        assert!(app.restart_pending);
+        assert!(!app.take_due_restart(), "held until the next key");
+        app.on_key(KeyEvent::from(KeyCode::Char('j')));
+        assert!(app.take_due_restart());
+    }
+
+    #[test]
+    fn restart_goes_ahead_when_notes_saved() {
+        let mut app = with_unsaved_notes();
+        assert!(restart_after_save(&mut app, Ok(())));
+        assert!(app.message.is_none());
     }
 }

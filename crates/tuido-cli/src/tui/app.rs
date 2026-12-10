@@ -1,16 +1,27 @@
 //! TUI state and key handling. Pure: no I/O, so it is unit-tested directly.
 
 use std::collections::{HashMap, HashSet};
+use std::time::Instant;
 
+use chrono::{DateTime, Utc};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use tuido_core::model::{Activity, ListKey, Status, Todo, dependents};
 use tuido_core::protocol::SearchHit;
 use tuido_core::tree::{TodoNode, build_tree, flatten};
 
+use super::notes::{AUTOSAVE, Notes};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Connection {
     Live,
     Offline,
+}
+
+/// The main view's tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Todos,
+    Notes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +104,10 @@ pub enum Action {
     OpenOther {
         key: ListKey,
         id: String,
+    },
+    /// Write this list's notes.
+    SaveNotes {
+        body: String,
     },
 }
 
@@ -180,6 +195,11 @@ pub struct App {
     restart_held: bool,
     /// Last `Action::Search::seq` handed out.
     search_seq: u64,
+    /// The main view's tab.
+    pub tab: Tab,
+    pub notes: Notes,
+    /// Set after a failed save on quit: the next quit skips the save.
+    pub quit_anyway: bool,
 }
 
 /// Space cycles pending → in_progress → done → pending; blocked resumes.
@@ -214,7 +234,22 @@ impl App {
             select_pending: None,
             restart_held: false,
             search_seq: 0,
+            tab: Tab::Todos,
+            notes: Notes::new(),
+            quit_anyway: false,
         }
+    }
+
+    /// The user is mid-edit somewhere a restart would interrupt: a prompt
+    /// with text, the Notes editor out of normal mode, or a typed search query.
+    fn typing(&self) -> bool {
+        matches!(&self.mode, Mode::Input { buffer, .. } if !buffer.is_empty())
+            || self.notes.editing()
+            || self.search_query_typed()
+    }
+
+    fn search_query_typed(&self) -> bool {
+        matches!(self.stack.last(), Some(View::Search(s)) if s.editing && !s.query.is_empty())
     }
 
     /// Hold any restart requested before the user's next key, so the footer
@@ -225,13 +260,11 @@ impl App {
     }
 
     /// The service is restarting. Some(Action::Restart) now, unless the user is
-    /// typing (Mode::Input with a non-empty buffer): then remember it and return None.
-    /// Also None while one is already pending or held.
+    /// typing (Mode::Input with a non-empty buffer, the Notes editor out of
+    /// normal mode, or a search query being typed): then remember it and
+    /// return None. Also None while one is already pending or held.
     pub fn restart_requested(&mut self) -> Option<Action> {
-        if self.restart_pending
-            || self.restart_held
-            || matches!(&self.mode, Mode::Input { buffer, .. } if !buffer.is_empty())
-        {
+        if self.restart_pending || self.restart_held || self.typing() {
             self.restart_pending = true;
             None
         } else {
@@ -241,7 +274,12 @@ impl App {
 
     /// True once a deferred restart may run (the prompt closed); clears it.
     pub fn take_due_restart(&mut self) -> bool {
-        if self.restart_pending && !self.restart_held && !matches!(self.mode, Mode::Input { .. }) {
+        if self.restart_pending
+            && !self.restart_held
+            && !matches!(self.mode, Mode::Input { .. })
+            && !self.notes.editing()
+            && !self.search_query_typed()
+        {
             self.restart_pending = false;
             true
         } else {
@@ -288,11 +326,19 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Action> {
+        self.on_key_at(key, Instant::now())
+    }
+
+    /// `on_key`, with the time a text change in the Notes editor is stamped with.
+    pub fn on_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Some(Action::Quit);
         }
         self.message = None;
         self.restart_held = false;
+        if self.stack.is_empty() && self.tab == Tab::Notes && self.mode == Mode::Normal {
+            return self.notes_key(key, now);
+        }
         if matches!(self.stack.last(), Some(View::Search(_))) && self.mode == Mode::Normal {
             return self.search_key(key);
         }
@@ -342,6 +388,78 @@ impl App {
                 _ => None,
             },
         }
+    }
+
+    /// The main view's Notes tab. Until loaded only `q`, `1` and `/` work;
+    /// while editing, every key goes to the editor.
+    fn notes_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
+        if self.notes.loaded && self.notes.editing() {
+            self.notes.key(key, now);
+            return None;
+        }
+        match key.code {
+            KeyCode::Char('q') => return Some(Action::Quit),
+            KeyCode::Char('1') => {
+                self.tab = Tab::Todos;
+                return self.take_save();
+            }
+            KeyCode::Char('/') => self.open_search(),
+            KeyCode::Char('2') => {}
+            _ if self.notes.loaded => self.notes.key(key, now),
+            _ => {}
+        }
+        None
+    }
+
+    /// A save of the unsaved notes, if any; it consumes the autosave timer.
+    fn take_save(&mut self) -> Option<Action> {
+        let body = self.unsaved_notes()?;
+        self.notes.last_edit = None;
+        Some(Action::SaveNotes { body })
+    }
+
+    /// Notes from the service. Clean (or first load): show them. Dirty: keep
+    /// the local text and save it — local edits win.
+    pub fn set_notes(&mut self, body: String) -> Option<Action> {
+        if self.notes.dirty() {
+            return self.take_save();
+        }
+        self.notes.replace(&body);
+        None
+    }
+
+    /// A save of `body` succeeded.
+    pub fn notes_saved(&mut self, body: String, at: Option<DateTime<Utc>>) {
+        self.notes.saved = body;
+        self.notes.saved_at = at;
+    }
+
+    /// A save failed: say so and retry after another `AUTOSAVE`.
+    pub fn notes_save_failed(&mut self, err: String, now: Instant) {
+        self.message = Some(format!("notes not saved: {err}"));
+        self.notes.last_edit = Some(now);
+    }
+
+    /// When the pending autosave is due, if the notes are dirty.
+    pub fn save_deadline(&self) -> Option<Instant> {
+        if !self.notes.dirty() {
+            return None;
+        }
+        self.notes.last_edit.map(|t| t + AUTOSAVE)
+    }
+
+    /// At or after the deadline, the autosave to run.
+    pub fn autosave_due(&mut self, now: Instant) -> Option<Action> {
+        if self.save_deadline().is_some_and(|d| now >= d) {
+            self.take_save()
+        } else {
+            None
+        }
+    }
+
+    /// The editor's text when it differs from what the service has.
+    pub fn unsaved_notes(&self) -> Option<String> {
+        self.notes.dirty().then(|| self.notes.text())
     }
 
     /// Push the detail view of a todo in this list.
@@ -530,6 +648,7 @@ impl App {
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
             KeyCode::Char('/') => self.open_search(),
+            KeyCode::Char('2') => self.tab = Tab::Notes,
             KeyCode::Char('v') => {
                 if let Some(t) = sel {
                     self.open_detail(t.id);
@@ -1446,5 +1565,211 @@ mod tests {
         assert!(press(&mut app, KeyCode::Char('q')).is_none());
         press(&mut app, KeyCode::Esc);
         assert!(app.stack.is_empty());
+    }
+
+    // --- Notes tab ---
+
+    use std::time::{Duration, Instant};
+
+    fn at(app: &mut App, code: KeyCode, now: Instant) -> Option<Action> {
+        app.on_key_at(KeyEvent::new(code, KeyModifiers::NONE), now)
+    }
+
+    fn type_at(app: &mut App, s: &str, now: Instant) {
+        for c in s.chars() {
+            assert_eq!(at(app, KeyCode::Char(c), now), None, "{c}");
+        }
+    }
+
+    /// Notes loaded with `body`, on the Notes tab.
+    fn on_notes(body: &str) -> App {
+        let mut app = loaded();
+        assert_eq!(app.set_notes(body.into()), None);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.tab, Tab::Notes);
+        app
+    }
+
+    fn save(body: &str) -> Option<Action> {
+        Some(Action::SaveNotes { body: body.into() })
+    }
+
+    #[test]
+    fn two_switches_to_notes_and_one_back() {
+        let mut app = loaded();
+        assert_eq!(app.tab, Tab::Todos);
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.tab, Tab::Notes);
+        app.set_notes(String::new());
+        assert_eq!(press(&mut app, KeyCode::Char('1')), None);
+        assert_eq!(app.tab, Tab::Todos);
+    }
+
+    #[test]
+    fn notes_not_editable_until_loaded() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('2'));
+        press(&mut app, KeyCode::Char('i'));
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.notes.text(), "");
+        assert!(!app.notes.editing());
+        assert_eq!(app.set_notes("old".into()), None);
+        assert_eq!(app.notes.text(), "old");
+        assert!(!app.notes.dirty());
+    }
+
+    #[test]
+    fn insert_mode_keeps_app_keys_for_editor() {
+        let mut app = on_notes("");
+        let t0 = Instant::now();
+        at(&mut app, KeyCode::Char('i'), t0);
+        type_at(&mut app, "q1/2", t0);
+        assert_eq!(app.notes.text(), "q1/2");
+        assert_eq!(app.tab, Tab::Notes);
+        assert!(app.stack.is_empty());
+    }
+
+    #[test]
+    fn normal_mode_q_quits() {
+        let mut app = on_notes("");
+        assert_eq!(press(&mut app, KeyCode::Char('q')), Some(Action::Quit));
+    }
+
+    #[test]
+    fn normal_mode_slash_opens_search() {
+        let mut app = on_notes("");
+        press(&mut app, KeyCode::Char('/'));
+        assert!(matches!(app.stack.last(), Some(View::Search(_))));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.stack.is_empty());
+        assert_eq!(app.tab, Tab::Notes);
+    }
+
+    #[test]
+    fn autosave_two_seconds_after_last_change() {
+        let mut app = on_notes("");
+        let t0 = Instant::now();
+        at(&mut app, KeyCode::Char('i'), t0);
+        at(&mut app, KeyCode::Char('a'), t0);
+        assert_eq!(app.save_deadline(), Some(t0 + Duration::from_secs(2)));
+        at(&mut app, KeyCode::Char('b'), t0 + Duration::from_secs(1));
+        assert_eq!(app.save_deadline(), Some(t0 + Duration::from_secs(3)));
+        assert_eq!(app.autosave_due(t0 + Duration::from_millis(2500)), None);
+        assert_eq!(app.autosave_due(t0 + Duration::from_secs(3)), save("ab"));
+        assert_eq!(app.save_deadline(), None);
+    }
+
+    #[test]
+    fn cursor_motion_does_not_arm_autosave() {
+        let mut app = on_notes("a\nb");
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.notes.editor.cursor.row, 1);
+        assert_eq!(app.save_deadline(), None);
+        assert!(!app.notes.dirty());
+    }
+
+    #[test]
+    fn switching_tab_saves_unsaved() {
+        let mut app = on_notes("");
+        press(&mut app, KeyCode::Char('i'));
+        type_str(&mut app, "idea");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(press(&mut app, KeyCode::Char('1')), save("idea"));
+        assert_eq!(app.tab, Tab::Todos);
+    }
+
+    #[test]
+    fn remote_change_replaces_clean_notes() {
+        let mut app = on_notes("x");
+        assert_eq!(app.set_notes("y".into()), None);
+        assert_eq!(app.notes.text(), "y");
+        assert!(!app.notes.dirty());
+    }
+
+    #[test]
+    fn remote_change_keeps_cursor_row_or_clamps() {
+        let mut app = on_notes("a\nb\nc");
+        press(&mut app, KeyCode::Char('j'));
+        app.set_notes("1\n2\n3".into());
+        assert_eq!(app.notes.editor.cursor.row, 1);
+        press(&mut app, KeyCode::Char('j'));
+        app.set_notes("only".into());
+        assert_eq!(app.notes.editor.cursor.row, 0);
+    }
+
+    #[test]
+    fn remote_change_keeps_dirty_and_saves() {
+        let mut app = on_notes("x");
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('z'));
+        assert_eq!(app.notes.text(), "xz");
+        assert_eq!(app.set_notes("y".into()), save("xz"));
+        assert_eq!(app.notes.text(), "xz");
+    }
+
+    #[test]
+    fn saved_clears_dirty_only_if_text_matches() {
+        let mut app = on_notes("");
+        let t = chrono::Utc::now();
+        press(&mut app, KeyCode::Char('i'));
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.notes.dirty());
+        app.notes_saved("a".into(), Some(t));
+        assert!(!app.notes.dirty());
+        assert_eq!(app.notes.saved_at, Some(t));
+        press(&mut app, KeyCode::Char('b'));
+        app.notes_saved("a".into(), Some(t));
+        assert!(app.notes.dirty());
+        assert_eq!(app.unsaved_notes(), Some("ab".into()));
+    }
+
+    #[test]
+    fn failed_save_rearms() {
+        let mut app = on_notes("");
+        let t0 = Instant::now();
+        at(&mut app, KeyCode::Char('i'), t0);
+        at(&mut app, KeyCode::Char('a'), t0);
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(app.autosave_due(t1), save("a"));
+        app.notes_save_failed("too large".into(), t1);
+        assert!(app.notes.dirty());
+        assert!(
+            app.message
+                .as_deref()
+                .is_some_and(|m| m.contains("notes not saved: too large")),
+            "{:?}",
+            app.message
+        );
+        assert_eq!(app.save_deadline(), Some(t1 + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn restart_deferred_while_editing_notes() {
+        let mut app = on_notes("");
+        press(&mut app, KeyCode::Char('i'));
+        press(&mut app, KeyCode::Char('x'));
+        assert_eq!(app.restart_requested(), None);
+        assert!(app.restart_pending);
+        assert!(!app.take_due_restart());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.take_due_restart());
+        assert_eq!(app.unsaved_notes(), Some("x".into()));
+    }
+
+    #[test]
+    fn restart_deferred_while_search_query_typed() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('/'));
+        assert_eq!(
+            app.restart_requested(),
+            Some(Action::Restart),
+            "empty query"
+        );
+        type_str(&mut app, "oa");
+        assert_eq!(app.restart_requested(), None);
+        assert!(app.restart_pending);
+        assert!(!app.take_due_restart());
+        press(&mut app, KeyCode::Enter);
+        assert!(app.take_due_restart());
     }
 }
