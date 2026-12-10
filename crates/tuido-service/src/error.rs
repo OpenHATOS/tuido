@@ -16,6 +16,8 @@ pub enum ServiceError {
     NotFound(String),
     #[error("invalid request: {0}")]
     Invalid(String),
+    #[error("conflict: {0}")]
+    Conflict(String),
 }
 
 impl ServiceError {
@@ -23,6 +25,7 @@ impl ServiceError {
         match self {
             ServiceError::NotFound(_) => ErrorCode::NotFound,
             ServiceError::Invalid(_) => ErrorCode::Invalid,
+            ServiceError::Conflict(_) => ErrorCode::Conflict,
             ServiceError::AlreadyRunning => ErrorCode::AlreadyRunning,
             ServiceError::Core(tuido_core::Error::NotImplemented(_)) => ErrorCode::NotImplemented,
             _ => ErrorCode::Internal,

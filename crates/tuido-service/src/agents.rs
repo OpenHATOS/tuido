@@ -1,15 +1,16 @@
 //! Agents, claims and nudges: storage for the agent registry (plan D).
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use rusqlite::{OptionalExtension, Row, params};
 use tuido_core::model::{Agent, ListKey, new_id};
 
 use crate::ServiceError;
-use crate::store::{Store, find_list, log_at};
+use crate::store::{Caller, Store, find_list, get_todo, hydrate, log, log_at, require_list};
+use tuido_core::model::Todo;
 
 type Result<T> = std::result::Result<T, ServiceError>;
 
-const AGENT_COLS: &str = "id, actor, project, branch, pid, host_pid, hc_terminal, hc_space, \
+pub(crate) const AGENT_COLS: &str = "id, actor, project, branch, pid, host_pid, hc_terminal, hc_space, \
                           hc_tab, hc_where, hc_state, registered_at, last_seen, gone_at, idea_batch";
 
 /// What an agent tells the service when it registers.
@@ -58,7 +59,7 @@ pub enum NudgeTarget<'a> {
     List(&'a ListKey),
 }
 
-fn agent_from_row(r: &Row<'_>) -> rusqlite::Result<Agent> {
+pub(crate) fn agent_from_row(r: &Row<'_>) -> rusqlite::Result<Agent> {
     Ok(Agent {
         id: r.get(0)?,
         actor: r.get(1)?,
@@ -90,7 +91,65 @@ fn get_agent(conn: &rusqlite::Connection, id: &str) -> Result<Option<Agent>> {
         .optional()?)
 }
 
+/// The agent holding the claim on `todo_id`, and when it claimed.
+pub(crate) fn claim_of(
+    conn: &rusqlite::Connection,
+    todo_id: &str,
+) -> Result<Option<(Agent, DateTime<Utc>)>> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT {AGENT_COLS}, c.claimed_at FROM claims c \
+                 JOIN agents a ON a.id = c.agent_id WHERE c.todo_id = ?"
+            ),
+            [todo_id],
+            |r| Ok((agent_from_row(r)?, r.get(15)?)),
+        )
+        .optional()?)
+}
+
+/// Refuse when `todo_id` is claimed by an agent other than the caller's.
+/// A caller with no agent (CLI/TUI) is the user and is never refused.
+pub(crate) fn check_claim(
+    conn: &rusqlite::Connection,
+    todo_id: &str,
+    caller: Caller<'_>,
+) -> Result<()> {
+    let Some(me) = caller.agent else {
+        return Ok(());
+    };
+    match claim_of(conn, todo_id)? {
+        Some((owner, since)) if owner.id != me => Err(ServiceError::Conflict(format!(
+            "claimed by {} since {}",
+            owner.label(),
+            since.with_timezone(&Local).format("%H:%M")
+        ))),
+        _ => Ok(()),
+    }
+}
+
 impl Store {
+    /// Drop the claim on `id`, leaving its status alone. No claim: no change.
+    pub fn unclaim(&mut self, key: &ListKey, id: &str, actor: &str) -> Result<Todo> {
+        let list = require_list(&self.conn, key)?;
+        let mut todo = get_todo(&self.conn, &list.id, id)?;
+        let tx = self.conn.transaction()?;
+        if let Some((owner, _)) = claim_of(&tx, id)? {
+            tx.execute("DELETE FROM claims WHERE todo_id = ?", [id])?;
+            log(
+                &tx,
+                &list.id,
+                Some(id),
+                actor,
+                "unclaimed",
+                format!("unclaimed \"{}\" (was {})", todo.title, owner.label()),
+            )?;
+        }
+        tx.commit()?;
+        hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
+        Ok(todo)
+    }
+
     /// Register (or re-register) an agent. Upsert; clears `gone_at`.
     pub fn register_agent(
         &mut self,

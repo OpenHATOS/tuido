@@ -19,7 +19,7 @@ use tuido_core::protocol::{
 
 use crate::ServiceError;
 use crate::metrics::Metrics;
-use crate::store::{NewTodo, Notes, Store, TodoChanges};
+use crate::store::{Caller, NewTodo, Notes, Store, TodoChanges};
 use crate::upgrade;
 
 /// Default and maximum number of hits returned by `Search`.
@@ -328,6 +328,8 @@ fn execute(
         .store
         .lock()
         .map_err(|_| ServiceError::Invalid("store lock poisoned".into()))?;
+    // Task 6 wires the envelope's agent through; until then everyone is the user.
+    let caller = Caller { actor, agent: None };
     Ok(match req {
         Request::Ping => (Response::Pong, None),
         Request::Version => (
@@ -376,7 +378,7 @@ fn execute(
                 url: url.as_deref(),
                 description: description.as_deref(),
             };
-            let todo = store.update_todo(&key, &id, ch, actor)?;
+            let todo = store.update_todo(&key, &id, ch, caller)?;
             changed(key, todo)
         }
         Request::MoveTodo {
@@ -385,11 +387,11 @@ fn execute(
             parent_id,
             position,
         } => {
-            let todo = store.move_todo(&key, &id, parent_id.as_deref(), position, actor)?;
+            let todo = store.move_todo(&key, &id, parent_id.as_deref(), position, caller)?;
             changed(key, todo)
         }
         Request::DeleteTodo { key, id } => {
-            store.delete_todo(&key, &id, actor)?;
+            store.delete_todo(&key, &id, caller)?;
             (
                 Response::Deleted { id: id.clone() },
                 Some(Event::TodoDeleted { key, id }),

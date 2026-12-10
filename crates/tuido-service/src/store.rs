@@ -8,6 +8,7 @@ use tuido_core::model::{Activity, ListKey, Status, Todo, TodoList, new_id};
 use tuido_core::protocol::SearchHit;
 
 use crate::ServiceError;
+use crate::agents::check_claim;
 
 type Result<T> = std::result::Result<T, ServiceError>;
 
@@ -23,6 +24,14 @@ const URL_MAX: usize = 2048;
 const DESCRIPTION_MAX: usize = 64 * 1024;
 /// Largest notes document, in bytes.
 pub const NOTES_MAX: usize = 256 * 1024;
+/// Who is making a change. `agent` is set for an MCP agent and `None` for the
+/// user (CLI/TUI); the claim lock keys off it, never off the actor string.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
+    pub actor: &'a str,
+    pub agent: Option<&'a str>,
+}
+
 /// An actor's repeated notes edits within this window log one activity entry.
 const NOTES_LOG_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
 
@@ -254,8 +263,9 @@ impl Store {
         key: &ListKey,
         id: &str,
         ch: TodoChanges<'_>,
-        actor: &str,
+        caller: Caller<'_>,
     ) -> Result<Todo> {
+        let actor = caller.actor;
         let TodoChanges {
             title,
             note,
@@ -270,6 +280,7 @@ impl Store {
         }
         let list = require_list(&self.conn, key)?;
         let mut todo = get_todo(&self.conn, &list.id, id)?;
+        check_claim(&self.conn, id, caller)?;
         hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
         if matches!(status, Some(Status::InProgress | Status::Done)) && !todo.waiting_on.is_empty()
         {
@@ -311,6 +322,19 @@ impl Store {
             "UPDATE todos SET title = ?, note = ?, status = ?, url = ?, description = ?, updated_at = ?, updated_by = ? WHERE id = ?",
             params![todo.title, todo.note, status_str(todo.status), todo.url, todo.description, todo.updated_at, todo.updated_by, todo.id],
         )?;
+        match (status, caller.agent) {
+            (Some(Status::InProgress), Some(agent)) => {
+                tx.execute(
+                    "INSERT INTO claims (todo_id, agent_id, claimed_at) VALUES (?, ?, ?) \
+                     ON CONFLICT(todo_id) DO NOTHING",
+                    params![id, agent, todo.updated_at],
+                )?;
+            }
+            (Some(Status::Done | Status::Pending), _) | (Some(Status::InProgress), None) => {
+                tx.execute("DELETE FROM claims WHERE todo_id = ?", [id])?;
+            }
+            _ => {}
+        }
         let what = if changes.is_empty() {
             "touched".to_string()
         } else {
@@ -325,6 +349,7 @@ impl Store {
             format!("{what}: \"{}\"", todo.title),
         )?;
         tx.commit()?;
+        hydrate(&self.conn, std::slice::from_mut(&mut todo))?;
         Ok(todo)
     }
 
@@ -336,10 +361,12 @@ impl Store {
         id: &str,
         parent_id: Option<&str>,
         position: Option<i64>,
-        actor: &str,
+        caller: Caller<'_>,
     ) -> Result<Todo> {
+        let actor = caller.actor;
         let list = require_list(&self.conn, key)?;
         let mut todo = get_todo(&self.conn, &list.id, id)?;
+        check_claim(&self.conn, id, caller)?;
         if let Some(p) = parent_id {
             get_todo(&self.conn, &list.id, p)?;
             let mut cur = Some(p.to_string());
@@ -389,9 +416,11 @@ impl Store {
     }
 
     /// Delete `id` and (by cascade) its descendants.
-    pub fn delete_todo(&mut self, key: &ListKey, id: &str, actor: &str) -> Result<()> {
+    pub fn delete_todo(&mut self, key: &ListKey, id: &str, caller: Caller<'_>) -> Result<()> {
+        let actor = caller.actor;
         let list = require_list(&self.conn, key)?;
         let todo = get_todo(&self.conn, &list.id, id)?;
+        check_claim(&self.conn, id, caller)?;
         let tx = self.conn.transaction()?;
         tx.execute("DELETE FROM todos WHERE id = ?", [id])?;
         renumber(&tx, &sibling_ids(&tx, &list.id, todo.parent_id.as_deref())?)?;
@@ -608,12 +637,12 @@ fn ensure_list(conn: &Connection, key: &ListKey) -> Result<TodoList> {
     Ok(list)
 }
 
-fn require_list(conn: &Connection, key: &ListKey) -> Result<TodoList> {
+pub(crate) fn require_list(conn: &Connection, key: &ListKey) -> Result<TodoList> {
     find_list(conn, key)?
         .ok_or_else(|| ServiceError::NotFound(format!("no list for {}", describe(key))))
 }
 
-fn get_todo(conn: &Connection, list_id: &str, id: &str) -> Result<Todo> {
+pub(crate) fn get_todo(conn: &Connection, list_id: &str, id: &str) -> Result<Todo> {
     conn.query_row(
         &format!("SELECT {TODO_COLS} FROM todos WHERE list_id = ? AND id = ?"),
         params![list_id, id],
@@ -663,12 +692,12 @@ pub fn fts_query(input: &str) -> Option<String> {
 }
 
 /// Fill `blocked_by` (link order) and `waiting_on` (blockers not done).
-fn hydrate(conn: &Connection, todos: &mut [Todo]) -> Result<()> {
+pub(crate) fn hydrate(conn: &Connection, todos: &mut [Todo]) -> Result<()> {
     let mut stmt = conn.prepare(
         "SELECT l.blocker_id, t.status FROM todo_links l JOIN todos t ON t.id = l.blocker_id \
          WHERE l.blocked_id = ? ORDER BY l.created_at, l.blocker_id",
     )?;
-    for todo in todos {
+    for todo in todos.iter_mut() {
         let rows = stmt
             .query_map([&todo.id], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -680,6 +709,22 @@ fn hydrate(conn: &Connection, todos: &mut [Todo]) -> Result<()> {
             .map(|(id, _)| id.clone())
             .collect();
         todo.blocked_by = rows.into_iter().map(|(id, _)| id).collect();
+    }
+    // One join for every claim; claims are few, so no per-todo query.
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {}, c.todo_id FROM claims c JOIN agents a ON a.id = c.agent_id",
+        crate::agents::AGENT_COLS
+    ))?;
+    let claims: std::collections::HashMap<String, String> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(15)?,
+                crate::agents::agent_from_row(r)?.label(),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for todo in todos.iter_mut() {
+        todo.claimed_by = claims.get(&todo.id).cloned();
     }
     Ok(())
 }
@@ -1075,7 +1120,10 @@ mod tests {
                     status: Some(Status::Done),
                     ..Default::default()
                 },
-                "agent:1",
+                Caller {
+                    actor: "agent:1",
+                    agent: None,
+                },
             )
             .unwrap();
         assert_eq!(u.title, "a2");
@@ -1090,7 +1138,10 @@ mod tests {
                 TodoChanges {
                     ..Default::default()
                 },
-                "u"
+                Caller {
+                    actor: "u",
+                    agent: None
+                }
             ),
             Err(ServiceError::NotFound(_))
         ));
@@ -1137,7 +1188,18 @@ mod tests {
             )
             .unwrap();
         // c to the front of the top level
-        let m = s.move_todo(&k, &c.id, None, Some(0), "u").unwrap();
+        let m = s
+            .move_todo(
+                &k,
+                &c.id,
+                None,
+                Some(0),
+                Caller {
+                    actor: "u",
+                    agent: None,
+                },
+            )
+            .unwrap();
         assert_eq!(m.position, 0);
         let titles = |s: &Store| {
             let mut v: Vec<_> = s
@@ -1157,7 +1219,18 @@ mod tests {
             [("c".into(), 0), ("a".into(), 1), ("b".into(), 2)]
         );
         // b under a, at the end
-        let m = s.move_todo(&k, &b.id, Some(&a.id), None, "u").unwrap();
+        let m = s
+            .move_todo(
+                &k,
+                &b.id,
+                Some(&a.id),
+                None,
+                Caller {
+                    actor: "u",
+                    agent: None,
+                },
+            )
+            .unwrap();
         assert_eq!(m.parent_id.as_deref(), Some(a.id.as_str()));
         assert_eq!(titles(&s), [("c".into(), 0), ("a".into(), 1)]);
     }
@@ -1191,11 +1264,29 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            s.move_todo(&k, &a.id, Some(&a.id), None, "u"),
+            s.move_todo(
+                &k,
+                &a.id,
+                Some(&a.id),
+                None,
+                Caller {
+                    actor: "u",
+                    agent: None
+                }
+            ),
             Err(ServiceError::Invalid(_))
         ));
         assert!(matches!(
-            s.move_todo(&k, &a.id, Some(&b.id), None, "u"),
+            s.move_todo(
+                &k,
+                &a.id,
+                Some(&b.id),
+                None,
+                Caller {
+                    actor: "u",
+                    agent: None
+                }
+            ),
             Err(ServiceError::Invalid(_))
         ));
     }
@@ -1238,7 +1329,15 @@ mod tests {
             "u",
         )
         .unwrap();
-        s.delete_todo(&k, &a.id, "u").unwrap();
+        s.delete_todo(
+            &k,
+            &a.id,
+            Caller {
+                actor: "u",
+                agent: None,
+            },
+        )
+        .unwrap();
         let left: Vec<_> = s
             .get_list(&k)
             .unwrap()
@@ -1248,7 +1347,14 @@ mod tests {
             .collect();
         assert_eq!(left, ["c"]);
         assert!(matches!(
-            s.delete_todo(&k, &a.id, "u"),
+            s.delete_todo(
+                &k,
+                &a.id,
+                Caller {
+                    actor: "u",
+                    agent: None
+                }
+            ),
             Err(ServiceError::NotFound(_))
         ));
     }
@@ -1276,7 +1382,10 @@ mod tests {
                 status: Some(Status::Done),
                 ..Default::default()
             },
-            "agent:2",
+            Caller {
+                actor: "agent:2",
+                agent: None,
+            },
         )
         .unwrap();
         let log = s.activity(&k, 10).unwrap();
@@ -1395,7 +1504,10 @@ mod tests {
                     description: Some(""),
                     ..Default::default()
                 },
-                "a",
+                Caller {
+                    actor: "a",
+                    agent: None,
+                },
             )
             .unwrap();
         assert!(t.url.is_none() && t.description.is_none());
@@ -1453,7 +1565,10 @@ mod tests {
                 status: Some(Status::Blocked),
                 ..Default::default()
             },
-            "a",
+            Caller {
+                actor: "a",
+                agent: None,
+            },
         );
         assert!(matches!(e, Err(ServiceError::Invalid(m)) if m.contains("blocker")));
     }
@@ -1476,7 +1591,10 @@ mod tests {
                 description: Some("secret plan"),
                 ..Default::default()
             },
-            "a",
+            Caller {
+                actor: "a",
+                agent: None,
+            },
         )
         .unwrap();
         let latest = &s.activity(&key("main"), 1).unwrap()[0];
@@ -1507,7 +1625,10 @@ mod tests {
                 status: Some(st),
                 ..Default::default()
             },
-            "u",
+            Caller {
+                actor: "u",
+                agent: None,
+            },
         )
     }
 
@@ -1675,7 +1796,15 @@ mod tests {
         .unwrap();
         let a = mk(&mut s, "A");
         s.add_link(&k, &a.id, &c.id, "x").unwrap();
-        s.delete_todo(&k, &p.id, "x").unwrap();
+        s.delete_todo(
+            &k,
+            &p.id,
+            Caller {
+                actor: "x",
+                agent: None,
+            },
+        )
+        .unwrap();
         let a2 = find(&s, &a.id);
         assert!(a2.blocked_by.is_empty());
         assert_eq!(a2.effective_status(), Status::Pending);
@@ -1897,7 +2026,10 @@ mod tests {
                 title: Some("beta"),
                 ..Default::default()
             },
-            "u",
+            Caller {
+                actor: "u",
+                agent: None,
+            },
         )
         .unwrap();
         assert!(hit_ids(&s, "alpha").is_empty());
@@ -1913,7 +2045,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hit_ids(&s, "gamma").len(), 2);
-        s.delete_todo(&key("main"), &p.id, "u").unwrap();
+        s.delete_todo(
+            &key("main"),
+            &p.id,
+            Caller {
+                actor: "u",
+                agent: None,
+            },
+        )
+        .unwrap();
         assert!(hit_ids(&s, "gamma").is_empty());
     }
 
@@ -2030,5 +2170,201 @@ mod tests {
         s.move_list(&key("old"), &key("new"), "user").unwrap();
         assert_eq!(s.get_notes(&key("new")).unwrap().body, "keep me");
         assert_eq!(s.get_notes(&key("old")).unwrap().body, "");
+    }
+    // ---- claims (plan D) ----
+
+    fn agent_reg<'a>(id: &'a str, k: &'a ListKey) -> crate::agents::AgentReg<'a> {
+        crate::agents::AgentReg {
+            id,
+            key: k,
+            pid: 1,
+            host_pid: 1,
+            host_start: None,
+            hc_terminal: None,
+            idea_batch: None,
+        }
+    }
+
+    fn two_agents(s: &mut Store) {
+        let k = key("main");
+        s.register_agent(agent_reg("A", &k), "alice", t0()).unwrap();
+        s.register_agent(agent_reg("B", &k), "bob", t0()).unwrap();
+    }
+
+    fn as_agent<'a>(agent: &'a str) -> Caller<'a> {
+        Caller {
+            actor: "claude",
+            agent: Some(agent),
+        }
+    }
+
+    fn user() -> Caller<'static> {
+        Caller {
+            actor: "user",
+            agent: None,
+        }
+    }
+
+    fn set(s: &mut Store, id: &str, st: Status, c: Caller<'_>) -> Result<Todo> {
+        s.update_todo(
+            &key("main"),
+            id,
+            TodoChanges {
+                status: Some(st),
+                ..Default::default()
+            },
+            c,
+        )
+    }
+
+    fn claim_rows(s: &Store) -> i64 {
+        s.conn
+            .query_row("SELECT count(*) FROM claims", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn starting_claims_for_agent() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        let t = set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        assert_eq!(t.claimed_by.as_deref(), Some("alice"));
+        assert_eq!(find(&s, &a.id).claimed_by.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn other_agent_refused_update_move_delete() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "Secret title");
+        let p = mk(&mut s, "P");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let k = key("main");
+        let errs = [
+            set(&mut s, &a.id, Status::Done, as_agent("B")).map(|_| ()),
+            s.move_todo(&k, &a.id, Some(&p.id), None, as_agent("B"))
+                .map(|_| ()),
+            s.delete_todo(&k, &a.id, as_agent("B")),
+        ];
+        for e in errs {
+            match e {
+                Err(ServiceError::Conflict(m)) => {
+                    assert!(m.starts_with("claimed by alice since "), "{m}");
+                    assert!(!m.contains("Secret title"), "{m}");
+                }
+                other => panic!("expected Conflict, got {other:?}"),
+            }
+        }
+        assert_eq!(find(&s, &a.id).status, Status::InProgress);
+        assert_eq!(claim_rows(&s), 1);
+    }
+
+    #[test]
+    fn other_agent_may_add_child_and_link() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let k = key("main");
+        let child = s
+            .add_todo(
+                &k,
+                NewTodo {
+                    parent_id: Some(&a.id),
+                    title: "child",
+                    ..NewTodo::default()
+                },
+                "bob",
+            )
+            .unwrap();
+        let blocker = mk(&mut s, "blocker");
+        s.add_link(&k, &child.id, &blocker.id, "bob").unwrap();
+        s.add_link(&k, &a.id, &blocker.id, "bob").unwrap();
+    }
+
+    #[test]
+    fn done_or_pending_releases_claim() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let t = set(&mut s, &a.id, Status::Done, as_agent("A")).unwrap();
+        assert_eq!(t.claimed_by, None);
+        assert_eq!(claim_rows(&s), 0);
+        set(&mut s, &a.id, Status::InProgress, as_agent("B")).unwrap();
+        assert_eq!(find(&s, &a.id).claimed_by.as_deref(), Some("bob"));
+        set(&mut s, &a.id, Status::Pending, as_agent("B")).unwrap();
+        assert_eq!(claim_rows(&s), 0);
+        assert_eq!(find(&s, &a.id).claimed_by, None);
+    }
+
+    #[test]
+    fn user_overrides_and_releases() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let t = set(&mut s, &a.id, Status::Done, user()).unwrap();
+        assert_eq!(t.status, Status::Done);
+        assert_eq!(claim_rows(&s), 0);
+        // user may also move and delete a claimed todo
+        let b = mk(&mut s, "B");
+        set(&mut s, &b.id, Status::InProgress, as_agent("A")).unwrap();
+        s.move_todo(&key("main"), &b.id, Some(&a.id), None, user())
+            .unwrap();
+        s.delete_todo(&key("main"), &b.id, user()).unwrap();
+        assert_eq!(claim_rows(&s), 0);
+    }
+
+    #[test]
+    fn actor_user_string_does_not_override() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let c = Caller {
+            actor: "user",
+            agent: Some("B"),
+        };
+        assert!(matches!(
+            set(&mut s, &a.id, Status::Done, c),
+            Err(ServiceError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn unclaim_keeps_status() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let t = s.unclaim(&key("main"), &a.id, "user").unwrap();
+        assert_eq!(t.status, Status::InProgress);
+        assert_eq!(t.claimed_by, None);
+        assert_eq!(claim_rows(&s), 0);
+        let acts = s.activity(&key("main"), 5).unwrap();
+        assert_eq!(acts[0].action, "unclaimed");
+        // another agent can now take it
+        set(&mut s, &a.id, Status::InProgress, as_agent("B")).unwrap();
+    }
+
+    #[test]
+    fn starting_claimed_by_self_is_noop() {
+        let (_t, mut s) = store();
+        two_agents(&mut s);
+        let a = mk(&mut s, "A");
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let at: DateTime<Utc> = s
+            .conn
+            .query_row("SELECT claimed_at FROM claims", [], |r| r.get(0))
+            .unwrap();
+        set(&mut s, &a.id, Status::InProgress, as_agent("A")).unwrap();
+        let at2: DateTime<Utc> = s
+            .conn
+            .query_row("SELECT claimed_at FROM claims", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(at, at2);
+        assert_eq!(claim_rows(&s), 1);
     }
 }
