@@ -130,7 +130,15 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
             Connection::Live => "No todos yet. Agents add them through tuido-mcp, or press a.",
             Connection::Offline => "No todos yet. Waiting for tuido-service…",
         };
-        frame.render_widget(Paragraph::new(Span::styled(hint, dim)), body);
+        let mut lines = Vec::new();
+        if let Some(dir) = app.key.project.strip_prefix(tuido_core::context::PATH_PREFIX) {
+            lines.push(Line::from(Span::styled(
+                format!("not in a git repository: showing the list for {dir}"),
+                dim,
+            )));
+        }
+        lines.push(Line::from(Span::styled(hint, dim)));
+        frame.render_widget(Paragraph::new(lines), body);
     } else {
         let items: Vec<ListItem> = rows
             .iter()
@@ -827,6 +835,24 @@ mod tests {
         assert!(s.contains("[!] OAuth callback"), "{s}");
         assert!(s.contains("agent:abc"), "{s}");
         assert!(s.contains("q quit"), "{s}");
+    }
+
+    #[test]
+    fn path_list_says_it_is_not_a_git_repository() {
+        let mut app = App::new(&tuido_core::model::ListKey {
+            project: "path:/tmp/scratch".into(),
+            branch: None,
+        });
+        app.connection = Connection::Live;
+        let s = screen(&mut app, 80, 10);
+        assert!(
+            s.contains("not in a git repository: showing the list for /tmp/scratch"),
+            "{s}"
+        );
+        // A git list says nothing of the sort.
+        let mut git = App::new(&key());
+        git.connection = Connection::Live;
+        assert!(!screen(&mut git, 80, 10).contains("not in a git repository"));
     }
 
     #[test]
