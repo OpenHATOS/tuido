@@ -1,6 +1,13 @@
 name: Package for HATOS
 
 on:
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/package-hatos.yml'
+      - 'scripts/package-hatos.sh'
+      - 'crates/**'
   workflow_dispatch:
     inputs:
       hatos_ref:
@@ -18,11 +25,12 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
+      # Pin the pull-request builder. Manual runs can select another commit.
       - name: Check out Hat Rack builder
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           repository: OpenHATOS/hatos
-          ref: ${{ inputs.hatos_ref }}
+          ref: ${{ inputs.hatos_ref || 'e9b6593452aebce0961466d9222d599d3edfdc44' }}
           path: hatos-source
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable

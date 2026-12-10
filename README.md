@@ -125,7 +125,7 @@ Install the Rust `x86_64-unknown-linux-musl` target, a native x86-64 musl C comp
 HATOS_SOURCE=/path/to/hatos scripts/package-hatos.sh
 ```
 
-The archive is written under `target/hatos/`. The **Package for HATOS** workflow builds the same archive and attaches it to a manual run. Supply the HATOS builder commit when dispatching the workflow. The build produces an application archive for the catalog publisher to hash and include in a signed bundle. The package includes the sibling user-space service for automatic startup and the MCP command.
+The archive is written under `target/hatos/`. The **Package for HATOS** workflow builds and attaches an archive on relevant pull requests using a pinned HATOS builder. Supply the builder commit when dispatching a manual run. The build produces an application archive for the catalog publisher to hash and include in a signed bundle. The package includes the sibling user-space service for automatic startup and the MCP command.
 
 With Hat Rack app data, the daemon uses exclusive SQLite WAL so it can
 keep the WAL index in memory. It uses `XDG_RUNTIME_DIR/tuido.sock` when the
