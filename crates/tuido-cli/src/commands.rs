@@ -229,6 +229,28 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
     Ok(())
 }
 
+/// `GetIdeas` answered: fail if a batch is brainstorming (the draft is locked).
+fn ensure_unlocked(reply: Response) -> Result<()> {
+    match reply {
+        Response::Ideas {
+            active: Some(b), ..
+        } => bail!("ideas are being brainstormed in {}", batch_where(&b)),
+        Response::Ideas { .. } => Ok(()),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// Write text that could not be saved to a file that stays, and return it.
+fn keep_unsaved(text: &str) -> Result<std::path::PathBuf> {
+    let mut file = tempfile::Builder::new()
+        .prefix("tuido-ideas-unsaved-")
+        .suffix(".md")
+        .tempfile()?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    let (_, path) = file.keep().map_err(|e| e.error)?;
+    Ok(path)
+}
+
 /// `tuido ideas [edit|send|cancel|history]`.
 async fn ideas(c: &mut ServiceClient, key: ListKey, action: Option<IdeasCommand>) -> Result<()> {
     let batches = |reply: Response| match reply {
@@ -261,12 +283,40 @@ async fn ideas(c: &mut ServiceClient, key: ListKey, action: Option<IdeasCommand>
             }
         }
         Some(IdeasCommand::Edit) => {
+            // Don't make the user type text that can't be saved.
+            let reply = c
+                .call(
+                    USER,
+                    Request::GetIdeas {
+                        key: key.clone(),
+                        history: Some(0),
+                    },
+                )
+                .await?;
+            ensure_unlocked(reply)?;
             let body = match c.call(USER, Request::GetNotes { key: key.clone() }).await? {
                 Response::Notes { body, .. } => body,
                 other => bail!("unexpected reply: {other:?}"),
             };
             if let Some(new) = crate::editor::edit(&body)? {
-                c.call(USER, Request::SetNotes { key, body: new }).await?;
+                if let Err(e) = c
+                    .call(
+                        USER,
+                        Request::SetNotes {
+                            key,
+                            body: new.clone(),
+                        },
+                    )
+                    .await
+                {
+                    // The edit must never be lost: keep it in a file.
+                    return Err(match keep_unsaved(&new) {
+                        Ok(path) => {
+                            anyhow::anyhow!("{e}; your text is saved in {}", path.display())
+                        }
+                        Err(k) => anyhow::anyhow!("{e}; and the text could not be kept: {k}"),
+                    });
+                }
                 println!("notes saved");
             }
         }
@@ -291,7 +341,7 @@ async fn ideas(c: &mut ServiceClient, key: ListKey, action: Option<IdeasCommand>
                     batch_where(&b),
                     helper_name(&b.id)
                 ),
-                None => println!("sent"),
+                None => println!("brainstorm ended right away — draft unlocked"),
             }
         }
         Some(IdeasCommand::Cancel) => {
@@ -697,6 +747,48 @@ pub fn render_hits(hits: &[SearchHit], current: &ListKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn batch(where_: Option<&str>) -> tuido_core::model::IdeaBatch {
+        tuido_core::model::IdeaBatch {
+            id: "01ABCDEFGHJKMNPQRSTVWXYZ12".into(),
+            key: tuido_core::model::ListKey {
+                project: "p".into(),
+                branch: Some("main".into()),
+            },
+            body: "draft".into(),
+            status: tuido_core::model::BatchStatus::Brainstorming,
+            helper_where: where_.map(Into::into),
+            summary: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            todos: Vec::new(),
+        }
+    }
+
+    fn ideas_reply(active: Option<tuido_core::model::IdeaBatch>) -> Response {
+        Response::Ideas {
+            active,
+            history: Vec::new(),
+            hc: true,
+        }
+    }
+
+    #[test]
+    fn edit_is_refused_while_brainstorming() {
+        let e = ensure_unlocked(ideas_reply(Some(batch(Some("space 1 / tab 2")))))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, "ideas are being brainstormed in space 1 / tab 2");
+        assert!(ensure_unlocked(ideas_reply(None)).is_ok());
+        assert!(ensure_unlocked(Response::Pong).is_err());
+    }
+
+    #[test]
+    fn unsaved_notes_are_kept_in_a_file() {
+        let path = keep_unsaved("my precious ideas").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my precious ideas");
+        let _ = std::fs::remove_file(path);
+    }
 
     #[test]
     fn render_agents_shows_nudged_as_working() {

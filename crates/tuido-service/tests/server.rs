@@ -955,10 +955,25 @@ mod ideas {
         }
     }
 
-    fn send(k: &ListKey) -> Request {
+    /// A temp git repo on `branch`, and the list key it resolves to.
+    fn repo(branch: &str) -> (tempfile::TempDir, ListKey) {
+        let dir = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(["init", "-q", "-b", branch])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let k = tuido_core::context::resolve(dir.path());
+        assert_eq!(k.branch.as_deref(), Some(branch));
+        (dir, k)
+    }
+
+    fn send(cwd: &tempfile::TempDir, k: &ListKey) -> Request {
         Request::SendIdeas {
             key: k.clone(),
-            cwd: "/work/tree".into(),
+            cwd: cwd.path().to_path_buf(),
             hc_terminal: Some("tui-1".into()),
         }
     }
@@ -1033,12 +1048,13 @@ mod ideas {
     #[tokio::test]
     async fn send_spawns_helper_with_batch_env() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "make it faster").await.unwrap();
         let sub = s.client().await;
         let mut events = sub.subscribe("tui", k.clone()).await.unwrap();
-        let Response::Ideas { active, hc, .. } = c.call("user", send(&k)).await.unwrap() else {
+        let Response::Ideas { active, hc, .. } = c.call("user", send(&rp, &k)).await.unwrap()
+        else {
             panic!("expected Ideas")
         };
         assert!(hc);
@@ -1049,7 +1065,7 @@ mod ideas {
         let r = &runs[0];
         let tail = &b.id[b.id.len() - 6..];
         assert_eq!(r.name, format!("tuido-ideas-{tail}"));
-        assert_eq!(r.cwd, std::path::PathBuf::from("/work/tree"));
+        assert_eq!(r.cwd, rp.path());
         assert_eq!(r.env, [("TUIDO_IDEA_BATCH".to_string(), b.id.clone())]);
         assert_eq!(r.labels, [("tuido.batch".to_string(), b.id.clone())]);
         let file = s.paths.home.join("ideas").join(format!("{}.md", b.id));
@@ -1077,12 +1093,42 @@ mod ideas {
     }
 
     #[tokio::test]
+    async fn send_from_another_branch_is_refused() {
+        let s = svc(true).await;
+        let (_rx, kx) = repo("branch-x");
+        let (ry, _ky) = repo("branch-y");
+        let mut c = s.client().await;
+        set_notes(&mut c, &kx, "draft").await.unwrap();
+        // The helper would start on branch-y and read another list.
+        let e = c.call("user", send(&ry, &kx)).await.unwrap_err();
+        match e {
+            tuido_core::Error::Service(b) => {
+                assert_eq!(b.code, ErrorCode::Invalid);
+                assert!(
+                    b.message
+                        .ends_with("send ideas from a checkout of branch-x"),
+                    "{}",
+                    b.message
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        let (active, history, _) = ideas_of(&mut c, &kx).await;
+        assert!(active.is_none());
+        assert!(history.is_empty());
+        assert!(s.fake.runs().is_empty());
+        assert!(!s.paths.home.join("ideas").exists());
+        // The draft stays editable.
+        set_notes(&mut c, &kx, "still free").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn send_without_hc_is_invalid() {
         let s = svc(false).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "x").await.unwrap();
-        let e = c.call("user", send(&k)).await.unwrap_err();
+        let e = c.call("user", send(&rp, &k)).await.unwrap_err();
         assert_eq!(code(e), ErrorCode::Invalid);
         let (active, _, hc) = ideas_of(&mut c, &k).await;
         assert!(active.is_none());
@@ -1092,10 +1138,10 @@ mod ideas {
     #[tokio::test]
     async fn send_blank_is_invalid() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "  \n ").await.unwrap();
-        let e = c.call("user", send(&k)).await.unwrap_err();
+        let e = c.call("user", send(&rp, &k)).await.unwrap_err();
         assert_eq!(code(e), ErrorCode::Invalid);
         assert!(s.fake.runs().is_empty());
     }
@@ -1103,11 +1149,11 @@ mod ideas {
     #[tokio::test]
     async fn send_twice_conflicts() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "x").await.unwrap();
-        c.call("user", send(&k)).await.unwrap();
-        let e = c.call("user", send(&k)).await.unwrap_err();
+        c.call("user", send(&rp, &k)).await.unwrap();
+        let e = c.call("user", send(&rp, &k)).await.unwrap_err();
         assert_eq!(code(e), ErrorCode::Conflict);
         assert_eq!(s.fake.runs().len(), 1);
     }
@@ -1115,11 +1161,11 @@ mod ideas {
     #[tokio::test]
     async fn spawn_failure_leaves_no_batch() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "keep me").await.unwrap();
         s.fake.fail_run(true);
-        let e = c.call("user", send(&k)).await.unwrap_err();
+        let e = c.call("user", send(&rp, &k)).await.unwrap_err();
         assert_eq!(code(e), ErrorCode::Internal);
         let (active, history, _) = ideas_of(&mut c, &k).await;
         assert!(active.is_none());
@@ -1135,10 +1181,10 @@ mod ideas {
     #[tokio::test]
     async fn helper_gone_abandons_and_unlocks() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "my draft").await.unwrap();
-        let Response::Ideas { active, .. } = c.call("user", send(&k)).await.unwrap() else {
+        let Response::Ideas { active, .. } = c.call("user", send(&rp, &k)).await.unwrap() else {
             panic!("expected Ideas")
         };
         let b = active.unwrap();
@@ -1181,10 +1227,10 @@ mod ideas {
     #[tokio::test]
     async fn helper_terminal_ends_before_register_abandons() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "draft").await.unwrap();
-        let Response::Ideas { active, .. } = c.call("user", send(&k)).await.unwrap() else {
+        let Response::Ideas { active, .. } = c.call("user", send(&rp, &k)).await.unwrap() else {
             panic!("expected Ideas")
         };
         let b = active.unwrap();
@@ -1218,10 +1264,10 @@ mod ideas {
     #[tokio::test]
     async fn cancel_unlocks() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "draft").await.unwrap();
-        c.call("user", send(&k)).await.unwrap();
+        c.call("user", send(&rp, &k)).await.unwrap();
         let Response::Ideas {
             active, history, ..
         } = c
@@ -1247,10 +1293,10 @@ mod ideas {
     #[tokio::test]
     async fn finish_archives_clears_and_removes_the_file() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "draft").await.unwrap();
-        let Response::Ideas { active, .. } = c.call("user", send(&k)).await.unwrap() else {
+        let Response::Ideas { active, .. } = c.call("user", send(&rp, &k)).await.unwrap() else {
             panic!("expected Ideas")
         };
         let b = active.unwrap();
@@ -1308,10 +1354,10 @@ mod ideas {
     #[tokio::test]
     async fn cancel_by_agent_refused() {
         let s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "draft").await.unwrap();
-        c.call("user", send(&k)).await.unwrap();
+        c.call("user", send(&rp, &k)).await.unwrap();
         let e = c
             .call_as(
                 "claude",
@@ -1321,7 +1367,10 @@ mod ideas {
             .await
             .unwrap_err();
         assert_eq!(code(e), ErrorCode::Invalid);
-        let e = c.call_as("claude", Some("a1"), send(&k)).await.unwrap_err();
+        let e = c
+            .call_as("claude", Some("a1"), send(&rp, &k))
+            .await
+            .unwrap_err();
         assert_eq!(code(e), ErrorCode::Invalid);
         assert!(ideas_of(&mut c, &k).await.0.is_some());
     }
@@ -1329,10 +1378,13 @@ mod ideas {
     #[tokio::test]
     async fn batch_survives_service_restart() {
         let mut s = svc(true).await;
-        let k = key("main");
+        let (rp, k) = repo("main");
         let mut c = s.client().await;
         set_notes(&mut c, &k, "draft").await.unwrap();
-        c.call("user", send(&k)).await.unwrap();
+        let Response::Ideas { active, .. } = c.call("user", send(&rp, &k)).await.unwrap() else {
+            panic!("expected Ideas")
+        };
+        let b = active.unwrap();
         drop(c);
         s.halt().await;
         let _ = std::fs::remove_file(&s.paths.socket);
@@ -1342,5 +1394,59 @@ mod ideas {
         assert_eq!(active.unwrap().status, BatchStatus::Brainstorming);
         let e = set_notes(&mut c, &k, "x").await.unwrap_err();
         assert_eq!(code(e), ErrorCode::Conflict);
+        // The helper (its MCP reconnected) registers, binds and finishes.
+        c.call_as(
+            "claude",
+            Some("h1"),
+            register_helper(&k, "h1", &b.id, Some("t1")),
+        )
+        .await
+        .unwrap();
+        let r = c
+            .call_as(
+                "claude",
+                Some("h1"),
+                Request::FinishIdeas {
+                    summary: "after restart".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.0, Response::IdeasFinished { tasks: 0 });
+        let (active, history, _) = ideas_of(&mut c, &k).await;
+        assert!(active.is_none());
+        assert_eq!(history[0].status, BatchStatus::Archived);
+        set_notes(&mut c, &k, "free").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_abandons_a_batch_whose_helper_never_started() {
+        let mut s = svc(true).await;
+        let (_rp, k) = repo("main");
+        let mut c = s.client().await;
+        set_notes(&mut c, &k, "keep this draft").await.unwrap();
+        drop(c);
+        s.halt().await;
+        let _ = std::fs::remove_file(&s.paths.socket);
+        // The service stopped between creating the batch and hc answering.
+        let id = {
+            let mut store = Store::open(&s.paths.db).unwrap();
+            let old = chrono::Utc::now() - chrono::Duration::seconds(120);
+            store.begin_batch(&k, "user", old).unwrap().id
+        };
+        let ideas = s.paths.home.join("ideas");
+        std::fs::create_dir_all(&ideas).unwrap();
+        let file = ideas.join(format!("{id}.md"));
+        std::fs::write(&file, "keep this draft").unwrap();
+        s.start(true).await;
+        let mut c = s.client().await;
+        let (active, history, _) = ideas_of(&mut c, &k).await;
+        assert!(active.is_none());
+        assert_eq!(history[0].status, BatchStatus::Abandoned);
+        assert_eq!(history[0].summary.as_deref(), Some("spawn failed"));
+        assert!(!file.exists());
+        set_notes(&mut c, &k, "keep this draft, edited")
+            .await
+            .unwrap();
     }
 }

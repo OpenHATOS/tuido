@@ -89,32 +89,39 @@ The user can also hold a resource (shown as `user` in `held_by` and `queue`); ag
 The server sends these instructions to the agent at initialization:
 
 > Call `get_activity` and `list_todos` when you start or resume work. Break
-> work into todos (nest sub-steps with `parent_id`), mark a todo
+> work into todos (nest sub-steps with `parent_id`). Mark a todo
 > `in_progress` before you start it and `done` as soon as it is finished.
 > When you can't proceed, add a todo describing what would unblock it, with
 > `blocks` set to the stuck todo's id; blocked status comes only from these
 > links, and a blocked todo can't be started. Put a todo's detail in
 > `description` and keep `note` to one line. Use `search_todos` before adding
-> a todo that may already exist. Read `get_notes` when you start; the user
-> leaves ideas there. Turn one into a todo when you act on it; don't expect
-> to edit notes. Starting a todo (`in_progress`) claims it for you until you
-> finish it or set it back to `pending`; other agents can't change a todo
-> you've claimed. Lines starting `tuido:` at the end of a reply are notices
-> for you. Before using shared hardware or another exclusive resource,
-> `acquire_resource` it; if queued, do other work until a `tuido:` notice
-> says it's yours. Release it as soon as you're done.
+> a todo that may already exist. Keep the list current; it is how progress is
+> reported. The user's draft ideas live in `get_notes` (read-only for you); a
+> brainstorming agent turns them into tasks, so don't act on them directly
+> unless the user asks. Starting a todo (`in_progress`) claims it for you
+> until you finish it or set it back to `pending`; other agents can't change
+> a todo you've claimed. Lines starting `tuido:` at the end of a reply are
+> notices for you. Before using shared hardware or another exclusive
+> resource, `acquire_resource` it; if queued, do other work until a `tuido:`
+> notice says it's yours. Release it as soon as you're done.
 
-For a brainstorming helper (`TUIDO_IDEA_BATCH` set) the instructions start
-with: "You were started to brainstorm the user's ideas (read them with
+A brainstorming helper (`TUIDO_IDEA_BATCH` set) gets its own text instead: it
+starts with "You were started to brainstorm the user's ideas (read them with
 get_notes) into tasks on this branch, interactively with the user in this
 terminal. Add and update todos; don't start or finish any, and don't change
 todos another agent has claimed. Call finish_ideas with a one-line summary
-when the user is satisfied."
+when the user is satisfied.", followed by the general guidance above without
+the sentences about marking todos `in_progress`/`done`, claims and
+resources.
 
-Sub-agents the helper starts inherit `TUIDO_IDEA_BATCH`, so their `tuido-mcp`
-lists `finish_ideas` and shows the helper preamble too. The service refuses
-their calls (`invalid`): they are unbound, with no batch tied to their own agent,
-so `finish_ideas` and the planner restrictions apply to the helper alone.
+The planner role lasts as long as the agent does. Sub-agents the helper
+starts inherit `TUIDO_IDEA_BATCH`, so their `tuido-mcp` lists `finish_ideas`
+and shows the helper text too. The service treats every agent registered with
+a batch as a planner, bound or not, and even after the batch finished or was
+cancelled: it refuses `in_progress`/`done` and `acquire_resource` (`invalid`).
+Only the agent bound to the batch (the first to register) can call
+`finish_ideas`; a call after the batch ended gets `this brainstorm was
+cancelled by the user` or `this brainstorm already ended`.
 
 ## Attribution
 

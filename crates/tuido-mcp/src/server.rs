@@ -28,26 +28,50 @@ use tuido_core::tree::{TodoNode, build_tree};
 
 use crate::actor::resolve_actor;
 
-const INSTRUCTIONS: &str = "tuido is a shared todo list for the git repository and branch this \
+/// The start of the instructions, shared by every agent.
+macro_rules! intro {
+    () => {
+        "tuido is a shared todo list for the git repository and branch this \
 server was started in; the user watches it live in a terminal pane, and the next agent on this \
 branch reads it to pick up where you left off. Call get_activity and list_todos when you start or \
-resume work. Break work into todos (nest sub-steps with parent_id), mark a todo in_progress before \
-you start it and done as soon as it is finished. When you can't proceed, add a todo describing \
-what would unblock it, with blocks set to the stuck todo's id; blocked status comes only from \
-these links, and a blocked todo can't be started. Put a todo's detail in description and keep \
-note to one line. Use search_todos before adding a todo that may already exist. Keep the list \
-current; it is how progress is reported. Read get_notes when you start; the user leaves ideas \
-there. Turn one into a todo when you act on it; don't expect to edit notes. Starting a todo \
-(in_progress) claims it for you until you finish it or set it back to pending; other agents can't \
-change a todo you've claimed. Lines starting 'tuido:' at the end of a reply are notices for you. \
-Before using shared hardware or another exclusive resource, acquire_resource it; if queued, do \
-other work until a 'tuido:' notice says it's yours. Release it as soon as you're done.";
+resume work. Break work into todos (nest sub-steps with parent_id). "
+    };
+}
 
-/// Added to the instructions of a brainstorming helper (`TUIDO_IDEA_BATCH`).
-const HELPER_PREAMBLE: &str = "You were started to brainstorm the user's ideas (read them with \
-get_notes) into tasks on this branch, interactively with the user in this terminal. Add and \
-update todos; don't start or finish any, and don't change todos another agent has claimed. Call \
-finish_ideas with a one-line summary when the user is satisfied. ";
+/// What follows the start/finish rules, shared by every agent.
+macro_rules! middle {
+    () => {
+        "When you can't proceed, add a todo describing what would unblock it, with blocks set to \
+the stuck todo's id; blocked status comes only from these links, and a blocked todo can't be \
+started. Put a todo's detail in description and keep note to one line. Use search_todos before \
+adding a todo that may already exist. Keep the list current; it is how progress is reported. The \
+user's draft ideas live in get_notes (read-only for you); a brainstorming agent turns them into \
+tasks, so don't act on them directly unless the user asks. "
+    };
+}
+
+const INSTRUCTIONS: &str = concat!(
+    intro!(),
+    "Mark a todo in_progress before you start it and done as soon as it is finished. ",
+    middle!(),
+    "Starting a todo (in_progress) claims it for you until you finish it or set it back to \
+pending; other agents can't change a todo you've claimed. Lines starting 'tuido:' at the end of a \
+reply are notices for you. Before using shared hardware or another exclusive resource, \
+acquire_resource it; if queued, do other work until a 'tuido:' notice says it's yours. Release it \
+as soon as you're done."
+);
+
+/// A brainstorming helper (`TUIDO_IDEA_BATCH`) plans: no start/finish, claim
+/// or resource sentences.
+const HELPER_INSTRUCTIONS: &str = concat!(
+    "You were started to brainstorm the user's ideas (read them with get_notes) into tasks on \
+this branch, interactively with the user in this terminal. Add and update todos; don't start or \
+finish any, and don't change todos another agent has claimed. Call finish_ideas with a one-line \
+summary when the user is satisfied. ",
+    intro!(),
+    middle!(),
+    "Lines starting 'tuido:' at the end of a reply are notices for you."
+);
 
 /// Status values accepted by the tools.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -956,9 +980,9 @@ impl TuidoMcp {
 impl ServerHandler for TuidoMcp {
     fn get_info(&self) -> ServerConfig {
         let text = if self.helper {
-            format!("{HELPER_PREAMBLE}{INSTRUCTIONS}")
+            HELPER_INSTRUCTIONS
         } else {
-            INSTRUCTIONS.to_string()
+            INSTRUCTIONS
         };
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_instructions(text)
@@ -1125,7 +1149,9 @@ mod tests {
 
     #[test]
     fn instructions_mention_notes() {
-        assert!(INSTRUCTIONS.contains("Read get_notes when you start"));
+        let want = "The user's draft ideas live in get_notes (read-only for you); a brainstorming agent turns them into tasks, so don't act on them directly unless the user asks.";
+        assert!(INSTRUCTIONS.contains(want));
+        assert!(HELPER_INSTRUCTIONS.contains(want));
     }
 
     #[test]

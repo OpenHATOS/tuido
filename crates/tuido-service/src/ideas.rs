@@ -321,6 +321,27 @@ impl Store {
         Ok(b)
     }
 
+    /// Abandon ("spawn failed") every brainstorming batch with no helper
+    /// terminal and no helper agent that started more than `older_than` ago.
+    pub fn abandon_unspawned(
+        &mut self,
+        now: DateTime<Utc>,
+        older_than: std::time::Duration,
+    ) -> Result<Vec<IdeaBatch>> {
+        let cutoff = now - chrono::Duration::from_std(older_than).unwrap_or_default();
+        let ids: Vec<String> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id FROM idea_batches WHERE status = 'brainstorming' \
+                 AND helper_terminal IS NULL AND helper_agent_id IS NULL AND started_at < ?",
+            )?;
+            stmt.query_map([cutoff], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        ids.iter()
+            .map(|id| self.abandon_batch(id, "spawn failed", now))
+            .collect()
+    }
+
     /// The batch currently brainstorming on this list, if any.
     pub fn active_batch(&self, key: &ListKey) -> Result<Option<IdeaBatch>> {
         let id: Option<String> = self
@@ -357,6 +378,38 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// The idea batch this agent registered with (its `TUIDO_IDEA_BATCH`),
+    /// whatever has become of the batch: the planner role outlives it.
+    pub fn agent_idea_batch(&self, agent_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT idea_batch FROM agents WHERE id = ?",
+                [agent_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// `None` while the batch is brainstorming (or unknown); once it ended,
+    /// `Some(reason)` where the reason is the abandon reason, if any.
+    pub fn batch_end(&self, batch_id: &str) -> Result<Option<Option<String>>> {
+        let row: Option<(String, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT status, summary FROM idea_batches WHERE id = ?",
+                [batch_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((s, summary)) if s == "abandoned" => Some(summary),
+            Some((s, _)) if s == "archived" => Some(None),
+            _ => None,
+        })
     }
 
     /// Finished batches (archived or abandoned), newest first.
@@ -609,6 +662,30 @@ mod tests {
         };
         assert_eq!(title(&kept), Some(Some("kept".to_string())));
         assert_eq!(title(&gone), Some(None));
+    }
+
+    #[test]
+    fn abandon_unspawned_takes_only_old_batches_without_a_helper() {
+        let (_t, mut s) = store();
+        with_draft(&mut s, "old", "a");
+        with_draft(&mut s, "fresh", "b");
+        with_draft(&mut s, "attached", "c");
+        let old = s.begin_batch(&key("old"), "user", t0()).unwrap();
+        let attached = s.begin_batch(&key("attached"), "user", t0()).unwrap();
+        s.attach_helper(&attached.id, "t1", None).unwrap();
+        let fresh = s
+            .begin_batch(&key("fresh"), "user", t1() - chrono::Duration::seconds(10))
+            .unwrap();
+        let ended = s
+            .abandon_unspawned(t1(), std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].id, old.id);
+        assert_eq!(ended[0].summary.as_deref(), Some("spawn failed"));
+        assert!(s.active_batch(&key("old")).unwrap().is_none());
+        assert!(s.active_batch(&key("fresh")).unwrap().is_some());
+        assert!(s.active_batch(&key("attached")).unwrap().is_some());
+        let _ = fresh;
     }
 
     #[test]

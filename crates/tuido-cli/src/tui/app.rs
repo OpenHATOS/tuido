@@ -337,6 +337,12 @@ pub struct App {
     pub past: Option<Past>,
     /// Send was confirmed; it goes out when the pending notes save lands.
     send_wait: bool,
+    /// `SendIdeas` went out and its reply hasn't arrived: the draft stays
+    /// read-only meanwhile.
+    send_inflight: bool,
+    /// A status line that is not an error (hints, unlock news); cleared by
+    /// the next key like `message`.
+    pub notice: Option<String>,
     /// Live agents of this list, for the header strip.
     pub agents: Vec<Agent>,
     /// Every shared resource, for the resources strip and the `R` picker.
@@ -402,6 +408,8 @@ impl App {
             hc_available: false,
             past: None,
             send_wait: false,
+            send_inflight: false,
+            notice: None,
             agents: Vec::new(),
             resources: Vec::new(),
             quit_anyway: false,
@@ -430,6 +438,19 @@ impl App {
             || self.prompting()
             || self.notes.editing()
             || self.search_query_typed()
+            || self.held_notes()
+    }
+
+    /// Text typed before a brainstorm locked the draft, which can't be saved
+    /// until it unlocks.
+    pub fn held_notes(&self) -> bool {
+        self.ideas.is_some() && self.notes.dirty()
+    }
+
+    /// The draft can't be edited: a batch holds it, or a Send is under way
+    /// (confirmed, saving first, or waiting for the service's reply).
+    fn draft_locked(&self) -> bool {
+        self.ideas.is_some() || self.send_wait || self.send_inflight
     }
 
     fn search_query_typed(&self) -> bool {
@@ -464,6 +485,7 @@ impl App {
             && !self.prompting()
             && !self.notes.editing()
             && !self.search_query_typed()
+            && !self.held_notes()
         {
             self.restart_pending = false;
             true
@@ -622,6 +644,7 @@ impl App {
             return Some(Action::Quit);
         }
         self.message = None;
+        self.notice = None;
         self.restart_held = false;
         if self.stack.is_empty() && self.tab == Tab::Ideas && self.mode == Mode::Normal {
             return self.notes_key(key, now);
@@ -700,7 +723,7 @@ impl App {
     /// while editing, every key goes to the editor; while a batch is being
     /// brainstormed the draft is read-only.
     fn notes_key(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
-        if self.notes.loaded && self.notes.editing() && self.ideas.is_none() {
+        if self.notes.loaded && self.notes.editing() && !self.draft_locked() {
             self.notes.key(key, now);
             return None;
         }
@@ -716,8 +739,8 @@ impl App {
             KeyCode::Char('p') => self.toggle_past(),
             KeyCode::Char('o') if self.ideas.is_some() => self.show_attach(),
             KeyCode::Char('c') if self.ideas.is_some() => self.mode = Mode::ConfirmCancelIdeas,
-            KeyCode::Esc if self.ideas.is_none() && self.notes.loaded => self.ask_send(),
-            _ if self.notes.loaded && self.ideas.is_none() => self.notes.key(key, now),
+            KeyCode::Esc if !self.draft_locked() && self.notes.loaded => self.ask_send(),
+            _ if self.notes.loaded && !self.draft_locked() => self.notes.key(key, now),
             _ => {}
         }
         None
@@ -765,17 +788,27 @@ impl App {
     /// Send the draft: after the notes save in flight (or needed) lands, so
     /// the batch snapshots what was typed.
     fn begin_send(&mut self) -> Option<Action> {
+        // A batch started meanwhile (the prompt is stale): nothing to send.
+        if self.ideas.is_some() {
+            return None;
+        }
         if self.notes.dirty() || self.notes.saving.is_some() {
             self.send_wait = true;
             return self.take_save();
         }
+        self.send_inflight = true;
         Some(Action::SendIdeas)
+    }
+
+    /// A Send failed before any reply: the draft is editable again.
+    pub fn send_failed(&mut self) {
+        self.send_inflight = false;
     }
 
     /// `[open]`: tuido doesn't focus herdr panes; say how.
     fn show_attach(&mut self) {
         if let Some(b) = &self.ideas {
-            self.message = Some(format!("hc attach {}", helper_name(&b.id)));
+            self.notice = Some(format!("hc attach {}", helper_name(&b.id)));
         }
     }
 
@@ -790,8 +823,18 @@ impl App {
     ) -> Option<Action> {
         let was = self.ideas.take();
         let was_locked = was.is_some();
+        let changed = was.as_ref().map(|b| &b.id) != active.as_ref().map(|b| &b.id);
         self.ideas = active;
         self.hc_available = hc;
+        // Whatever was waiting on the old state is stale: a confirmation
+        // asked about another batch (or none), and a Send has its answer.
+        self.send_inflight = false;
+        if changed {
+            self.send_wait = false;
+            if matches!(self.mode, Mode::ConfirmSend | Mode::ConfirmCancelIdeas) {
+                self.mode = Mode::Normal;
+            }
+        }
         self.history = history;
         if let Some(p) = self.past.as_mut() {
             p.selected = p.selected.min(self.history.len().saturating_sub(1));
@@ -805,7 +848,7 @@ impl App {
             && let Some(b) = self.history.iter().find(|b| b.id == was.id)
             && b.status == BatchStatus::Abandoned
         {
-            self.message = Some(if b.summary.as_deref() == Some("cancelled") {
+            self.notice = Some(if b.summary.as_deref() == Some("cancelled") {
                 "brainstorm cancelled — draft unlocked".into()
             } else {
                 "brainstorm ended without finishing — draft unlocked".into()
@@ -820,7 +863,7 @@ impl App {
 
     /// The `[ Send ▸ ]` button: no confirm.
     fn click_send(&mut self) -> Option<Action> {
-        if self.ideas.is_some() || self.notes.text().trim().is_empty() {
+        if self.draft_locked() || self.notes.text().trim().is_empty() {
             return None;
         }
         if !self.hc_available {
@@ -879,6 +922,7 @@ impl App {
         }
         if self.send_wait && !self.notes.dirty() {
             self.send_wait = false;
+            self.send_inflight = true;
             return Some(Action::SendIdeas);
         }
         None
@@ -1274,7 +1318,7 @@ impl App {
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let down = ev.kind == MouseEventKind::ScrollDown;
                 if target == Some(Target::Editor) {
-                    if self.notes.loaded && self.ideas.is_none() {
+                    if self.notes.loaded && !self.draft_locked() {
                         self.notes.mouse(ev);
                     }
                     return None;
@@ -1283,7 +1327,7 @@ impl App {
                 None
             }
             _ => {
-                if target == Some(Target::Editor) && self.notes.loaded && self.ideas.is_none() {
+                if target == Some(Target::Editor) && self.notes.loaded && !self.draft_locked() {
                     self.notes.mouse(ev);
                 }
                 None
@@ -1388,7 +1432,7 @@ impl App {
                 }
             }
             Target::Editor => {
-                if self.notes.loaded && self.ideas.is_none() {
+                if self.notes.loaded && !self.draft_locked() {
                     self.notes.mouse(ev);
                 }
             }
@@ -3088,7 +3132,7 @@ mod tests {
         assert_eq!(app.mode, Mode::Normal, "no send while locked");
         // [open] shows the attach command in the status line.
         assert_eq!(press(&mut app, KeyCode::Char('o')), None);
-        assert_eq!(app.message.as_deref(), Some("hc attach tuido-ideas-abcdef"));
+        assert_eq!(app.notice.as_deref(), Some("hc attach tuido-ideas-abcdef"));
         // An insert mode left over from before the lock is dropped.
         let mut app = on_ideas("a");
         press(&mut app, KeyCode::Char('i'));
@@ -3151,8 +3195,103 @@ mod tests {
         lock(&mut app);
         assert_eq!(app.save_deadline(), None);
         let done = batch("01HXYZABCDEF", BatchStatus::Archived, Some("done"));
-        // Archived: the draft was cleared by the service; nothing local wins.
+        // Archived: the service cleared the draft, but the unsaved local
+        // edit is kept and saved.
         assert_eq!(app.set_ideas(None, vec![done], true), save("a"));
+    }
+
+    #[test]
+    fn a_lock_arriving_during_send_confirmation_drops_the_prompt() {
+        let mut app = on_ideas("an idea");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::ConfirmSend);
+        lock(&mut app);
+        assert_eq!(app.mode, Mode::Normal, "the stale prompt is gone");
+        assert_eq!(press(&mut app, KeyCode::Char('y')), None);
+        let gone = batch("01HXYZABCDEF", BatchStatus::Abandoned, Some("helper gone"));
+        app.set_ideas(None, vec![gone], true);
+        assert_eq!(press(&mut app, KeyCode::Char('y')), None, "still nothing");
+        // Even a prompt that survived (set directly) sends nothing while locked.
+        lock(&mut app);
+        app.mode = Mode::ConfirmSend;
+        assert_eq!(press(&mut app, KeyCode::Char('y')), None);
+    }
+
+    #[test]
+    fn a_lock_clears_a_send_waiting_for_its_save() {
+        let mut app = on_ideas("");
+        let t0 = Instant::now();
+        type_at(&mut app, "ix", t0);
+        at(&mut app, KeyCode::Esc, t0);
+        at(&mut app, KeyCode::Esc, t0);
+        assert_eq!(at(&mut app, KeyCode::Char('y'), t0), save("x"));
+        lock(&mut app);
+        assert_eq!(app.notes_saved("x".into(), Some(chrono::Utc::now())), None);
+    }
+
+    #[test]
+    fn a_cancel_prompt_does_not_outlive_its_batch() {
+        let mut app = on_ideas("an idea");
+        lock(&mut app);
+        press(&mut app, KeyCode::Char('c'));
+        assert_eq!(app.mode, Mode::ConfirmCancelIdeas);
+        // The same batch refetched: the prompt stays.
+        lock(&mut app);
+        assert_eq!(app.mode, Mode::ConfirmCancelIdeas);
+        // It ended meanwhile: the prompt goes.
+        let done = batch("01HXYZABCDEF", BatchStatus::Archived, Some("done"));
+        app.set_ideas(None, vec![done], true);
+        assert_eq!(app.mode, Mode::Normal);
+        // A different batch replaced it: the prompt is dropped as well.
+        lock(&mut app);
+        press(&mut app, KeyCode::Char('c'));
+        let other = batch("01HOTHERBATCH", BatchStatus::Brainstorming, None);
+        app.set_ideas(Some(other), vec![], true);
+        assert_eq!(app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn text_held_by_the_lock_defers_a_restart() {
+        let mut app = on_ideas("");
+        let t0 = Instant::now();
+        type_at(&mut app, "ia", t0);
+        at(&mut app, KeyCode::Esc, t0);
+        assert!(!app.held_notes());
+        lock(&mut app);
+        assert!(app.held_notes());
+        assert_eq!(app.restart_requested(), None, "held text counts as typing");
+        assert!(!app.take_due_restart());
+        let gone = batch("01HXYZABCDEF", BatchStatus::Abandoned, Some("helper gone"));
+        assert_eq!(app.set_ideas(None, vec![gone], true), save("a"));
+        assert!(!app.held_notes());
+        assert!(app.take_due_restart());
+    }
+
+    #[test]
+    fn the_editor_is_read_only_from_confirmation_until_the_reply() {
+        let mut app = on_ideas("");
+        let t0 = Instant::now();
+        type_at(&mut app, "ix", t0);
+        at(&mut app, KeyCode::Esc, t0);
+        at(&mut app, KeyCode::Esc, t0);
+        assert_eq!(at(&mut app, KeyCode::Char('y'), t0), save("x"));
+        // Waiting for the save: typing goes nowhere.
+        type_at(&mut app, "iA", t0);
+        assert_eq!(app.notes.text(), "x");
+        assert_eq!(
+            app.notes_saved("x".into(), Some(chrono::Utc::now())),
+            Some(Action::SendIdeas)
+        );
+        // SendIdeas is out: still read-only, and a second Send is refused.
+        type_at(&mut app, "iB", t0);
+        assert_eq!(app.notes.text(), "x");
+        assert!(!app.notes.editing());
+        area(&mut app, 3, Target::IdeasSend);
+        assert_eq!(click(&mut app, 1, 3, Instant::now()), None);
+        // The reply (here: no batch) or a failure frees it.
+        app.send_failed();
+        type_at(&mut app, "iC", t0);
+        assert_eq!(app.notes.text(), "Cx");
     }
 
     #[test]
@@ -3162,9 +3301,10 @@ mod tests {
         let gone = batch("01HXYZABCDEF", BatchStatus::Abandoned, Some("helper gone"));
         app.set_ideas(None, vec![gone], true);
         assert_eq!(
-            app.message.as_deref(),
+            app.notice.as_deref(),
             Some("brainstorm ended without finishing — draft unlocked")
         );
+        assert_eq!(app.message, None, "news, not an error");
         assert!(app.ideas.is_none());
         // An archive is no such thing.
         let mut app = on_ideas("an idea");

@@ -22,8 +22,8 @@ position) picks another branch of the same repository.
 | `tuido agents [--all]` | one line per agent working in this list: `<label>  <actor>  <state or ->  <branch>  seen 12s ago` (`no agents` when none); `--all` includes agents that are gone |
 | `tuido unclaim <id>` | release an agent's claim on a todo (the status stays); prints `unclaimed <short id>  <title>` |
 | `tuido ideas` (alias `notes`) | print this branch's ideas draft (the notes document); while a brainstorm is running, a last line `brainstorming in <where>` |
-| `tuido ideas edit` | open the draft in `$EDITOR`; prints `notes saved` if changed (refused with `conflict` while a brainstorm runs) |
-| `tuido ideas send` | send the draft to a new brainstorming agent started in the current directory (needs hc); prints `sent to a brainstorming agent in <where>; hc attach <name>`. Fails with `tuido: … sending ideas needs hc` without hc, `nothing to send` for a blank draft |
+| `tuido ideas edit` | open the draft in `$EDITOR`; prints `notes saved` if changed. While a brainstorm runs it stops before opening the editor with `ideas are being brainstormed in <where>`; if saving fails after editing, the text is kept in a file and its path is in the error |
+| `tuido ideas send` | send the draft to a new brainstorming agent started in the current directory (needs hc); prints `sent to a brainstorming agent in <where>; hc attach <name>`. Fails with `tuido: … sending ideas needs hc` without hc, `nothing to send` for a blank draft, `send ideas from a checkout of <branch>` when the current directory is on another list than the draft's. Prints `brainstorm ended right away — draft unlocked` if the helper was already gone |
 | `tuido ideas cancel` | abandon the running brainstorm; the draft is unlocked unchanged (`brainstorm cancelled; draft unlocked`) |
 | `tuido ideas history [-n N]` | past brainstorms, newest first (default 10): `<time>  <archived\|abandoned>  <summary>  (N tasks)`, or `no past ideas` |
 | `tuido resources` | shared resources (global, not per list), one line each: `<name>  <held>/<slots>  <holders>  [N queued]`, holders as `<label>: <purpose> (<age>)` or `free` (`no resources` when none) |
@@ -145,10 +145,18 @@ in the status line (tuido doesn't focus herdr panes itself). `[cancel]` (or
 unlocked with its text unchanged. When the helper finishes, the draft is
 cleared. If the helper went away without finishing, the status line says
 `brainstorm ended without finishing — draft unlocked` (or `brainstorm
-cancelled — draft unlocked` after a cancel). While locked, autosave is
+cancelled — draft unlocked` after a cancel); these and the `[open]` hint are
+shown in yellow, not as errors. While locked, autosave is
 suspended; text typed but not yet saved when the lock appeared is saved once,
-after the batch ends. Both confirmations count as typing for a deferred
-restart.
+after the batch ends. A save the service refuses with `conflict` (a batch this
+pane hadn't heard of yet) is not retried on a timer: it waits for the unlock.
+Quitting with such held text says `unsaved ideas can't be saved while
+brainstorming — q again quits anyway`, and a self-restart waits until the
+text is saved. A confirmation asked before the lock appeared (or about a batch
+that has since ended or been replaced) is dropped when the batch changes, so a
+stale `y` sends or cancels nothing. From the Send confirmation until the
+service answers, the draft is read-only. Both confirmations count as typing
+for a deferred restart.
 
 **Past.** `p` or a click on `past (N)` lists archived and abandoned batches,
 newest first: `<time>  <status>  <summary>  (N tasks)` (an abandoned batch's

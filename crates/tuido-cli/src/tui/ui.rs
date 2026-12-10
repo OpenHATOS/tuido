@@ -353,6 +353,11 @@ fn past_line(b: &IdeaBatch) -> String {
     )
 }
 
+/// First row of the past list to show so `selected` stays in view.
+fn past_offset(selected: usize, height: usize) -> usize {
+    (selected + 1).saturating_sub(height.max(1))
+}
+
 /// The `past (N)` list, or one batch read-only with its tasks.
 fn render_past(frame: &mut Frame, app: &App, p: &Past, area: Rect, hits: &mut HitMap) {
     let dim = Style::new().fg(Color::DarkGray);
@@ -387,8 +392,15 @@ fn render_past(frame: &mut Frame, app: &App, p: &Past, area: Rect, hits: &mut Hi
         frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
         return;
     }
-    for (i, b) in app.history.iter().enumerate().take(area.height as usize) {
-        let row = Rect::new(area.x, area.y + i as u16, area.width, 1);
+    let offset = past_offset(p.selected, area.height as usize);
+    for (i, b) in app
+        .history
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(area.height as usize)
+    {
+        let row = Rect::new(area.x, area.y + (i - offset) as u16, area.width, 1);
         hits.push(row, Target::PastRow(i));
         let style = if i == p.selected {
             Style::new().add_modifier(Modifier::REVERSED)
@@ -463,6 +475,18 @@ pub fn footer_line<'a>(app: &App, hint: &'a str) -> Line<'a> {
         // A held restart (after a failed save) keeps the error in view.
         (Mode::Normal, Some(msg)) => {
             let mut spans = vec![Span::styled(msg.clone(), Style::new().fg(Color::Red))];
+            if let Some(p) = pending {
+                spans.push(Span::raw("  "));
+                spans.push(p);
+            }
+            Line::from(spans)
+        }
+        // News that is not an error: yellow, in place of the hint.
+        (Mode::Normal, None) if app.notice.is_some() => {
+            let mut spans = vec![Span::styled(
+                app.notice.clone().unwrap_or_default(),
+                Style::new().fg(Color::Yellow),
+            )];
             if let Some(p) = pending {
                 spans.push(Span::raw("  "));
                 spans.push(p);
@@ -757,6 +781,16 @@ fn descendants(n: &TodoNode) -> usize {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn past_list_scrolls_to_keep_the_selection_in_view() {
+        use super::past_offset;
+        assert_eq!(past_offset(0, 5), 0);
+        assert_eq!(past_offset(4, 5), 0);
+        assert_eq!(past_offset(5, 5), 1);
+        assert_eq!(past_offset(9, 5), 5);
+        assert_eq!(past_offset(3, 0), 3, "a zero-height area never panics");
+    }
+
     use super::*;
     use crate::tui::app::fixtures::{key, sample};
     use crate::tui::app::{App, Connection};

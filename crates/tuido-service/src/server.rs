@@ -40,6 +40,8 @@ pub struct State {
     pub(crate) herdr: Option<Arc<dyn Herdr>>,
     /// Batch files and the helper command; `None` means sending ideas is off.
     pub(crate) ideas: Option<crate::ideas::IdeasSetup>,
+    /// Which list a directory belongs to (git); tests swap it.
+    pub(crate) resolve_cwd: fn(&Path) -> ListKey,
     /// Short-lived helper tasks (hc lookups, nudge attempts); `serve` stops
     /// them before it returns so none keeps the store open.
     tasks: Mutex<JoinSet<()>>,
@@ -57,6 +59,7 @@ impl State {
             events: broadcast::channel(256).0,
             herdr,
             ideas: None,
+            resolve_cwd: tuido_core::context::resolve,
             tasks: Mutex::new(JoinSet::new()),
             metrics: Metrics::new(&opentelemetry::global::meter("tuido-service")),
         }
@@ -65,6 +68,12 @@ impl State {
     /// Enable sending ideas: batch files go in `setup.dir`.
     pub fn with_ideas(mut self, setup: Option<crate::ideas::IdeasSetup>) -> State {
         self.ideas = setup;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_cwd_resolver(mut self, f: fn(&Path) -> ListKey) -> State {
+        self.resolve_cwd = f;
         self
     }
 
@@ -170,6 +179,7 @@ pub async fn serve(
 ) -> Result<Stop, ServiceError> {
     let state =
         Arc::new(State::with_herdr(store, options.herdr.clone()).with_ideas(options.ideas.clone()));
+    abandon_unspawned_batches(&state);
     // Aborted on every way out, so the GC and watcher never outlive `serve`.
     let mut gc = AbortOnDrop(Some(tokio::spawn(crate::liveness::gc_loop(
         state.clone(),
@@ -191,6 +201,32 @@ pub async fn serve(
     state.stop_tasks().await;
     result
 }
+
+/// A batch whose helper was never started (the service stopped between
+/// creating it and hc answering) would lock its draft for good: end those
+/// at startup, as the spawn failures they are.
+fn abandon_unspawned_batches(state: &State) {
+    let ended = {
+        let Ok(mut store) = state.store.lock() else {
+            return;
+        };
+        match store.abandon_unspawned(Utc::now(), UNSPAWNED_AFTER) {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!(code = e.code().as_str(), "unspawned batches not checked");
+                return;
+            }
+        }
+    };
+    for b in ended {
+        tracing::info!(batch = %b.id, "idea batch abandoned: its helper never started");
+        crate::ideas::remove_batch_file(state.ideas.as_ref(), &b.id);
+    }
+}
+
+/// How long a batch may have neither a terminal nor an agent before startup
+/// gives up on it.
+const UNSPAWNED_AFTER: Duration = Duration::from_secs(60);
 
 async fn accept_until(
     listener: &UnixListener,
@@ -596,12 +632,27 @@ struct Hc {
 /// The message for a brainstorming helper that tries to start or finish work.
 const HELPER_PLANS: &str = "brainstorming agents plan; they don't start or finish todos";
 
-/// Refuse `what` from a brainstorming helper (the agent bound to a batch).
+/// Refuse `what` from a brainstorming helper: any agent registered with an
+/// idea batch, bound or not, finished or not. The planner role is for life.
 fn refuse_helper(store: &Store, caller: Caller<'_>, msg: &str) -> Result<(), ServiceError> {
     match caller.agent {
-        Some(a) if store.batch_for_agent(a)?.is_some() => Err(ServiceError::Invalid(msg.into())),
+        Some(a) if store.agent_idea_batch(a)?.is_some() => Err(ServiceError::Invalid(msg.into())),
         _ => Ok(()),
     }
+}
+
+/// Why `agent` can't finish: its batch ended (cancelled or otherwise), or it
+/// is no brainstorming helper at all.
+fn finish_refusal(store: &Store, agent: &str) -> Result<ServiceError, ServiceError> {
+    let ended = match store.agent_idea_batch(agent)? {
+        Some(b) => store.batch_end(&b)?,
+        None => None,
+    };
+    Ok(ServiceError::Invalid(match ended {
+        Some(Some(r)) if r == "cancelled" => "this brainstorm was cancelled by the user".into(),
+        Some(_) => "this brainstorm already ended".into(),
+        None => "only a brainstorming agent can finish ideas".into(),
+    }))
 }
 
 /// Record that the caller's batch (if it is a helper) touched todo `id`. The
@@ -953,14 +1004,17 @@ fn execute(
         ),
         Request::FinishIdeas { summary } => {
             // The summary is free text: stored, never logged.
-            let batch = caller
-                .agent
-                .map(|a| store.batch_for_agent(a))
-                .transpose()?
-                .flatten()
-                .ok_or_else(|| {
-                    ServiceError::Invalid("only a brainstorming agent can finish ideas".into())
-                })?;
+            let batch = match caller.agent {
+                Some(a) => match store.batch_for_agent(a)? {
+                    Some(b) => b,
+                    None => return Err(finish_refusal(store, a)?),
+                },
+                None => {
+                    return Err(ServiceError::Invalid(
+                        "only a brainstorming agent can finish ideas".into(),
+                    ));
+                }
+            };
             let (b, n) = store.finish_batch(&batch, &summary, Utc::now())?;
             tracing::info!(batch = %b.id, tasks = n, "idea batch finished");
             fx.batch_files.push(b.id);
@@ -1089,6 +1143,20 @@ async fn send_ideas(
         .config
         .helper_argv(Path::new("batch.md"), "batch")
         .map_err(|e| ServiceError::Invalid(e.to_string()))?;
+    // The helper reads the draft of the list its own checkout resolves to:
+    // refuse a send whose cwd is on another list. git runs here, without
+    // the store lock.
+    let resolve = state.resolve_cwd;
+    let cwd_for_key = cwd.clone();
+    let there = tokio::task::spawn_blocking(move || resolve(&cwd_for_key))
+        .await
+        .map_err(|_| ServiceError::Invalid("could not resolve the working directory".into()))?;
+    if there != key {
+        let want = key.branch.as_deref().unwrap_or("this directory");
+        return Err(ServiceError::Invalid(format!(
+            "send ideas from a checkout of {want}"
+        )));
+    }
     let batch = lock_store(state)?.begin_batch(&key, actor, Utc::now())?;
     tracing::info!(batch = %batch.id, bytes = batch.body.len(), "idea batch started");
     // The draft is locked from here on: tell the TUIs now.
@@ -1159,7 +1227,17 @@ async fn send_ideas(
             publish_ideas(state, &key);
             return Ok(resp);
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            // Without a recorded terminal nothing could ever end the batch.
+            tracing::warn!(batch = %batch.id, code = e.code().as_str(), "could not record the helper");
+            if let Err(a) = lock_store(state)?.abandon_batch(&batch.id, "spawn failed", Utc::now())
+            {
+                tracing::warn!(batch = %batch.id, code = a.code().as_str(), "abandon failed");
+            }
+            crate::ideas::remove_batch_file(Some(&setup), &batch.id);
+            publish_ideas(state, &key);
+            return Err(e);
+        }
     }
 
     // `where` is a nicety for the lock message; an hc failure just omits it.
@@ -2079,7 +2157,9 @@ mod tests {
             dir: t.path().join("ideas"),
             config: tuido_core::config::IdeasConfig::default(),
         };
-        let state = State::with_herdr(store, Some(herdr)).with_ideas(Some(setup));
+        let state = State::with_herdr(store, Some(herdr))
+            .with_ideas(Some(setup))
+            .with_cwd_resolver(|_| key());
         (t, fake, Arc::new(state))
     }
 
@@ -2533,5 +2613,127 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+    fn finish_req() -> Request {
+        Request::FinishIdeas {
+            summary: "done".into(),
+        }
+    }
+
+    fn msg_of(r: &Reply) -> String {
+        match &r.body {
+            ReplyBody::Err(e) => e.message.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn helper_stays_a_planner_after_finish() {
+        let (_t, _fake, state) = ideas_state();
+        start_helper(&state, "h1").await;
+        let todo = user_todo(&state, "Existing");
+        body_ok(handle(&state, as_agent(finish_req(), "h1")));
+        assert!(active_of(&state).is_none());
+
+        let start = Request::UpdateTodo {
+            key: key(),
+            id: todo,
+            title: None,
+            note: None,
+            status: Some(Status::InProgress),
+            url: None,
+            description: None,
+        };
+        let r = handle(&state, as_agent(start, "h1"));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+        assert!(
+            msg_of(&r).ends_with("brainstorming agents plan; they don't start or finish todos"),
+            "{}",
+            msg_of(&r)
+        );
+        let acquire = Request::AcquireResource {
+            name: "pi".into(),
+            purpose: None,
+        };
+        let r = handle(&state, as_agent(acquire, "h1"));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+        assert!(
+            msg_of(&r).ends_with("brainstorming agents plan; they don't acquire resources"),
+            "{}",
+            msg_of(&r)
+        );
+    }
+
+    #[tokio::test]
+    async fn unbound_sub_agent_of_the_helper_is_refused_too() {
+        let (_t, _fake, state) = ideas_state();
+        let batch = start_helper(&state, "h1").await;
+        let todo = user_todo(&state, "Existing");
+        // A sub-agent inherits TUIDO_IDEA_BATCH: it registers with the batch
+        // but never gets bound (the helper holds the binding).
+        let reg = Request::RegisterAgent {
+            agent_id: "sub".into(),
+            key: key(),
+            pid: 1,
+            host_pid: std::process::id(),
+            hc_terminal: None,
+            idea_batch: Some(batch),
+        };
+        body_ok(handle(&state, as_agent(reg, "sub")));
+        let start = Request::UpdateTodo {
+            key: key(),
+            id: todo,
+            title: None,
+            note: None,
+            status: Some(Status::Done),
+            url: None,
+            description: None,
+        };
+        let r = handle(&state, as_agent(start, "sub"));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+        assert!(msg_of(&r).ends_with("they don't start or finish todos"));
+    }
+
+    #[tokio::test]
+    async fn finish_after_the_batch_ended_says_why() {
+        let (_t, _fake, state) = ideas_state();
+        let batch = start_helper(&state, "h1").await;
+        body_ok(handle(
+            &state,
+            env(Request::CancelIdeas { key: key() }, None),
+        ));
+        let r = handle(&state, as_agent(finish_req(), "h1"));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+        assert!(msg_of(&r).ends_with("this brainstorm was cancelled by the user"));
+
+        // Another batch that was archived or abandoned some other way.
+        let (_t2, _f2, state2) = ideas_state();
+        start_helper(&state2, "h2").await;
+        body_ok(handle(&state2, as_agent(finish_req(), "h2")));
+        let r = handle(&state2, as_agent(finish_req(), "h2"));
+        assert!(msg_of(&r).ends_with("this brainstorm already ended"));
+        let _ = batch;
+    }
+
+    #[tokio::test]
+    async fn send_ideas_stays_off_spans() {
+        let (_t, _fake, state) = ideas_state();
+        body_ok(handle(
+            &state,
+            env(
+                Request::SetNotes {
+                    key: key(),
+                    body: "Secret draft 6f3".into(),
+                },
+                None,
+            ),
+        ));
+        let cap = SpanCapture::start();
+        body_ok(handle_send_ideas(&state, env(send_req(), None)).await);
+        let spans = cap.finish();
+        assert!(spans.iter().any(|s| s.name == "SendIdeas"));
+        for span in &spans {
+            assert!(!leaks(span, "Secret draft 6f3"), "{span:?}");
+        }
     }
 }

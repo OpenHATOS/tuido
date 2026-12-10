@@ -152,6 +152,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
         };
         match msg {
             Msg::Key(_) | Msg::Mouse(_) => match input_action(&mut app, &msg) {
+                Some(Action::Quit) if quit_held(&mut app) => {}
                 Some(Action::Quit) => {
                     let save = match quit_save(&app) {
                         Some(body) => save_notes(&saves, body).await,
@@ -244,7 +245,10 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
             Msg::Resources(resources) => app.set_resources(resources),
             Msg::Snapshot(todos, activity) => app.set_snapshot(todos, activity),
             Msg::Connection(c) => app.connection = c,
-            Msg::Error(e) => app.message = Some(e),
+            Msg::Error(e) => {
+                app.send_failed();
+                app.message = Some(e);
+            }
             Msg::SearchResults { seq, hits } => app.set_hits(seq, hits),
             Msg::Other { key, id, todos } => app.show_other(key, id, todos),
             Msg::Notes(body, updated_at) => {
@@ -446,6 +450,18 @@ async fn save_unsaved(
     }
 }
 
+/// Text typed before a brainstorm locked the draft can't be saved: the first
+/// quit says so and stays, a second in a row (`quit_anyway`) goes.
+fn quit_held(app: &mut App) -> bool {
+    if app.held_notes() && !app.quit_anyway {
+        app.quit_anyway = true;
+        app.message =
+            Some("unsaved ideas can't be saved while brainstorming — q again quits anyway".into());
+        return true;
+    }
+    false
+}
+
 /// What a quit must save first: always tried, even after a failed attempt.
 fn quit_save(app: &App) -> Option<String> {
     app.unsaved_notes()
@@ -582,7 +598,7 @@ async fn sync(
                 .await?
                 .subscribe(USER, key.clone())
                 .await?;
-            send_snapshot(&mut client, &key, &tx).await?;
+            send_snapshot(&mut client, &key, &tx, true).await?;
             let _ = tx.send(Msg::Connection(Connection::Live));
             quiet_until = None;
             while let Some(ev) = events.next().await {
@@ -594,7 +610,11 @@ async fn sync(
                     }
                     // Global: only the strip needs refetching.
                     Event::ResourcesChanged => send_resources(&mut client, &tx).await,
-                    _ => send_snapshot(&mut client, &key, &tx).await?,
+                    // The batches change only with these two events.
+                    Event::IdeasChanged { .. } | Event::NotesChanged { .. } => {
+                        send_snapshot(&mut client, &key, &tx, true).await?
+                    }
+                    _ => send_snapshot(&mut client, &key, &tx, false).await?,
                 }
             }
             Ok(())
@@ -616,6 +636,7 @@ async fn send_snapshot(
     client: &mut ServiceClient,
     key: &ListKey,
     tx: &UnboundedSender<Msg>,
+    ideas: bool,
 ) -> tuido_core::Result<()> {
     let Response::List { todos, .. } = client
         .call(USER, Request::GetList { key: key.clone() })
@@ -652,19 +673,20 @@ async fn send_snapshot(
     };
     let _ = tx.send(Msg::Notes(body, updated_at));
     // An error reply (an old service) leaves the draft unlocked.
-    if let Ok(Response::Ideas {
-        active,
-        history,
-        hc,
-    }) = client
-        .call(
-            USER,
-            Request::GetIdeas {
-                key: key.clone(),
-                history: Some(IDEAS_HISTORY),
-            },
-        )
-        .await
+    if ideas
+        && let Ok(Response::Ideas {
+            active,
+            history,
+            hc,
+        }) = client
+            .call(
+                USER,
+                Request::GetIdeas {
+                    key: key.clone(),
+                    history: Some(IDEAS_HISTORY),
+                },
+            )
+            .await
     {
         let _ = tx.send(Msg::Ideas {
             active,
@@ -942,6 +964,43 @@ mod tests {
             Some("notes not saved: offline — q again quits anyway")
         );
         assert!(quit_now(&mut app, Ok(())));
+    }
+
+    #[test]
+    fn quit_with_text_held_by_the_lock_needs_a_second_q() {
+        use ratatui::crossterm::event::KeyCode;
+        use tuido_core::model::{BatchStatus, IdeaBatch};
+        let mut app = with_unsaved_notes();
+        let batch = IdeaBatch {
+            id: "01HXYZABCDEF".into(),
+            key: app::fixtures::key(),
+            body: "x".into(),
+            status: BatchStatus::Brainstorming,
+            helper_where: None,
+            summary: None,
+            started_at: Utc::now(),
+            finished_at: None,
+            todos: Vec::new(),
+        };
+        app.set_ideas(Some(batch), Vec::new(), true);
+        assert!(app.held_notes());
+        assert_eq!(
+            app.on_key(KeyEvent::from(KeyCode::Char('q'))),
+            Some(Action::Quit)
+        );
+        assert!(quit_held(&mut app), "first q stays");
+        assert_eq!(
+            app.message.as_deref(),
+            Some("unsaved ideas can't be saved while brainstorming — q again quits anyway")
+        );
+        assert_eq!(
+            app.on_key(KeyEvent::from(KeyCode::Char('q'))),
+            Some(Action::Quit)
+        );
+        assert!(!quit_held(&mut app), "second q goes");
+        // Nothing held: a quit is never stopped.
+        let mut plain = with_unsaved_notes();
+        assert!(!quit_held(&mut plain));
     }
 
     #[test]

@@ -774,7 +774,25 @@ fn finish_ideas_listed_only_for_helper() {
     let mut plain = Mcp::spawn(&home, "ta", None);
     let mut helper = Mcp::spawn_batch(&home, "tb", None, Some("B-1"));
     assert!(!plain.tool_names().iter().any(|n| n == "finish_ideas"));
-    assert!(!plain.instructions().contains("brainstorm"));
+    let notes = "The user's draft ideas live in get_notes (read-only for you); a brainstorming agent turns them into tasks, so don't act on them directly unless the user asks.";
+    let plain_text = plain.instructions();
+    assert!(!plain_text.contains("You were started to brainstorm"));
+    assert!(plain_text.contains(notes), "{plain_text}");
+    for kept in ["in_progress", "claims it for you", "acquire_resource"] {
+        assert!(plain_text.contains(kept), "{kept}");
+    }
+    // The helper plans: no start/finish, claim or resource guidance.
+    let helper_text = helper.instructions();
+    assert!(helper_text.contains(notes), "{helper_text}");
+    assert!(helper_text.contains("get_activity and list_todos"));
+    for dropped in [
+        "in_progress",
+        "claims it for you",
+        "acquire_resource",
+        "as soon as it is finished",
+    ] {
+        assert!(!helper_text.contains(dropped), "{dropped}: {helper_text}");
+    }
     assert!(helper.tool_names().iter().any(|n| n == "finish_ideas"));
     assert!(
         helper
