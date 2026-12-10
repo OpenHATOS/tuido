@@ -94,8 +94,8 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
     let exe = std::env::current_exe();
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (tx, mut rx) = unbounded_channel();
-    let paused = Arc::new(AtomicBool::new(false));
-    spawn_input(tx.clone(), paused.clone());
+    let input = Arc::new(InputGate::default());
+    spawn_input(tx.clone(), input.clone());
     tokio::spawn(sync(
         paths.clone(),
         config.clone(),
@@ -201,13 +201,14 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                 Some(Action::EditDescription { id, current }) => {
                     // Stop the input thread reading keys meant for the editor,
                     // hand it the terminal, then take the terminal back.
-                    paused.store(true, Ordering::SeqCst);
-                    tokio::time::sleep(INPUT_POLL * 2).await;
+                    // `pause` returns once any read already under way is over.
+                    let gate = input.clone();
+                    let _ = tokio::task::spawn_blocking(move || gate.pause()).await;
                     leave_terminal();
                     let edited =
                         tokio::task::spawn_blocking(move || crate::editor::edit(&current)).await;
                     terminal = enter_terminal();
-                    paused.store(false, Ordering::SeqCst);
+                    input.resume();
                     match edited {
                         Ok(Ok(Some(description))) => {
                             // Awaited, not spawned: a restart queued while the
@@ -545,32 +546,80 @@ fn restart_args(original: &[OsString], select: Option<&str>) -> Vec<OsString> {
     out
 }
 
-/// How often the input thread checks whether it is paused.
+/// How often the input thread checks whether it is paused, and how long it
+/// waits for a key before looking again.
 const INPUT_POLL: Duration = Duration::from_millis(50);
 
+/// Lets the UI take the terminal away from the input thread. The thread does
+/// each poll-and-read inside `read`; `pause` returns only once a read that
+/// was under way has finished, and no later one starts until `resume`. That
+/// is what makes a fixed sleep before handing the terminal to an editor
+/// unnecessary.
+#[derive(Default)]
+struct InputGate {
+    paused: AtomicBool,
+    busy: std::sync::Mutex<()>,
+}
+
+impl InputGate {
+    /// Run `f` unless paused; `None` if it didn't run.
+    fn read<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        if self.paused.load(Ordering::SeqCst) {
+            return None;
+        }
+        let _busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        // `pause` may have set the flag between the check and the lock.
+        if self.paused.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(f())
+    }
+
+    /// Stop reads, waiting out one that is in flight (at most `INPUT_POLL`).
+    fn pause(&self) {
+        self.paused.store(true, Ordering::SeqCst);
+        drop(self.busy.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    fn resume(&self) {
+        self.paused.store(false, Ordering::SeqCst);
+    }
+}
+
+/// What one poll of the terminal produced.
+enum Polled {
+    Nothing,
+    Msg(Msg),
+    Closed,
+}
+
 /// Forward terminal key presses and resizes. Ends when the UI is gone.
-/// While `paused` (an editor owns the terminal) it reads nothing.
-fn spawn_input(tx: UnboundedSender<Msg>, paused: Arc<AtomicBool>) {
+/// While the gate is paused (an editor owns the terminal) it reads nothing.
+fn spawn_input(tx: UnboundedSender<Msg>, gate: Arc<InputGate>) {
     std::thread::spawn(move || {
         loop {
-            if paused.load(Ordering::SeqCst) {
-                std::thread::sleep(INPUT_POLL);
-                continue;
-            }
-            match event::poll(INPUT_POLL) {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(_) => return,
-            }
-            let msg = match event::read() {
-                Ok(TermEvent::Key(k)) if k.kind == KeyEventKind::Press => Msg::Key(k),
-                Ok(TermEvent::Mouse(m)) => Msg::Mouse(m),
-                Ok(TermEvent::Resize(..)) => Msg::Redraw,
-                Ok(_) => continue,
-                Err(_) => return,
-            };
-            if tx.send(msg).is_err() {
-                return;
+            let polled = gate.read(|| match event::poll(INPUT_POLL) {
+                Ok(true) => match event::read() {
+                    Ok(TermEvent::Key(k)) if k.kind == KeyEventKind::Press => {
+                        Polled::Msg(Msg::Key(k))
+                    }
+                    Ok(TermEvent::Mouse(m)) => Polled::Msg(Msg::Mouse(m)),
+                    Ok(TermEvent::Resize(..)) => Polled::Msg(Msg::Redraw),
+                    Ok(_) => Polled::Nothing,
+                    Err(_) => Polled::Closed,
+                },
+                Ok(false) => Polled::Nothing,
+                Err(_) => Polled::Closed,
+            });
+            match polled {
+                None => std::thread::sleep(INPUT_POLL),
+                Some(Polled::Nothing) => {}
+                Some(Polled::Msg(msg)) => {
+                    if tx.send(msg).is_err() {
+                        return;
+                    }
+                }
+                Some(Polled::Closed) => return,
             }
         }
     });
@@ -919,6 +968,41 @@ fn open_url(url: &str) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pausing_input_waits_for_the_read_in_flight_and_stops_later_ones() {
+        let gate = Arc::new(InputGate::default());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (g, r) = (gate.clone(), reads.clone());
+        let reader = std::thread::spawn(move || {
+            // One slow read, then keep trying.
+            g.read(|| {
+                started_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                r.fetch_add(1, Ordering::SeqCst);
+            });
+            // Keep trying until a read gets through after the resume.
+            for _ in 0..500 {
+                g.read(|| {
+                    r.fetch_add(1, Ordering::SeqCst);
+                });
+                if r.load(Ordering::SeqCst) > 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        started_rx.recv().unwrap();
+        gate.pause();
+        // pause() returned, so the slow read is over and counted.
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "no read while paused");
+        gate.resume();
+        reader.join().unwrap();
+        assert!(reads.load(Ordering::SeqCst) > 1, "reads resume");
+    }
+
     use super::*;
 
     #[test]

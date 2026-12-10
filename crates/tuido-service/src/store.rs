@@ -546,7 +546,9 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<SearchHit>> {
         let Some(fts) = fts_query(query) else {
-            return Err(ServiceError::Invalid("search needs a word (letters or digits)".into()));
+            return Err(ServiceError::Invalid(
+                "search needs a word (letters or digits)".into(),
+            ));
         };
         let cols = TODO_COLS
             .split(", ")
