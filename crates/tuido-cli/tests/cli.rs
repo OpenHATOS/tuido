@@ -159,11 +159,9 @@ fn block_search_describe_end_to_end() {
 
 #[test]
 fn notes_edit_then_print() {
-    use std::os::unix::fs::PermissionsExt;
     let h = Home::new();
     let script = h.tmp.path().join("editor.sh");
-    std::fs::write(&script, "#!/bin/sh\nprintf 'idea one\\n' > \"$1\"\n").unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tuido_core::test_util::write_executable(&script, b"#!/bin/sh\nprintf 'idea one\\n' > \"$1\"\n");
     let out = h.run_env(&["notes", "edit"], None, &[("EDITOR", &script)]);
     assert!(
         out.status.success(),

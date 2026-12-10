@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Helpers for tests in other crates; enable from [dev-dependencies] only.
+test-util = []
+
 [dependencies]
 chrono = { workspace = true }
 serde = { workspace = true }

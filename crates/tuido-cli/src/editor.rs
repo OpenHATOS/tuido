@@ -69,10 +69,7 @@ mod tests {
     fn saving_unchanged_text_with_final_newline_is_no_change() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("add-newline");
-        std::fs::write(&script, "#!/bin/sh\necho >> \"$1\"\n").unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
+        tuido_core::test_util::write_executable(&script, b"#!/bin/sh\necho >> \"$1\"\n");
         assert_eq!(
             edit_with(script.to_str().unwrap(), "Cover the CLI.").unwrap(),
             None

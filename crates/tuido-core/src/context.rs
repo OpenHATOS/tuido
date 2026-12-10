@@ -208,17 +208,14 @@ mod tests {
     /// unknown flag and prints `--git-common-dir` relative to the cwd.
     #[test]
     fn old_git_without_path_format() {
-        use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("repo");
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         let fake = tmp.path().join("old-git");
-        std::fs::write(
+        crate::test_util::write_executable(
             &fake,
             "#!/bin/sh\nshift 2\ncase \"$1\" in\n  rev-parse) shift; for a in \"$@\"; do case \"$a\" in\n    --git-common-dir) echo .git ;;\n    --short) ;;\n    HEAD) echo abc1234 ;;\n    *) echo \"$a\" ;;\n  esac; done ;;\n  symbolic-ref) echo main ;;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let k = resolve_with(&dir, fake.to_str().unwrap());
         assert_eq!(
             k.project,

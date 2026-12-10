@@ -1,8 +1,7 @@
 //! The service re-execs itself when its binary is replaced on disk.
 
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -11,6 +10,13 @@ use tuido_core::client::{EventStream, ServiceClient};
 use tuido_core::model::ListKey;
 use tuido_core::paths::Paths;
 use tuido_core::protocol::{Event, PROTOCOL_VERSION, Request, Response};
+use tuido_core::test_util::{copy_executable, write_executable};
+
+/// A temp dir on the target disk: each test copies the ~60 MB debug binary
+/// twice, too much for a tmpfs `/tmp` with a per-user quota.
+fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
 
 /// A copied service binary running in a temp home, killed on drop.
 struct Svc {
@@ -22,12 +28,12 @@ struct Svc {
 
 impl Svc {
     async fn start() -> Svc {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tempdir();
         let bin_dir = tmp.path().join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         let bin = bin_dir.join("tuido-service");
-        fs::copy(env!("CARGO_BIN_EXE_tuido-service"), &bin).unwrap();
-        fs::set_permissions(&bin, Permissions::from_mode(0o755)).unwrap();
+        // Never written in-process: see `write_executable` on ETXTBSY.
+        copy_executable(Path::new(env!("CARGO_BIN_EXE_tuido-service")), &bin);
 
         let home = tmp.path().join("home");
         fs::create_dir_all(&home).unwrap();
@@ -61,10 +67,15 @@ impl Svc {
     }
 
     /// Install a new binary the way an installer does: write a sibling, rename over.
-    fn replace_with(&self, bytes: &[u8], mode: u32) {
+    /// The service execs it, so it is written by a child process (ETXTBSY).
+    fn replace_with(&self, new_binary: NewBinary) {
         let new = self.bin.with_file_name(".new");
-        fs::write(&new, bytes).unwrap();
-        fs::set_permissions(&new, Permissions::from_mode(mode)).unwrap();
+        match new_binary {
+            NewBinary::Real => {
+                copy_executable(Path::new(env!("CARGO_BIN_EXE_tuido-service")), &new)
+            }
+            NewBinary::Garbage => write_executable(&new, b"not a binary\n"),
+        }
         fs::rename(&new, &self.bin).unwrap();
     }
 
@@ -105,8 +116,11 @@ fn key(b: &str) -> ListKey {
     }
 }
 
-fn real_binary() -> Vec<u8> {
-    fs::read(env!("CARGO_BIN_EXE_tuido-service")).unwrap()
+enum NewBinary {
+    /// A fresh copy of the real service binary.
+    Real,
+    /// An executable file that is not a valid executable format.
+    Garbage,
 }
 
 async fn next_event(s: &mut EventStream) -> Event {
@@ -121,7 +135,7 @@ async fn next_event(s: &mut EventStream) -> Event {
 async fn restarts_in_place_on_new_binary() {
     let mut svc = Svc::start().await;
     let mut sub = svc.subscribe("main").await;
-    svc.replace_with(&real_binary(), 0o755);
+    svc.replace_with(NewBinary::Real);
 
     assert_eq!(next_event(&mut sub).await, Event::Restarting);
 
@@ -160,7 +174,7 @@ async fn restarting_reaches_every_list() {
     let svc = Svc::start().await;
     let mut a = svc.subscribe("main").await;
     let mut b = svc.subscribe("other").await;
-    svc.replace_with(&real_binary(), 0o755);
+    svc.replace_with(NewBinary::Real);
     assert_eq!(next_event(&mut a).await, Event::Restarting);
     assert_eq!(next_event(&mut b).await, Event::Restarting);
 }
@@ -168,7 +182,7 @@ async fn restarting_reaches_every_list() {
 #[tokio::test]
 async fn failed_exec_keeps_serving() {
     let mut svc = Svc::start().await;
-    svc.replace_with(b"not a binary\n", 0o755);
+    svc.replace_with(NewBinary::Garbage);
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while !svc.log().contains("upgrade failed") {

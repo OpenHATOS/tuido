@@ -49,6 +49,11 @@ cargo fmt --all --check
   env on spawned child processes. Never point tests at the real `~/.tuido`.
 - **`tuido-mcp` stdout is the MCP channel.** Nothing else may print to it;
   log to stderr.
+- **Tests never write a file in-process and then exec it.** Another test
+  thread's fork can inherit the write fd, and the exec fails with ETXTBSY. Use
+  `tuido_core::test_util::{write_executable, copy_executable}` (feature
+  `test-util`, enabled from `[dev-dependencies]`). Integration tests that copy
+  binaries put them under `env!("CARGO_TARGET_TMPDIR")`, not the tmpfs `/tmp`.
 - **Tests that start a service must stop it.** The pid is in `serve.lock`
   (see `crates/tuido-service/tests/autostart.rs`).
 - Work happens on `main`; commit per task.

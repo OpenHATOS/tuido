@@ -8,6 +8,8 @@ pub mod exec;
 pub mod model;
 pub mod paths;
 pub mod protocol;
+#[cfg(any(test, feature = "test-util"))]
+pub mod test_util;
 pub mod tree;
 
 pub use error::{Error, Result};
