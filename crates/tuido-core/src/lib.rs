@@ -8,6 +8,7 @@ pub mod exec;
 pub mod model;
 pub mod paths;
 pub mod protocol;
+pub mod telemetry;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod tree;

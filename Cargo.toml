@@ -26,6 +26,14 @@ rmcp = { version = "3.13.0", features = ["server", "transport-io", "macros"] }
 schemars = "1.2.3"
 ratatui = "0.30.2"
 edtui = { version = "0.11.11", default-features = false, features = ["mouse-support"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "internal-logs"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs", "internal-logs", "http-proto", "reqwest-blocking-client", "grpc-tonic"] }
+opentelemetry-appender-tracing = { version = "0.33.1", default-features = false }
+tracing-opentelemetry = { version = "0.34.0", default-features = false }
+opentelemetry-proto = { version = "0.33.1", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
+prost = "0.14"
+http = "1.6.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

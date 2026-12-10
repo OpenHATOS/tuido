@@ -62,3 +62,40 @@ lock file holds the pid only while the service runs (it is emptied on clean
 shutdown). It
 removes the socket on the way out. Nothing is lost: every request is
 committed before it is answered.
+
+## Telemetry
+
+`tuido_core::telemetry::init` installs each process's `tracing` subscriber.
+OpenTelemetry export is off unless `[otel] endpoint` is set in
+`config.toml`; the standard `OTEL_*` env vars never turn it on or set the
+endpoint or resource. When it is off, no exporter, socket or thread exists.
+
+- **What each process exports.** `tuido-service`, `tuido-mcp` and `tuido`
+  (CLI and TUI share the name) each export spans, metrics and logs over
+  OTLP (`http/protobuf` by default, or `grpc`) with resource attributes
+  `service.name` and `service.version` only. `tuido-service` and
+  `tuido-mcp` also log locally to stderr; `tuido` never writes logs to the
+  terminal.
+- **Target filter.** Each layer is filtered separately. Only events and
+  spans whose target starts with `tuido` reach OTLP: spans at INFO and
+  above whatever `log.level` says, logs by the usual `TUIDO_LOG` →
+  `log.level` → per-binary default rule. `rmcp`, `tokio`, `hyper`, `tonic`,
+  `reqwest` and the SDK's own (`opentelemetry*`) events never do. SDK
+  errors reach the local log once, at WARN or above.
+- **Failure.** Exports are batched on SDK threads with a 2 s timeout
+  (`EXPORT_TIMEOUT`), so an unreachable or stalled collector never blocks a
+  request or hangs a process. An invalid `[otel]` value (bad protocol,
+  ratio, non-`http://` endpoint or header) is a startup error; an
+  unreachable endpoint is not. Only plain `http://` is supported: run a
+  local collector for TLS.
+- **Flush before exec.** `telemetry::flush()` runs before every `exec`
+  (the service upgrade and the TUI re-exec), so nothing buffered is lost;
+  it flushes rather than shuts down so a failed exec keeps exporting. A
+  clean exit flushes through the `Guard`'s drop. `init` runs, and the
+  `Guard` drops, outside any tokio runtime; gRPC export owns its own
+  one-worker runtime.
+- **Privacy.** Titles, notes, descriptions, URLs, search queries, notes
+  bodies and service error messages are never span attributes, span
+  events, log fields or metric attributes. Allowed values are ids, request
+  types, actors, list keys (project and branch), error codes, counts and
+  durations.
