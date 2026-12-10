@@ -87,7 +87,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 | `e` | edit title |
 | `d` then `y` | delete (any other key cancels) |
 | `C` then `y` | on a claimed todo: `Unclaim from <label>? y/n` releases the claim (any other key cancels; does nothing on an unclaimed todo) |
-| `R` | open the resources picker: one row per holder (`pi  ■ tuido / 3: <purpose>`) and per resource with a free slot; `↑`/`↓` move, `⏎` on a holder asks `Force-release pi from tuido / 3? y/n` (`y` releases it, the next in line gets it; any other key cancels), `Esc` closes |
+| `R` | open the resources picker: one row per holder (`pi  ■ tuido / 3: <purpose>`) and per resource with a free slot; `↑`/`↓` move, `⏎` on a holder asks `Force-release pi from tuido / 3? y/n` (on your own hold, `Release your hold on pi? y/n`) (`y` releases it, the next in line gets it; any other key cancels), `Esc` closes |
 | `v` | open the detail view of the selected todo |
 | `/` | open the search view |
 | `2` | switch to the Notes tab |

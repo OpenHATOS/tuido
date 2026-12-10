@@ -299,8 +299,19 @@ pub fn footer_line<'a>(app: &App, hint: &'a str) -> Line<'a> {
             format!("Unclaim from {label}? y/n"),
             Style::new().fg(Color::Red),
         )),
-        (Mode::ConfirmForceRelease { name, label, .. }, _) => Line::from(Span::styled(
-            format!("Force-release {name} from {label}? y/n"),
+        (
+            Mode::ConfirmForceRelease {
+                name,
+                holder,
+                label,
+            },
+            _,
+        ) => Line::from(Span::styled(
+            if holder == "user" {
+                format!("Release your hold on {name}? y/n")
+            } else {
+                format!("Force-release {name} from {label}? y/n")
+            },
             Style::new().fg(Color::Red),
         )),
         (Mode::PickResource { .. }, _) => {
@@ -716,6 +727,24 @@ mod tests {
         app.on_key(KeyEvent::from(KeyCode::Enter));
         let s = screen(&mut app, 90, 14);
         assert!(s.contains("Force-release pi from tuido / 3? y/n"), "{s}");
+    }
+
+    #[test]
+    fn own_hold_asks_to_release_not_force() {
+        use crate::tui::app::fixtures::resources;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        let mut rs = resources();
+        rs[0].holders[0].holder = "user".into();
+        rs[0].holders[0].label = "you".into();
+        app.set_resources(rs);
+        app.on_key(KeyEvent::from(KeyCode::Char('R')));
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        let s = screen(&mut app, 90, 14);
+        assert!(s.contains("Release your hold on pi? y/n"), "{s}");
+        assert!(!s.contains("Force-release"), "{s}");
     }
 
     #[test]

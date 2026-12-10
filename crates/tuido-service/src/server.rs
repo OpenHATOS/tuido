@@ -776,7 +776,7 @@ fn execute(
                 (None, Some(h)) => h,
                 (Some(a), Some(h)) if h != a => {
                     return Err(ServiceError::Invalid(
-                        "only the user can release another holder's resource".into(),
+                        "only the user can release another holder's hold".into(),
                     ));
                 }
                 _ => holder_of(store, caller)?,

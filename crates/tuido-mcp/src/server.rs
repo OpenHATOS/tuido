@@ -426,10 +426,13 @@ fn age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
 }
 
 /// `tuido / 3: running smoke tests (4m)`; without a purpose `tuido / 3 (4m)`.
+/// The user's hold shows as `user`: the service labels it `you` (for the
+/// CLI/TUI), which an agent would read as itself.
 fn holder_line(h: &ResourceHolder, now: DateTime<Utc>) -> String {
+    let who = if h.holder == "user" { "user" } else { &h.label };
     match &h.purpose {
-        Some(p) => format!("{}: {p} ({})", h.label, age(h.since, now)),
-        None => format!("{} ({})", h.label, age(h.since, now)),
+        Some(p) => format!("{who}: {p} ({})", age(h.since, now)),
+        None => format!("{who} ({})", age(h.since, now)),
     }
 }
 
@@ -1000,6 +1003,13 @@ mod tests {
         assert_eq!(holder_line(&h, now), "tuido / 3: running smoke tests (4m)");
         let h = holder("you", None, 0);
         assert_eq!(holder_line(&h, h.since), "you (0s)");
+    }
+
+    #[test]
+    fn user_hold_shows_as_user_not_you() {
+        let mut h = holder("you", Some("manual test"), 0);
+        h.holder = "user".into();
+        assert_eq!(holder_line(&h, h.since), "user: manual test (0s)");
     }
 
     #[test]

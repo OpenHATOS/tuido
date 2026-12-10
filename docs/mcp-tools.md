@@ -78,7 +78,7 @@ gets it at once, and the footer (or its idle terminal) says
 `tuido: resource "pi" is yours now`. Holds end with `release_resource`, when
 the agent goes gone, or when the user force-releases them (`tuido resources
 release <name> --holder …`, `R` in the TUI). Only the user deletes resources.
-The user can also hold a resource (shown as `you`); agents queue behind it.
+The user can also hold a resource (shown as `user` in `held_by` and `queue`); agents queue behind it.
 
 ## Intended use
 

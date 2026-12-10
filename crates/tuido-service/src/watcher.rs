@@ -165,6 +165,8 @@ pub(crate) async fn recheck_nudged(state: &Arc<State>, herdr: &dyn Herdr, now: D
         }
         Ok(out)
     })
+    // A store error was logged at warn (by code) in `with_store`; nothing
+    // to re-check this tick.
     .unwrap_or_default();
     for (id, terminal) in stale {
         let got = herdr.get(&terminal).await;
