@@ -120,10 +120,16 @@ pub fn render(frame: &mut Frame, app: &App) {
             format!("delete \"{title}\" and its children? y/n"),
             Style::new().fg(Color::Red),
         )),
-        _ if pending.is_some() => Line::from(pending.into_iter().collect::<Vec<_>>()),
+        // A held restart (after a failed save) keeps the error in view.
         (Mode::Normal, Some(msg)) => {
-            Line::from(Span::styled(msg.clone(), Style::new().fg(Color::Red)))
+            let mut spans = vec![Span::styled(msg.clone(), Style::new().fg(Color::Red))];
+            if let Some(p) = pending {
+                spans.push(Span::raw("  "));
+                spans.push(p);
+            }
+            Line::from(spans)
         }
+        _ if pending.is_some() => Line::from(pending.into_iter().collect::<Vec<_>>()),
         (Mode::Normal, None) => Line::from(Span::styled(KEYS, dim)),
     };
     frame.render_widget(Paragraph::new(foot), footer);
@@ -275,5 +281,18 @@ mod tests {
             s.contains("new version installed — restarting after this edit  add: x▏"),
             "{s}"
         );
+    }
+
+    #[test]
+    fn error_stays_visible_while_restart_is_held() {
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        app.message = Some("save failed: boom".into());
+        app.hold_restart();
+        assert_eq!(app.restart_requested(), None);
+        let s = screen(&app, 120, 12);
+        assert!(s.contains("save failed: boom"), "{s}");
+        assert!(s.contains("new version installed"), "{s}");
     }
 }

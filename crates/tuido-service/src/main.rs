@@ -74,7 +74,10 @@ fn run(args: Args) -> Result<(), ServiceError> {
     let mut watcher = fingerprint(&exe).map(Watcher::new);
     let interval = cfg.service.upgrade_check();
     // Held across iterations. `File` is O_CLOEXEC, so a successful exec
-    // releases the flock and the new image re-acquires it with the same pid.
+    // releases the flock and the new image normally re-acquires it with the
+    // same pid. Not guaranteed: a client auto-starting in the gap can win the
+    // flock, the exec'd image then exits AlreadyRunning, and another pid
+    // serves the new binary.
     let lock = acquire_lock(&paths.lock)?;
     loop {
         let store = Store::open(&paths.db)?;

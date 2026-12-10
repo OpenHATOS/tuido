@@ -101,6 +101,9 @@ pub struct App {
     pub restart_pending: bool,
     /// Todo to select once it appears in a snapshot (kept across a restart).
     select_pending: Option<String>,
+    /// Until the next key, a restart waits (an error the user must see is in
+    /// the footer). See `hold_restart`.
+    restart_held: bool,
 }
 
 /// Space cycles pending → in_progress → done → pending; blocked resumes.
@@ -130,13 +133,25 @@ impl App {
             titles: HashMap::new(),
             restart_pending: false,
             select_pending: None,
+            restart_held: false,
         }
+    }
+
+    /// Hold any restart requested before the user's next key, so the footer
+    /// message (a failed save) is seen and the edit isn't silently lost. A
+    /// held restart becomes pending and runs after that key.
+    pub fn hold_restart(&mut self) {
+        self.restart_held = true;
     }
 
     /// The service is restarting. Some(Action::Restart) now, unless the user is
     /// typing (Mode::Input with a non-empty buffer): then remember it and return None.
+    /// Also None while one is already pending or held.
     pub fn restart_requested(&mut self) -> Option<Action> {
-        if matches!(&self.mode, Mode::Input { buffer, .. } if !buffer.is_empty()) {
+        if self.restart_pending
+            || self.restart_held
+            || matches!(&self.mode, Mode::Input { buffer, .. } if !buffer.is_empty())
+        {
             self.restart_pending = true;
             None
         } else {
@@ -146,7 +161,7 @@ impl App {
 
     /// True once a deferred restart may run (the prompt closed); clears it.
     pub fn take_due_restart(&mut self) -> bool {
-        if self.restart_pending && !matches!(self.mode, Mode::Input { .. }) {
+        if self.restart_pending && !self.restart_held && !matches!(self.mode, Mode::Input { .. }) {
             self.restart_pending = false;
             true
         } else {
@@ -195,6 +210,7 @@ impl App {
             return Some(Action::Quit);
         }
         self.message = None;
+        self.restart_held = false;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.normal_key(key.code),
             Mode::Input {
@@ -717,5 +733,36 @@ mod tests {
         let (t, a) = sample();
         app.set_snapshot(t, a);
         assert_eq!(app.selected_node().unwrap().todo.id, "d");
+    }
+
+    #[test]
+    fn held_restart_waits_for_next_key() {
+        let mut app = loaded();
+        app.hold_restart();
+        assert_eq!(app.restart_requested(), None);
+        assert!(app.restart_pending);
+        assert!(!app.take_due_restart(), "not before the user has seen it");
+        assert!(press(&mut app, KeyCode::Char('j')).is_none());
+        assert!(app.take_due_restart());
+        assert!(!app.take_due_restart());
+    }
+
+    #[test]
+    fn hold_without_a_restart_expires_on_next_key() {
+        let mut app = loaded();
+        app.hold_restart();
+        press(&mut app, KeyCode::Char('j'));
+        assert!(!app.take_due_restart());
+        assert_eq!(app.restart_requested(), Some(Action::Restart));
+    }
+
+    #[test]
+    fn no_second_restart_while_one_is_pending() {
+        let mut app = loaded();
+        press(&mut app, KeyCode::Char('a'));
+        type_str(&mut app, "x");
+        assert_eq!(app.restart_requested(), None);
+        press(&mut app, KeyCode::Backspace); // buffer empty, still pending
+        assert_eq!(app.restart_requested(), None);
     }
 }

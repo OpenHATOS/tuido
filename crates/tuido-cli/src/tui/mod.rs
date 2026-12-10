@@ -90,7 +90,10 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                     if let Some(action) = action
                         && let Err(e) = perform(&paths, &config, key.clone(), action).await
                     {
+                        // Show the error; restart on the next key instead.
                         app.message = Some(e.to_string());
+                        app.hold_restart();
+                        let _ = app.restart_requested(); // re-arm: now pending
                         continue;
                     }
                     let err = reexec(&exe, &args, &app);
@@ -131,7 +134,10 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
                             }
                             .await;
                             if let Err(e) = r {
+                                // A restart may be queued behind the editor:
+                                // hold it so this error is seen first.
                                 app.message = Some(e.to_string());
+                                app.hold_restart();
                             }
                         }
                         Ok(Ok(None)) => {}
