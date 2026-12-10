@@ -126,3 +126,9 @@ HATOS_SOURCE=/path/to/hatos scripts/package-hatos.sh
 ```
 
 The archive is written under `target/hatos/`. The **Package for HATOS** workflow builds the same archive and attaches it to a manual run. Supply the HATOS builder commit when dispatching the workflow. The build produces an application archive for the catalog publisher to hash and include in a signed bundle. The package includes the sibling user-space service for automatic startup and the MCP command.
+
+With Hat Rack app data, the daemon uses exclusive SQLite WAL so it can
+keep the WAL index in memory. It uses `XDG_RUNTIME_DIR/tuido.sock` when the
+session provides an absolute runtime directory. Configuration, database and
+logs remain under the app data directory. A separate `TUIDO_HOME` uses the
+conventional Tuido paths. [SQLite WAL without shared memory](https://sqlite.org/wal.html#use_of_wal_without_shared_memory)

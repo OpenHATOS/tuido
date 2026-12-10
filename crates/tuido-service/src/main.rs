@@ -80,7 +80,11 @@ fn run(args: Args) -> Result<(), ServiceError> {
     // serves the new binary.
     let lock = acquire_lock(&paths.lock)?;
     loop {
-        let store = Store::open(&paths.db)?;
+        let store = if paths.rack_managed() {
+            Store::open_exclusive(&paths.db)?
+        } else {
+            Store::open(&paths.db)?
+        };
         let rt = tokio::runtime::Runtime::new()?;
         let result = rt.block_on(async {
             let listener = bind(&paths.socket).await?;

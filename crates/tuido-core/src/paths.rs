@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use crate::config::DEFAULT_CONFIG;
 use crate::{Error, Result};
 
-/// Every file tuido keeps in its data directory.
+/// File and socket locations for one Tuido instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub home: PathBuf,
@@ -18,6 +18,7 @@ pub struct Paths {
     pub socket: PathBuf,
     pub log: PathBuf,
     pub lock: PathBuf,
+    rack_managed: bool,
 }
 
 impl Paths {
@@ -29,19 +30,46 @@ impl Paths {
             log: home.join("tuido.log"),
             lock: home.join("serve.lock"),
             home,
+            rack_managed: false,
         }
     }
 
     /// Explicit Tuido home, then Hat Rack app data, then `~/.tuido`.
     pub fn resolve() -> Result<Paths> {
-        let data_home = std::env::var_os("TUIDO_HOME")
-            .filter(|home| !home.is_empty())
-            .or_else(|| {
-                std::env::var_os("HATOS_APP_DATA_DIR")
-                    .filter(|home| std::path::Path::new(home).is_absolute())
-            });
-        resolve_from(data_home, std::env::home_dir())
+        resolve_environment(
+            std::env::var_os("TUIDO_HOME"),
+            std::env::var_os("HATOS_APP_DATA_DIR"),
+            std::env::var_os("XDG_RUNTIME_DIR"),
+            std::env::home_dir(),
+        )
     }
+
+    /// Whether this instance uses the app data directory supplied by Hat Rack.
+    pub fn rack_managed(&self) -> bool {
+        self.rack_managed
+    }
+}
+
+fn resolve_environment(
+    tuido_home: Option<OsString>,
+    rack_home: Option<OsString>,
+    runtime: Option<OsString>,
+    user_home: Option<PathBuf>,
+) -> Result<Paths> {
+    let rack_home = rack_home.filter(|home| std::path::Path::new(home).is_absolute());
+    let data_home = tuido_home
+        .filter(|home| !home.is_empty())
+        .or_else(|| rack_home.clone());
+    let mut paths = resolve_from(data_home, user_home)?;
+    paths.rack_managed = rack_home
+        .as_deref()
+        .is_some_and(|home| paths.home == std::path::Path::new(home));
+    if paths.rack_managed
+        && let Some(runtime) = runtime.map(PathBuf::from).filter(|dir| dir.is_absolute())
+    {
+        paths.socket = runtime.join("tuido.sock");
+    }
+    Ok(paths)
 }
 
 /// Pure form of [`Paths::resolve`], for tests.
@@ -84,6 +112,25 @@ mod tests {
     use crate::Error;
     use crate::config::{Config, DEFAULT_CONFIG};
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn rack_launch_and_daemon_share_the_runtime_socket() {
+        let rack_home = Some(OsString::from("/stored/tuido"));
+        let runtime = Some(OsString::from("/run/user/42"));
+        let launch = resolve_environment(None, rack_home.clone(), runtime.clone(), None).unwrap();
+        let daemon =
+            resolve_environment(rack_home.clone(), rack_home.clone(), runtime.clone(), None)
+                .unwrap();
+        assert_eq!(launch, daemon);
+        assert!(launch.rack_managed());
+        assert_eq!(launch.db, PathBuf::from("/stored/tuido/tuido.db"));
+        assert_eq!(launch.socket, PathBuf::from("/run/user/42/tuido.sock"));
+
+        let explicit =
+            resolve_environment(Some("/other".into()), rack_home, runtime, None).unwrap();
+        assert!(!explicit.rack_managed());
+        assert_eq!(explicit.socket, PathBuf::from("/other/tuido.sock"));
+    }
 
     #[test]
     fn resolve_prefers_tuido_home() {

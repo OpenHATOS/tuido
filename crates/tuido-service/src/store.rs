@@ -65,7 +65,19 @@ pub struct Store {
 impl Store {
     /// Open (creating if needed) and migrate the database at `path`.
     pub fn open(path: &Path) -> Result<Store> {
+        Self::open_with_locking(path, false)
+    }
+
+    /// Open a WAL database owned by this service without shared-memory mappings.
+    pub fn open_exclusive(path: &Path) -> Result<Store> {
+        Self::open_with_locking(path, true)
+    }
+
+    fn open_with_locking(path: &Path, exclusive: bool) -> Result<Store> {
         let mut conn = Connection::open(path)?;
+        if exclusive {
+            conn.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -858,6 +870,20 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let s = Store::open(&t.path().join("tuido.db")).unwrap();
         (t, s)
+    }
+
+    #[test]
+    fn exclusive_wal_reopens_without_a_shared_memory_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tuido.db");
+        let shared = dir.path().join("tuido.db-shm");
+        let store = Store::open_exclusive(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 3);
+        assert!(!shared.exists());
+        drop(store);
+        let store = Store::open_exclusive(&db).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 3);
+        assert!(!shared.exists());
     }
 
     #[test]
