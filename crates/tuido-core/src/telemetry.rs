@@ -93,8 +93,7 @@ pub fn init(config: &Config, service_name: &'static str, local: LocalLog) -> Res
     };
     if let Some(p) = &providers {
         layers.push(
-            tracing_opentelemetry::layer()
-                .with_tracer(p.tracer.tracer("tuido"))
+            span_layer(p.tracer.tracer("tuido"))
                 .with_filter(span_filter())
                 .boxed(),
         );
@@ -304,11 +303,66 @@ fn exported_target(target: &str) -> bool {
     target.starts_with("tuido")
 }
 
+/// The span layer: spans only. No event or error value becomes a span event,
+/// exception or status (error text could carry titles).
+pub(crate) fn span_layer<S>(
+    tracer: opentelemetry_sdk::trace::SdkTracer,
+) -> tracing_opentelemetry::OpenTelemetryLayer<S, opentelemetry_sdk::trace::SdkTracer>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    tracing_opentelemetry::layer()
+        .with_tracer(tracer)
+        .with_error_fields_to_exceptions(false)
+        .with_error_records_to_exceptions(false)
+        .with_error_events_to_exceptions(false)
+        .with_error_events_to_status(false)
+}
+
+/// W3C `traceparent` of the current tracing span; `None` without a valid
+/// OpenTelemetry context (telemetry off, or the span was filtered out).
+pub fn current_traceparent() -> Option<String> {
+    use opentelemetry::propagation::{Injector, TextMapPropagator};
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    struct Carrier(HashMap<String, String>);
+    impl Injector for Carrier {
+        fn set(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_string(), value);
+        }
+    }
+    let cx = tracing::Span::current().context();
+    let mut c = Carrier(HashMap::new());
+    opentelemetry_sdk::propagation::TraceContextPropagator::new().inject_context(&cx, &mut c);
+    c.0.remove("traceparent")
+}
+
+/// Make `span` a child of the remote span named by `traceparent`.
+/// Malformed input is ignored.
+pub fn set_remote_parent(span: &tracing::Span, traceparent: &str) {
+    use opentelemetry::propagation::{Extractor, TextMapPropagator};
+    use opentelemetry::trace::TraceContextExt;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    struct Carrier<'a>(&'a str);
+    impl Extractor for Carrier<'_> {
+        fn get(&self, key: &str) -> Option<&str> {
+            (key == "traceparent").then_some(self.0)
+        }
+        fn keys(&self) -> Vec<&str> {
+            vec!["traceparent"]
+        }
+    }
+    let cx = opentelemetry_sdk::propagation::TraceContextPropagator::new()
+        .extract(&Carrier(traceparent));
+    if cx.span().span_context().is_valid() {
+        let _ = span.set_parent(cx);
+    }
+}
+
 /// The span layer's filter: `tuido*` targets at INFO and above, whatever
 /// `log.level` is.
 pub(crate) fn span_filter() -> FilterFn {
     fn spans(m: &Metadata<'_>) -> bool {
-        exported_target(m.target()) && *m.level() <= Level::INFO
+        m.is_span() && exported_target(m.target()) && *m.level() <= Level::INFO
     }
     FilterFn::new(spans as fn(&Metadata<'_>) -> bool)
 }
@@ -492,6 +546,61 @@ mod tests {
                     "{k:?}={v:?} {protocol:?}"
                 );
             }
+        }
+    }
+
+    mod propagation {
+        use super::super::test_support::SpanCapture;
+        use super::super::*;
+
+        #[test]
+        fn traceparent_none_without_otel() {
+            assert_eq!(current_traceparent(), None);
+        }
+
+        #[test]
+        fn remote_parent_joins_the_trace() {
+            let cap = SpanCapture::start();
+            let client = tracing::info_span!(target: "tuido_core", "tuido client");
+            let tp = client.in_scope(|| current_traceparent().expect("traceparent"));
+            assert!(tp.starts_with("00-"), "{tp}");
+            let server = tracing::info_span!(target: "tuido_service", "tuido server");
+            set_remote_parent(&server, &tp);
+            server.in_scope(|| {});
+            drop(server);
+            drop(client);
+            let spans = cap.finish();
+            let c = spans.iter().find(|s| s.name == "tuido client").unwrap();
+            let s = spans.iter().find(|s| s.name == "tuido server").unwrap();
+            assert_eq!(s.parent_span_id, c.span_context.span_id());
+            assert_eq!(s.span_context.trace_id(), c.span_context.trace_id());
+        }
+
+        #[test]
+        fn set_remote_parent_ignores_garbage() {
+            let cap = SpanCapture::start();
+            let server = tracing::info_span!(target: "tuido_service", "tuido server");
+            set_remote_parent(&server, "nonsense");
+            server.in_scope(|| {});
+            drop(server);
+            let spans = cap.finish();
+            let s = spans.iter().find(|s| s.name == "tuido server").unwrap();
+            assert_eq!(s.parent_span_id, opentelemetry::trace::SpanId::INVALID);
+        }
+
+        #[test]
+        fn span_layer_exports_only_tuido_info_spans() {
+            let cap = SpanCapture::start();
+            tracing::info_span!(target: "tuido_core", "kept").in_scope(|| {
+                tracing::info!(target: "tuido_core", "an event");
+                tracing::error!(target: "tuido_core", error = "boom", "failed");
+            });
+            tracing::debug_span!(target: "tuido_core", "too verbose").in_scope(|| {});
+            tracing::info_span!(target: "hyper", "foreign").in_scope(|| {});
+            let spans = cap.finish();
+            let names: Vec<&str> = spans.iter().map(|s| s.name.as_ref()).collect();
+            assert_eq!(names, vec!["kept"]);
+            assert!(spans[0].events.events.is_empty(), "{:?}", spans[0].events);
         }
     }
 }

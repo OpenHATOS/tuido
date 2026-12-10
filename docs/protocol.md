@@ -20,6 +20,10 @@ line, in order. One connection can carry any number of requests.
 
 - `id` is chosen by the client and echoed back.
 - `actor` is recorded in the activity log for writes.
+- `traceparent` (optional) is the caller's W3C trace context,
+  `00-<trace-id>-<span-id>-<flags>`. It is omitted when the caller has no
+  active trace, and ignored when absent or malformed. It is additive, so
+  `PROTOCOL_VERSION` is unchanged.
 - A line that doesn't parse gets `{"id":0,"err":{"code":"invalid",…}}` and the
   connection stays open.
 

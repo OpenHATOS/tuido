@@ -232,9 +232,7 @@ impl SpanCapture {
         let provider = SdkTracerProvider::builder()
             .with_simple_exporter(exporter.clone())
             .build();
-        let layer = tracing_opentelemetry::layer()
-            .with_tracer(provider.tracer("tuido"))
-            .with_filter(super::span_filter());
+        let layer = super::span_layer(provider.tracer("tuido")).with_filter(super::span_filter());
         let subscriber = tracing_subscriber::registry().with(layer);
         let default = tracing::subscriber::set_default(subscriber);
         SpanCapture {

@@ -85,8 +85,9 @@ background threads, time out after 2 seconds, and never block a request.
   a global setting in your shell does not start exporting.
 - **Plain `http://` only.** `https://` is refused: there is no TLS support.
   Run a local collector and let it forward over TLS.
-- **Header caveat.** The OpenTelemetry SDK still merges the
-  `OTEL_EXPORTER_OTLP_HEADERS` env var into the configured headers, and reads
+- **Header caveat.** With export on, the OpenTelemetry SDK merges the
+  `OTEL_EXPORTER_OTLP_HEADERS` env var into the HTTP exporter's headers, and
+  the env value wins on a key conflict. The SDK also reads
   its batching tuning vars (`OTEL_BSP_*`, `OTEL_METRIC_EXPORT_INTERVAL`).
 - **Never exported:** todo titles, notes, descriptions, URLs, search queries,
   notes bodies and service error messages. Spans, logs and metrics carry only

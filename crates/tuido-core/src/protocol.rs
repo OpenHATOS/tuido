@@ -22,6 +22,10 @@ pub struct Envelope {
     pub id: u64,
     pub actor: String,
     pub req: Request,
+    /// W3C trace context (`00-<trace>-<span>-<flags>`) of the caller's span.
+    /// Optional; a receiver ignores it when absent or malformed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traceparent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -114,6 +118,49 @@ pub enum Request {
     },
 }
 
+impl Request {
+    /// The variant name, e.g. `"AddTodo"`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Request::Ping => "Ping",
+            Request::Version => "Version",
+            Request::GetList { .. } => "GetList",
+            Request::AddTodo { .. } => "AddTodo",
+            Request::UpdateTodo { .. } => "UpdateTodo",
+            Request::MoveTodo { .. } => "MoveTodo",
+            Request::DeleteTodo { .. } => "DeleteTodo",
+            Request::GetActivity { .. } => "GetActivity",
+            Request::MoveList { .. } => "MoveList",
+            Request::Subscribe { .. } => "Subscribe",
+            Request::AddLink { .. } => "AddLink",
+            Request::RemoveLink { .. } => "RemoveLink",
+            Request::Search { .. } => "Search",
+            Request::GetNotes { .. } => "GetNotes",
+            Request::SetNotes { .. } => "SetNotes",
+        }
+    }
+
+    /// The list this request addresses (`MoveList`: the source).
+    pub fn list_key(&self) -> Option<&ListKey> {
+        match self {
+            Request::GetList { key, .. }
+            | Request::AddTodo { key, .. }
+            | Request::UpdateTodo { key, .. }
+            | Request::MoveTodo { key, .. }
+            | Request::DeleteTodo { key, .. }
+            | Request::GetActivity { key, .. }
+            | Request::Subscribe { key, .. }
+            | Request::AddLink { key, .. }
+            | Request::RemoveLink { key, .. }
+            | Request::Search { key, .. }
+            | Request::GetNotes { key, .. }
+            | Request::SetNotes { key, .. } => Some(key),
+            Request::MoveList { from, .. } => Some(from),
+            Request::Ping | Request::Version => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Response {
@@ -196,6 +243,19 @@ pub enum ErrorCode {
     Internal,
 }
 
+impl ErrorCode {
+    /// The wire (serde snake_case) name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ErrorCode::NotImplemented => "not_implemented",
+            ErrorCode::NotFound => "not_found",
+            ErrorCode::Invalid => "invalid",
+            ErrorCode::AlreadyRunning => "already_running",
+            ErrorCode::Internal => "internal",
+        }
+    }
+}
+
 /// One pushed change on a subscribed connection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventFrame {
@@ -249,11 +309,79 @@ mod tests {
             id: 1,
             actor: "user".into(),
             req: Request::Ping,
+            traceparent: None,
         };
         assert_eq!(
             serde_json::to_string(&e).unwrap(),
             r#"{"id":1,"actor":"user","req":{"type":"Ping"}}"#
         );
+    }
+
+    #[test]
+    fn envelope_traceparent_roundtrip() {
+        let tp = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        let e = Envelope {
+            id: 1,
+            actor: "user".into(),
+            req: Request::Ping,
+            traceparent: Some(tp.into()),
+        };
+        let s = serde_json::to_string(&e).unwrap();
+        assert!(s.contains(tp), "{s}");
+        assert_eq!(serde_json::from_str::<Envelope>(&s).unwrap(), e);
+    }
+
+    #[test]
+    fn envelope_without_traceparent_parses() {
+        let e: Envelope =
+            serde_json::from_str(r#"{"id":1,"actor":"a","req":{"type":"Ping"}}"#).unwrap();
+        assert_eq!(e.traceparent, None);
+    }
+
+    #[test]
+    fn request_kind_and_list_key() {
+        let k = key();
+        let add = Request::AddTodo {
+            key: k.clone(),
+            parent_id: None,
+            title: "t".into(),
+            note: None,
+            url: None,
+            description: None,
+            blocks: None,
+        };
+        assert_eq!(add.kind(), "AddTodo");
+        assert_eq!(add.list_key(), Some(&k));
+        let to = ListKey {
+            branch: Some("other".into()),
+            ..k.clone()
+        };
+        let mv = Request::MoveList {
+            from: k.clone(),
+            to,
+        };
+        assert_eq!(mv.kind(), "MoveList");
+        assert_eq!(mv.list_key(), Some(&k));
+        assert_eq!(Request::Ping.kind(), "Ping");
+        assert_eq!(Request::Ping.list_key(), None);
+        assert_eq!(Request::Version.kind(), "Version");
+        assert_eq!(Request::Version.list_key(), None);
+    }
+
+    #[test]
+    fn error_code_as_str_matches_wire() {
+        for c in [
+            ErrorCode::NotImplemented,
+            ErrorCode::NotFound,
+            ErrorCode::Invalid,
+            ErrorCode::AlreadyRunning,
+            ErrorCode::Internal,
+        ] {
+            assert_eq!(
+                serde_json::to_string(&c).unwrap(),
+                format!("\"{}\"", c.as_str())
+            );
+        }
     }
 
     #[test]

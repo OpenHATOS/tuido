@@ -48,6 +48,7 @@ impl ServiceClient {
             id,
             actor: actor.to_string(),
             req,
+            traceparent: crate::telemetry::current_traceparent(),
         };
         let mut line = serde_json::to_string(&env).map_err(|e| Error::Protocol(e.to_string()))?;
         line.push('\n');
@@ -401,5 +402,50 @@ mod tests {
             }
             other => panic!("expected ServiceUnavailable, got {:?}", other.err()),
         }
+    }
+
+    #[tokio::test]
+    async fn call_sends_traceparent_of_current_span() {
+        use crate::telemetry::test_support::SpanCapture;
+        use tracing::Instrument as _;
+
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::from_home(t.path().into());
+        let listener = UnixListener::bind(&paths.socket).unwrap();
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (r, mut w) = stream.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let mut seen = Vec::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let env: Envelope = serde_json::from_str(&line).unwrap();
+                seen.push(env.traceparent.clone());
+                let mut out = serde_json::to_string(&Reply {
+                    id: env.id,
+                    body: ReplyBody::Ok(Response::Pong),
+                })
+                .unwrap();
+                out.push('\n');
+                w.write_all(out.as_bytes()).await.unwrap();
+                if seen.len() == 2 {
+                    break;
+                }
+            }
+            seen
+        });
+        let cap = SpanCapture::start();
+        let mut c = ServiceClient::connect(&paths).await.unwrap();
+        let span = tracing::info_span!(target: "tuido_core", "caller");
+        c.call("t", Request::Ping).instrument(span).await.unwrap();
+        c.call("t", Request::Ping).await.unwrap();
+        let spans = cap.finish();
+        let seen = srv.await.unwrap();
+        let caller = spans.iter().find(|s| s.name == "caller").unwrap();
+        let tp = seen[0].as_deref().expect("traceparent inside a span");
+        assert!(
+            tp.contains(&caller.span_context.trace_id().to_string()),
+            "{tp}"
+        );
+        assert_eq!(seen[1], None);
     }
 }
