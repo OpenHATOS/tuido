@@ -19,6 +19,7 @@ position) picks another branch of the same repository.
 | `tuido done <id>` | mark done |
 | `tuido rm <id>` | delete (with children) |
 | `tuido move-list <from> <to>` | re-key a list from one branch name to another in this repo, e.g. after `git branch -m` |
+| `tuido notes [edit]` | print this branch's notes; `edit` opens them in `$EDITOR` and prints `notes saved` if changed |
 
 `<id>` accepts a full id, the 8-character short id that `ls` prints (the id's
 last 8 characters), or any unique prefix or suffix of an id. Changes from the

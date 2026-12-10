@@ -68,6 +68,17 @@ pub enum Command {
     Rm { id: String },
     /// Move a list from one branch name to another in this repository.
     MoveList { from: String, to: String },
+    /// Print this branch's notes, or edit them with `notes edit`.
+    Notes {
+        #[command(subcommand)]
+        action: Option<NotesCommand>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotesCommand {
+    /// Edit the notes in $EDITOR.
+    Edit,
 }
 
 #[cfg(test)]
@@ -155,6 +166,19 @@ mod tests {
             Some(Command::Search { words, all: true, done: true }) if words == ["oauth", "secret"]
         ));
         assert!(Cli::try_parse_from(["tuido", "search"]).is_err());
+    }
+
+    #[test]
+    fn parses_notes() {
+        let c = Cli::try_parse_from(["tuido", "notes"]).unwrap();
+        assert!(matches!(c.command, Some(Command::Notes { action: None })));
+        let c = Cli::try_parse_from(["tuido", "notes", "edit"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::Notes {
+                action: Some(NotesCommand::Edit)
+            })
+        ));
     }
 
     #[test]

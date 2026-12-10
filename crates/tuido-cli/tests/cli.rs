@@ -83,9 +83,19 @@ impl Home {
     }
 
     fn run(&self, args: &[&str], stdin: Option<&str>) -> std::process::Output {
+        self.run_env(args, stdin, &[])
+    }
+
+    fn run_env(
+        &self,
+        args: &[&str],
+        stdin: Option<&str>,
+        env: &[(&str, &std::path::Path)],
+    ) -> std::process::Output {
         use std::io::Write;
         let mut child = tuido()
             .args(args)
+            .envs(env.iter().copied())
             .env("TUIDO_HOME", self.tmp.path().join("h"))
             .current_dir(self.tmp.path())
             .stdin(std::process::Stdio::piped())
@@ -145,4 +155,21 @@ fn block_search_describe_end_to_end() {
     let show = h.ok(&["show", &secret], None);
     assert!(show.contains("rotate keys"), "{show}");
     assert!(show.contains("blocks:"), "{show}");
+}
+
+#[test]
+fn notes_edit_then_print() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = Home::new();
+    let script = h.tmp.path().join("editor.sh");
+    std::fs::write(&script, "#!/bin/sh\nprintf 'idea one\\n' > \"$1\"\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = h.run_env(&["notes", "edit"], None, &[("EDITOR", &script)]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("notes saved"));
+    assert_eq!(h.ok(&["notes"], None), "idea one\n");
 }

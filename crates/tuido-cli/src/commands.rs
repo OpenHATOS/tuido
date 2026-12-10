@@ -10,7 +10,7 @@ use tuido_core::paths::{self, Paths};
 use tuido_core::protocol::{Request, Response, SearchHit};
 use tuido_core::tree::{build_tree, flatten};
 
-use crate::cli::Command;
+use crate::cli::{Command, NotesCommand};
 
 /// Actor recorded for changes made from the CLI and TUI.
 pub const USER: &str = "user";
@@ -160,6 +160,26 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
             match c.call(USER, req).await? {
                 Response::SearchResults { hits } => print!("{}", render_hits(&hits, &key)),
                 other => bail!("unexpected reply: {other:?}"),
+            }
+        }
+        Command::Notes { action } => {
+            let body = match c.call(USER, Request::GetNotes { key: key.clone() }).await? {
+                Response::Notes { body, .. } => body,
+                other => bail!("unexpected reply: {other:?}"),
+            };
+            match action {
+                None => {
+                    print!("{body}");
+                    if !body.is_empty() && !body.ends_with('\n') {
+                        println!();
+                    }
+                }
+                Some(NotesCommand::Edit) => {
+                    if let Some(new) = crate::editor::edit(&body)? {
+                        c.call(USER, Request::SetNotes { key, body: new }).await?;
+                        println!("notes saved");
+                    }
+                }
             }
         }
         Command::MoveList { from, to } => {

@@ -9,7 +9,7 @@ use serde_json::Value;
 /// service binary is configured to a path that does not exist, so the tool
 /// call must fail as a tool-level error rather than breaking the session.
 #[test]
-fn lists_six_tools_without_service() {
+fn lists_tools_without_service() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
@@ -86,6 +86,7 @@ fn lists_six_tools_without_service() {
             "add_todo",
             "delete_todo",
             "get_activity",
+            "get_notes",
             "get_todo",
             "list_todos",
             "move_todo",

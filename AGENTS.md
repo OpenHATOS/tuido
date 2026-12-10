@@ -68,7 +68,7 @@ cargo fmt --all --check
 ## Using tuido while you work on tuido
 
 If the `tuido` MCP server is configured, use it for your own task list:
-call `get_activity` and `list_todos` when you start or resume, break the work
+call `get_activity`, `list_todos` and `get_notes` (the user's ideas for you) when you start or resume, break the work
 into todos, mark each `in_progress` before starting and `done` when finished.
 When you can't proceed, add a todo saying what would unblock you with `blocks`
 set to the stuck todo (you can't set `blocked` directly). Put detail in

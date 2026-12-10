@@ -35,6 +35,7 @@ what went wrong. The MCP session itself never fails.
 | `move_todo` | `id, parent_id?, position?, branch?, actor?` | `{"todo":{…}}` (compact); omit `parent_id` for top level |
 | `delete_todo` | `id, branch?, actor?` | `{"deleted":"<id>"}` (children too) |
 | `get_activity` | `limit?, branch?` | `{"activity":[{actor,action,summary,at,…}]}`, newest first |
+| `get_notes` | `branch?` | `{"body":"…","updated_at":"<rfc3339> or null"}`; the user's notes for the list (read-only for agents) |
 
 Statuses shown are effective: `pending`, `in_progress`, `done`, or `blocked`
 (waiting on an open blocker). `update_todo` accepts only `pending`,
@@ -53,7 +54,9 @@ The server sends these instructions to the agent at initialization:
 > `blocks` set to the stuck todo's id; blocked status comes only from these
 > links, and a blocked todo can't be started. Put a todo's detail in
 > `description` and keep `note` to one line. Use `search_todos` before adding
-> a todo that may already exist.
+> a todo that may already exist. Read `get_notes` when you start; the user
+> leaves ideas there. Turn one into a todo when you act on it; don't expect
+> to edit notes.
 
 ## Attribution
 

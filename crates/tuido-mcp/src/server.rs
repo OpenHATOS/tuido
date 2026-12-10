@@ -24,7 +24,8 @@ you start it and done as soon as it is finished. When you can't proceed, add a t
 what would unblock it, with blocks set to the stuck todo's id; blocked status comes only from \
 these links, and a blocked todo can't be started. Put a todo's detail in description and keep \
 note to one line. Use search_todos before adding a todo that may already exist. Keep the list \
-current; it is how progress is reported.";
+current; it is how progress is reported. Read get_notes when you start; the user leaves ideas \
+there. Turn one into a todo when you act on it; don't expect to edit notes.";
 
 /// Status values accepted by the tools.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -140,6 +141,12 @@ pub struct BlockerArgs {
 pub struct GetArgs {
     /// Id of the todo.
     pub id: String,
+    /// Another branch of this repository instead of the current one.
+    pub branch: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct NotesArgs {
     /// Another branch of this repository instead of the current one.
     pub branch: Option<String>,
 }
@@ -498,6 +505,26 @@ impl TuidoMcp {
     }
 
     #[tool(
+        description = "The user's notes for this branch: ideas and reminders left for agents. Read them when you start; turn an idea into a todo when you act on it. Agents can't edit notes."
+    )]
+    async fn get_notes(
+        &self,
+        Parameters(a): Parameters<NotesArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let key = self.key_for(a.branch);
+        Ok(match self.call("reader", Request::GetNotes { key }).await {
+            Ok(Response::Notes {
+                body, updated_at, ..
+            }) => json(serde_json::json!({
+                "body": body,
+                "updated_at": updated_at.map(|t| t.to_rfc3339()),
+            })),
+            Ok(other) => error(format!("unexpected reply: {other:?}")),
+            Err(e) => error(e.to_string()),
+        })
+    }
+
+    #[tool(
         description = "Full-text search over todo titles, notes, descriptions and urls. Each word matches as a prefix; all words are required. Open todos in this list by default; set all_lists or include_done to widen it."
     )]
     async fn search_todos(
@@ -552,6 +579,11 @@ mod tests {
             blocked_by: Vec::new(),
             waiting_on: Vec::new(),
         }
+    }
+
+    #[test]
+    fn instructions_mention_notes() {
+        assert!(INSTRUCTIONS.contains("Read get_notes when you start"));
     }
 
     #[test]
