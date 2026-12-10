@@ -8,7 +8,9 @@ use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
-use tuido_core::model::{Activity, Agent, ListKey, Status, Todo, dependents};
+use tuido_core::model::{
+    Activity, Agent, ListKey, Resource, ResourceHolder, Status, Todo, dependents,
+};
 use tuido_core::protocol::SearchHit;
 use tuido_core::tree::{TodoNode, build_tree, flatten};
 
@@ -59,6 +61,17 @@ pub enum Mode {
     /// `Unclaim from <label>? y/n`
     ConfirmUnclaim {
         id: String,
+        label: String,
+    },
+    /// The `R` picker: one row per holder, plus one per resource with a
+    /// free slot (see `App::resource_rows`).
+    PickResource {
+        selected: usize,
+    },
+    /// `Force-release <name> from <label>? y/n`
+    ConfirmForceRelease {
+        name: String,
+        holder: String,
         label: String,
     },
 }
@@ -119,6 +132,11 @@ pub enum Action {
     },
     /// Release the claim on this todo.
     Unclaim(String),
+    /// Release `holder`'s hold on resource `name` (the user override).
+    ForceRelease {
+        name: String,
+        holder: String,
+    },
 }
 
 impl Action {
@@ -139,6 +157,7 @@ impl Action {
             Action::OpenOther { .. } => "open_other",
             Action::SaveNotes { .. } => "save_notes",
             Action::Unclaim(_) => "unclaim",
+            Action::ForceRelease { .. } => "force_release",
         }
     }
 }
@@ -281,6 +300,8 @@ pub struct App {
     pub notes: Notes,
     /// Live agents of this list, for the header strip.
     pub agents: Vec<Agent>,
+    /// Every shared resource, for the resources strip and the `R` picker.
+    pub resources: Vec<Resource>,
     /// Set after a failed save on quit: the next quit skips the save.
     pub quit_anyway: bool,
     /// Clickable areas, refilled by `ui::render` every frame.
@@ -323,17 +344,29 @@ impl App {
             tab: Tab::Todos,
             notes: Notes::new(),
             agents: Vec::new(),
+            resources: Vec::new(),
             quit_anyway: false,
             hits: HitMap::default(),
             last_click: None,
         }
     }
 
+    /// A prompt or picker that takes keys is open (a restart waits for it).
+    fn prompting(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::ConfirmUnclaim { .. }
+                | Mode::PickResource { .. }
+                | Mode::ConfirmForceRelease { .. }
+        )
+    }
+
     /// The user is mid-edit somewhere a restart would interrupt: a prompt
-    /// with text, the Notes editor out of normal mode, or a typed search query.
+    /// with text, a confirmation or picker, the Notes editor out of normal
+    /// mode, or a typed search query.
     fn typing(&self) -> bool {
         matches!(&self.mode, Mode::Input { buffer, .. } if !buffer.is_empty())
-            || matches!(self.mode, Mode::ConfirmUnclaim { .. })
+            || self.prompting()
             || self.notes.editing()
             || self.search_query_typed()
     }
@@ -366,7 +399,8 @@ impl App {
     pub fn take_due_restart(&mut self) -> bool {
         if self.restart_pending
             && !self.restart_held
-            && !matches!(self.mode, Mode::Input { .. } | Mode::ConfirmUnclaim { .. })
+            && !matches!(self.mode, Mode::Input { .. })
+            && !self.prompting()
             && !self.notes.editing()
             && !self.search_query_typed()
         {
@@ -379,6 +413,95 @@ impl App {
 
     pub fn set_agents(&mut self, agents: Vec<Agent>) {
         self.agents = agents;
+    }
+
+    /// Replace the resources; an open picker keeps a valid row.
+    pub fn set_resources(&mut self, resources: Vec<Resource>) {
+        self.resources = resources;
+        let rows = self.resource_rows().len();
+        if let Mode::PickResource { selected } = &mut self.mode {
+            if rows == 0 {
+                self.mode = Mode::Normal;
+            } else {
+                *selected = (*selected).min(rows - 1);
+            }
+        }
+    }
+
+    /// The resources strip: `pi ■ tuido / 3 (+2) · phones □□` (■ a holder,
+    /// □ a free slot, `(+N)` waiting). `None` when there are no resources.
+    pub fn resources_line(&self) -> Option<String> {
+        if self.resources.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = self
+            .resources
+            .iter()
+            .map(|r| {
+                let mut s = r.name.clone();
+                for h in &r.holders {
+                    s.push_str(&format!(" ■ {}", h.label));
+                }
+                let free = (r.slots as usize).saturating_sub(r.holders.len());
+                if free > 0 {
+                    s.push(' ');
+                    s.push_str(&"□".repeat(free));
+                }
+                if !r.queue.is_empty() {
+                    s.push_str(&format!(" (+{})", r.queue.len()));
+                }
+                s
+            })
+            .collect();
+        Some(parts.join(" · "))
+    }
+
+    /// The `R` picker's rows: (resource, a holder), one per holder; a
+    /// resource with a free slot also gets one (resource, None).
+    pub fn resource_rows(&self) -> Vec<(&Resource, Option<&ResourceHolder>)> {
+        let mut rows = Vec::new();
+        for r in &self.resources {
+            rows.extend(r.holders.iter().map(|h| (r, Some(h))));
+            if (r.slots as usize) > r.holders.len() {
+                rows.push((r, None));
+            }
+        }
+        rows
+    }
+
+    fn pick_resource_key(&mut self, selected: usize, code: KeyCode) -> Option<Action> {
+        let rows = self.resource_rows().len();
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.mode = Mode::PickResource {
+                    selected: (selected + 1).min(rows.saturating_sub(1)),
+                };
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.mode = Mode::PickResource {
+                    selected: selected.saturating_sub(1),
+                };
+            }
+            KeyCode::Enter => {
+                let rows = self.resource_rows();
+                match rows.get(selected) {
+                    Some((r, Some(h))) => {
+                        self.mode = Mode::ConfirmForceRelease {
+                            name: r.name.clone(),
+                            holder: h.holder.clone(),
+                            label: h.label.clone(),
+                        };
+                    }
+                    Some((r, None)) => {
+                        self.message = Some(format!("{} has a free slot", r.name));
+                    }
+                    None => {}
+                }
+            }
+            // Esc, q and anything else close the picker.
+            _ => {}
+        }
+        None
     }
 
     /// Select this todo when it first appears in a snapshot.
@@ -492,6 +615,13 @@ impl App {
             },
             Mode::ConfirmUnclaim { id, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => Some(Action::Unclaim(id)),
+                _ => None,
+            },
+            Mode::PickResource { selected } => self.pick_resource_key(selected, key.code),
+            Mode::ConfirmForceRelease { name, holder, .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    Some(Action::ForceRelease { name, holder })
+                }
                 _ => None,
             },
         }
@@ -847,6 +977,13 @@ impl App {
                     self.mode = Mode::ConfirmUnclaim { id: t.id, label };
                 }
             }
+            KeyCode::Char('R') => {
+                if self.resource_rows().is_empty() {
+                    self.message = Some("no shared resources".into());
+                } else {
+                    self.mode = Mode::PickResource { selected: 0 };
+                }
+            }
             KeyCode::Char('d') => {
                 if let Some(t) = sel {
                     self.mode = Mode::ConfirmDelete {
@@ -1133,6 +1270,33 @@ pub(crate) mod fixtures {
         }
     }
 
+    /// `pi` (1 slot) held by `tuido / 3` with two waiting; `phones` (2 slots) free.
+    pub fn resources() -> Vec<tuido_core::model::Resource> {
+        use tuido_core::model::{Resource, ResourceHolder};
+        let h = |holder: &str, label: &str| ResourceHolder {
+            holder: holder.into(),
+            label: label.into(),
+            purpose: Some("smoke tests".into()),
+            since: Utc::now(),
+        };
+        vec![
+            Resource {
+                name: "pi".into(),
+                slots: 1,
+                description: None,
+                holders: vec![h("a3", "tuido / 3")],
+                queue: vec![h("a4", "tuido / 4"), h("user", "you")],
+            },
+            Resource {
+                name: "phones".into(),
+                slots: 2,
+                description: None,
+                holders: vec![],
+                queue: vec![],
+            },
+        ]
+    }
+
     /// The mockup from the design: a parent with three children, one nested deeper.
     pub fn sample() -> (Vec<Todo>, Vec<Activity>) {
         let mut oauth = todo("o", Some("p"), 2, Status::Pending, "OAuth callback");
@@ -1369,6 +1533,78 @@ mod tests {
         assert!(press(&mut app, KeyCode::Char('n')).is_none());
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(Action::Unclaim("p".into()).name(), "unclaim");
+    }
+
+    #[test]
+    fn resources_strip_renders() {
+        let mut app = loaded();
+        assert_eq!(app.resources_line(), None);
+        app.set_resources(resources());
+        assert_eq!(
+            app.resources_line().as_deref(),
+            Some("pi ■ tuido / 3 (+2) · phones □□")
+        );
+        // A second slot, one held: the holder then the free slot.
+        let mut rs = resources();
+        rs[0].slots = 2;
+        rs[0].queue.clear();
+        app.set_resources(rs);
+        assert_eq!(
+            app.resources_line().as_deref(),
+            Some("pi ■ tuido / 3 □ · phones □□")
+        );
+    }
+
+    #[test]
+    fn r_force_release_confirms() {
+        let mut app = loaded();
+        // Nothing to pick yet.
+        assert!(press(&mut app, KeyCode::Char('R')).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.message.is_some());
+        app.set_resources(resources());
+        assert!(press(&mut app, KeyCode::Char('R')).is_none());
+        assert!(matches!(app.mode, Mode::PickResource { selected: 0 }));
+        // The picker counts as typing: a restart waits until it closes.
+        assert_eq!(app.restart_requested(), None);
+        assert!(!app.take_due_restart());
+        // Row 1 is phones' free slot: nothing to release.
+        press(&mut app, KeyCode::Char('j'));
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        assert!(app.message.as_deref().unwrap_or("").contains("phones"));
+        assert!(app.take_due_restart());
+
+        press(&mut app, KeyCode::Char('R'));
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(matches!(
+            &app.mode,
+            Mode::ConfirmForceRelease { name, holder, label }
+                if name == "pi" && holder == "a3" && label == "tuido / 3"
+        ));
+        assert_eq!(app.restart_requested(), None);
+        assert!(!app.take_due_restart());
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Some(Action::ForceRelease {
+                name: "pi".into(),
+                holder: "a3".into()
+            })
+        );
+        assert!(app.take_due_restart());
+        // Anything else cancels; esc closes the picker.
+        press(&mut app, KeyCode::Char('R'));
+        press(&mut app, KeyCode::Enter);
+        assert!(press(&mut app, KeyCode::Char('n')).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        press(&mut app, KeyCode::Char('R'));
+        assert!(press(&mut app, KeyCode::Esc).is_none());
+        assert_eq!(app.mode, Mode::Normal);
+        let a = Action::ForceRelease {
+            name: "pi".into(),
+            holder: "a3".into(),
+        };
+        assert_eq!(a.name(), "force_release");
     }
 
     #[test]

@@ -12,6 +12,7 @@ type Result<T> = std::result::Result<T, ServiceError>;
 
 const NAME_MAX: usize = 64;
 const DESCRIPTION_MAX: usize = 1024;
+const PURPOSE_MAX: usize = 1024;
 const SLOTS_MAX: u32 = 64;
 /// The holder id used by the CLI/TUI user.
 pub(crate) const USER: &str = "user";
@@ -270,6 +271,11 @@ impl Store {
         purpose: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Acquired> {
+        if purpose.is_some_and(|p| p.len() > PURPOSE_MAX) {
+            return Err(ServiceError::Invalid(format!(
+                "purpose is limited to {PURPOSE_MAX} bytes"
+            )));
+        }
         let tx = self.conn.transaction()?;
         let slots = slots_of(&tx, name)?;
         let in_holds: bool = tx.query_row(
@@ -489,6 +495,23 @@ mod tests {
             .define_resource("pi-4.a_b", Some(3), None, "u", t0())
             .unwrap();
         assert_eq!((r.slots, r.description.as_deref()), (3, Some("a board")));
+    }
+
+    #[test]
+    fn purpose_is_capped_at_1_kib() {
+        let (_t, mut s) = store();
+        defined(&mut s, "pi", 1);
+        let long = "x".repeat(1025);
+        assert!(matches!(
+            s.acquire("pi", "a", Some(&long), t0()),
+            Err(ServiceError::Invalid(_))
+        ));
+        assert!(holders(&s, "pi").is_empty());
+        let max = "x".repeat(1024);
+        assert_eq!(
+            s.acquire("pi", "a", Some(&max), t0()).unwrap(),
+            Acquired::Held
+        );
     }
 
     #[test]

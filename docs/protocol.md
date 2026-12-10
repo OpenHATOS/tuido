@@ -34,8 +34,8 @@ line, in order. One connection can carry any number of requests.
 
 ## Requests
 
-Every request except `Ping`, `Version`, `Heartbeat` and `DeregisterAgent`
-carries a `ListKey` (`{"project":"…","branch":"…"|null}`, see
+Every request except `Ping`, `Version`, `Heartbeat`, `DeregisterAgent` and
+the resource requests (resources are global) carries a `ListKey` (`{"project":"…","branch":"…"|null}`, see
 [data-model.md](data-model.md)).
 
 | `type` | Fields | `ok` response |
@@ -60,6 +60,12 @@ carries a `ListKey` (`{"project":"…","branch":"…"|null}`, see
 | `DeregisterAgent` | `agent_id` | `Ok`; the agent is gone and its claims are released |
 | `ListAgents` | `key, all?` | `Agents { agents: [Agent] }`; `all` includes agents that are gone |
 | `Unclaim` | `key, id` | `Todo { todo }`; releases the claim on the todo, leaving its status. The user override: refused (`invalid`) when the envelope carries `agent` |
+| `DefineResource` | `name, slots?, description?` | `Resources { resources: [Resource] }` (the one defined). Creates or updates; omitted fields keep their value (new: 1 slot), `""` clears the description. `name` matches `[a-z0-9._-]{1,64}`, `slots` is 1..=64, `description` at most 1 KiB; otherwise `invalid`. More slots go to the queue at once |
+| `DeleteResource` | `name` | `Ok`. User only (`invalid` with `agent`); `invalid` while anyone holds it; its queue goes too |
+| `AcquireResource` | `name, purpose?` | `Acquired { held: true, position: null, held_by: [] }`, or `Acquired { held: false, position, held_by: [ResourceHolder] }` when queued (`position` 1 = next). The holder is the envelope's `agent` (`not_found: agent` if the service doesn't know it), else `user`. Idempotent: a holder gets `held` again, a waiter its position. `purpose` at most 1 KiB |
+| `ReleaseResource` | `name, holder?` | `Ok`: gives back the hold, or leaves the queue; a free slot goes to the queue head in the same transaction. `holder` (an agent id, or `user`) force-releases someone else's hold: only without `agent` (`invalid` otherwise). `not_found` if the holder neither holds nor waits |
+| `ListResources` | — | `Resources { resources: [Resource] }`, by name |
+| `ResourceActivity` | `limit?` | `ResourceActivity { entries: [ResourceActivity] }`, newest first; default 20, max 500 |
 
 Requests carrying `agent`:
 
@@ -76,6 +82,14 @@ Requests carrying `agent`:
   client registers again.
 
 A `Todo` may also carry `claimed_by` (the claiming agent's label; omitted when unclaimed).
+
+A `Resource` is `{name, slots, description?, holders, queue}`; `holders` (in
+grant order) and `queue` (FIFO) are `ResourceHolder`s:
+`{holder, label, purpose?, since}`, where `holder` is an agent id or `user`
+and `label` is how it is shown (the agent's label, or `you`). When a queued
+agent is granted a slot it gets the nudge `tuido: resource "<name>" is yours
+now` (typed when it is idle, else on its next successful reply). An agent
+can't register with the id `user` (`invalid`).
 
 Every `Todo` in a response carries `blocked_by` and `waiting_on` (see
 [data-model.md](data-model.md#blocked)); its `status` is the stored one, and
@@ -110,9 +124,10 @@ ignored, and closing the connection ends the subscription.
 `NotesChanged` carries only the key; clients refetch with `GetNotes`.
 
 `ResourcesChanged` has no key: resources are global, so every subscriber gets
-it, whatever list it subscribed to. It is sent when a resource's holders or
-queue change, including when an agent goes away and its holds are released
-and handed to the next in line.
+it, whatever list it subscribed to. It is sent after every `DefineResource`,
+`DeleteResource`, `AcquireResource` and `ReleaseResource`, and when an agent
+goes away and its holds or queue places are released (and handed to the next
+in line). Clients refetch with `ListResources`.
 
 Link changes emit `TodoChanged` for the todo that waits. A status change can
 change other todos' effective status too; since clients refetch on any
@@ -122,8 +137,8 @@ event, no separate event is sent for them.
 to restart. Every subscriber receives it. Clients reconnect, and the TUI
 re-execs itself.
 
-Apart from `Restarting`, which every subscriber receives, a subscriber
-receives events whose `key` equals its own (for `ListMoved`: `from` or `to`).
+Apart from `ResourcesChanged` and `Restarting`, which every subscriber
+receives, a subscriber receives events whose `key` equals its own (for `ListMoved`: `from` or `to`).
 A slow subscriber can miss events. Clients therefore treat any event as
 "refetch", as the TUI does, rather than applying deltas.
 
@@ -131,8 +146,8 @@ A slow subscriber can miss events. Clients therefore treat any event as
 
 | `code` | Meaning |
 |---|---|
-| `not_found` | list or todo doesn't exist (or isn't in that list) |
-| `invalid` | bad input: blank title, cycle or link loop, target list exists, bad url, oversized description or notes, setting `blocked`, starting a blocked todo, empty search, malformed line |
+| `not_found` | list, todo, resource or (for an agent's request) the agent doesn't exist, or the holder neither holds nor waits for the resource |
+| `invalid` | bad input: blank title, cycle or link loop, target list exists, bad url, oversized description, purpose or notes, setting `blocked`, starting a blocked todo, empty search, malformed line, bad resource name or slots, deleting a held resource, a user-only request from an agent |
 | `already_running` | reserved (a second service exits rather than replying) |
 | `not_implemented` | reserved for requests a service version doesn't support |
 | `conflict` | the request clashes with current state (a todo claimed by another agent) |

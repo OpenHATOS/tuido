@@ -22,6 +22,12 @@ position) picks another branch of the same repository.
 | `tuido agents [--all]` | one line per agent working in this list: `<label>  <actor>  <state or ->  <branch>  seen 12s ago` (`no agents` when none); `--all` includes agents that are gone |
 | `tuido unclaim <id>` | release an agent's claim on a todo (the status stays); prints `unclaimed <short id>  <title>` |
 | `tuido notes [edit]` | print this branch's notes; `edit` opens them in `$EDITOR` and prints `notes saved` if changed |
+| `tuido resources` | shared resources (global, not per list), one line each: `<name>  <held>/<slots>  <holders>  [N queued]`, holders as `<label>: <purpose> (<age>)` or `free` (`no resources` when none) |
+| `tuido resources define <name> [--slots N] [--description <text>]` | create a resource or change it; prints `defined <name> (N slots)` |
+| `tuido resources acquire <name> [--purpose <text>]` | hold it yourself (as `user`, never garbage-collected): `acquired <name>`, or `queued for <name> (position N, held by …)` |
+| `tuido resources release <name> [--holder <label-or-id>]` | give back your hold or leave the queue; `--holder` force-releases an agent's hold (its label as shown, or its id): `released <name> from <label>` |
+| `tuido resources rm <name>` | delete it (refused while held) |
+| `tuido resources log` | resource activity, newest first: `<age>  <summary>` |
 
 `<id>` accepts a full id, the 8-character short id that `ls` prints (the id's
 last 8 characters), or any unique prefix or suffix of an id. Changes from the
@@ -33,6 +39,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 
 ```
  tuido · hatos/tuido @ feat/auth  [Todos] Notes        [/ search] ● live
+ pi ■ tuido / 3 (+2) · phones □□
  ─────────────────────────────────────────────────────────
  ▾ [~] Implement auth flow
      [x] Add users table migration
@@ -43,7 +50,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
  ▸ [ ] Write docs ↗ (2)
  ─────────────────────────────────────────────────────────
  14:02 claude-code:3f2a9c1e  status → done: "Add users table migration"
- q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  C unclaim  ⏎ fold
+ q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  C unclaim  R resources  ⏎ fold
 ```
 
 - Header: repository (last two path parts) and branch, then the tabs
@@ -53,6 +60,10 @@ Errors print `tuido: <message>` to stderr and exit 1.
   With agents registered it adds `agents: <label> ●|○ …` after the tabs: `●`
   (green) working, `○` idle or unknown. The strip refreshes on each
   `AgentsChanged` event.
+- Resources strip (only when a shared resource exists), under the header:
+  `<name>` then `■ <label>` per holder, `□` per free slot and `(+N)` when N
+  wait, resources separated by ` · `. It refreshes on each
+  `ResourcesChanged` event; if fetching fails, the previous strip stays.
 - Tree: `[ ]` pending, `[~]` in progress, `[x]` done, `[!]` blocked (waiting
   on an open todo; `⧗ waiting on:` names them). `≡` marks a description, `↗`
   a url. `▾`/`▸` mark expanded/folded parents; folded parents show their
@@ -76,6 +87,7 @@ Errors print `tuido: <message>` to stderr and exit 1.
 | `e` | edit title |
 | `d` then `y` | delete (any other key cancels) |
 | `C` then `y` | on a claimed todo: `Unclaim from <label>? y/n` releases the claim (any other key cancels; does nothing on an unclaimed todo) |
+| `R` | open the resources picker: one row per holder (`pi  ■ tuido / 3: <purpose>`) and per resource with a free slot; `↑`/`↓` move, `⏎` on a holder asks `Force-release pi from tuido / 3? y/n` (`y` releases it, the next in line gets it; any other key cancels), `Esc` closes |
 | `v` | open the detail view of the selected todo |
 | `/` | open the search view |
 | `2` | switch to the Notes tab |
@@ -159,7 +171,8 @@ Results answer the newest search only; older ones are dropped.
 
 The TUI captures the mouse, so **hold Shift while dragging to select terminal
 text** (the terminal takes over while Shift is down). Mouse input is ignored
-while a prompt or a delete or unclaim confirmation is open.
+while a prompt, the resources picker, or a delete, unclaim or force-release
+confirmation is open.
 
 | Click | Action |
 |---|---|
@@ -184,8 +197,8 @@ and the view updates from the resulting event.
 When a new version is installed, the service restarts itself and tells the
 pane, which re-execs its own (new) binary in place: same pid, same pane,
 same selected todo; folds and scroll reset, and the footer says
-`restarted: new version` once. If a prompt has text in it, an unclaim confirmation is open (or `$EDITOR` is
-open), the footer says `new version installed — restarting after this edit`
+`restarted: new version` once. If a prompt has text in it, an unclaim or force-release confirmation or the
+resources picker is open (or `$EDITOR` is open), the footer says `new version installed — restarting after this edit`
 and the restart runs as soon as you finish. The same holds while the Notes
 editor is out of normal mode, or while a search query is being typed.
 Unsaved notes are saved before the re-exec; if that save fails, the footer

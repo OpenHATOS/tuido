@@ -8,7 +8,9 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{Activity, Agent, ListKey, Status, Todo, TodoList};
+use crate::model::{
+    Activity, Agent, ListKey, Resource, ResourceActivity, ResourceHolder, Status, Todo, TodoList,
+};
 
 /// Bumped whenever a request gains a field or variant a client relies on.
 /// A service older than this drops new fields silently (serde ignores
@@ -149,6 +151,33 @@ pub enum Request {
         key: ListKey,
         id: String,
     },
+    /// Create or update a shared resource (global, not per list). `None`
+    /// keeps the current value; answered with `Response::Resources` (the one).
+    DefineResource {
+        name: String,
+        slots: Option<u32>,
+        description: Option<String>,
+    },
+    /// Remove a resource; user only, refused while held. Answered `Ok`.
+    DeleteResource {
+        name: String,
+    },
+    /// Take a slot or queue for one, as the envelope's `agent` (else `user`).
+    AcquireResource {
+        name: String,
+        purpose: Option<String>,
+    },
+    /// Give back a hold or leave the queue. `holder` (force-release target)
+    /// is honoured only from the user (no `agent`). Answered `Ok`.
+    ReleaseResource {
+        name: String,
+        #[serde(default)]
+        holder: Option<String>,
+    },
+    ListResources,
+    ResourceActivity {
+        limit: Option<u32>,
+    },
 }
 
 impl Request {
@@ -175,10 +204,17 @@ impl Request {
             Request::DeregisterAgent { .. } => "DeregisterAgent",
             Request::ListAgents { .. } => "ListAgents",
             Request::Unclaim { .. } => "Unclaim",
+            Request::DefineResource { .. } => "DefineResource",
+            Request::DeleteResource { .. } => "DeleteResource",
+            Request::AcquireResource { .. } => "AcquireResource",
+            Request::ReleaseResource { .. } => "ReleaseResource",
+            Request::ListResources => "ListResources",
+            Request::ResourceActivity { .. } => "ResourceActivity",
         }
     }
 
-    /// The list this request addresses (`MoveList`: the source).
+    /// The list this request addresses (`MoveList`: the source). Resources
+    /// are global: `None`.
     pub fn list_key(&self) -> Option<&ListKey> {
         match self {
             Request::GetList { key, .. }
@@ -200,7 +236,13 @@ impl Request {
             Request::Ping
             | Request::Version
             | Request::Heartbeat { .. }
-            | Request::DeregisterAgent { .. } => None,
+            | Request::DeregisterAgent { .. }
+            | Request::DefineResource { .. }
+            | Request::DeleteResource { .. }
+            | Request::AcquireResource { .. }
+            | Request::ReleaseResource { .. }
+            | Request::ListResources
+            | Request::ResourceActivity { .. } => None,
         }
     }
 }
@@ -246,8 +288,23 @@ pub enum Response {
     Agents {
         agents: Vec<Agent>,
     },
-    /// Answers `RegisterAgent`, `Heartbeat` and `DeregisterAgent`.
+    /// Answers `RegisterAgent`, `Heartbeat`, `DeregisterAgent`,
+    /// `DeleteResource` and `ReleaseResource`.
     Ok,
+    /// Every resource (`ListResources`), or the one just defined.
+    Resources {
+        resources: Vec<Resource>,
+    },
+    /// `held`, or queued at 1-based `position` behind `held_by`.
+    Acquired {
+        held: bool,
+        position: Option<u32>,
+        held_by: Vec<ResourceHolder>,
+    },
+    /// Newest first.
+    ResourceActivity {
+        entries: Vec<ResourceActivity>,
+    },
 }
 
 /// One search result. `status` is the effective status.
@@ -609,6 +666,77 @@ mod tests {
             "\"conflict\""
         );
         assert_eq!(ErrorCode::Conflict.as_str(), "conflict");
+    }
+
+    #[test]
+    fn resource_requests_roundtrip_and_have_no_list_key() {
+        let reqs = [
+            Request::DefineResource {
+                name: "pi".into(),
+                slots: Some(2),
+                description: Some("the Pi".into()),
+            },
+            Request::DeleteResource { name: "pi".into() },
+            Request::AcquireResource {
+                name: "pi".into(),
+                purpose: Some("smoke tests".into()),
+            },
+            Request::ReleaseResource {
+                name: "pi".into(),
+                holder: Some("a1".into()),
+            },
+            Request::ListResources,
+            Request::ResourceActivity { limit: Some(5) },
+        ];
+        let kinds = [
+            "DefineResource",
+            "DeleteResource",
+            "AcquireResource",
+            "ReleaseResource",
+            "ListResources",
+            "ResourceActivity",
+        ];
+        for (req, kind) in reqs.iter().zip(kinds) {
+            let s = serde_json::to_string(req).unwrap();
+            assert!(s.contains(&format!(r#""type":"{kind}""#)), "{s}");
+            assert_eq!(&serde_json::from_str::<Request>(&s).unwrap(), req);
+            assert_eq!(req.kind(), kind);
+            assert_eq!(req.list_key(), None);
+        }
+        // `holder` may be omitted.
+        let r: Request = serde_json::from_str(r#"{"type":"ReleaseResource","name":"pi"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::ReleaseResource {
+                name: "pi".into(),
+                holder: None
+            }
+        );
+    }
+
+    #[test]
+    fn resource_responses_wire() {
+        let a = Response::Acquired {
+            held: false,
+            position: Some(1),
+            held_by: vec![],
+        };
+        let s = serde_json::to_string(&a).unwrap();
+        assert_eq!(
+            s,
+            r#"{"type":"Acquired","held":false,"position":1,"held_by":[]}"#
+        );
+        assert_eq!(serde_json::from_str::<Response>(&s).unwrap(), a);
+        let r = Response::Resources { resources: vec![] };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"type":"Resources","resources":[]}"#
+        );
+        let r = Response::ResourceActivity { entries: vec![] };
+        assert_eq!(
+            serde_json::to_string(&r).unwrap(),
+            r#"{"type":"ResourceActivity","entries":[]}"#
+        );
     }
 
     fn key() -> ListKey {

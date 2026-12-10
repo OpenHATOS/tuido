@@ -3,6 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -20,7 +21,7 @@ use tracing::Instrument as _;
 use tracing::field::Empty;
 use tuido_core::client::ensure_running;
 use tuido_core::config::Config;
-use tuido_core::model::{Agent, ListKey, Status, Todo, dependents};
+use tuido_core::model::{Agent, ListKey, Resource, ResourceHolder, Status, Todo, dependents};
 use tuido_core::paths::Paths;
 use tuido_core::protocol::{ErrorBody, ErrorCode, Request, Response, SearchHit};
 use tuido_core::tree::{TodoNode, build_tree};
@@ -38,7 +39,9 @@ note to one line. Use search_todos before adding a todo that may already exist. 
 current; it is how progress is reported. Read get_notes when you start; the user leaves ideas \
 there. Turn one into a todo when you act on it; don't expect to edit notes. Starting a todo \
 (in_progress) claims it for you until you finish it or set it back to pending; other agents can't \
-change a todo you've claimed. Lines starting 'tuido:' at the end of a reply are notices for you.";
+change a todo you've claimed. Lines starting 'tuido:' at the end of a reply are notices for you. \
+Before using shared hardware or another exclusive resource, acquire_resource it; if queued, do \
+other work until a 'tuido:' notice says it's yours. Release it as soon as you're done.";
 
 /// Status values accepted by the tools.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -184,6 +187,33 @@ pub struct AgentsArgs {
     pub all: Option<bool>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ResourceListArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct DefineResourceArgs {
+    /// Resource name: lowercase letters, digits, '.', '_' or '-', at most 64.
+    pub name: String,
+    /// How many can hold it at once (1 to 64; default 1, or unchanged).
+    pub slots: Option<u32>,
+    /// What it is; an empty string clears it.
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AcquireResourceArgs {
+    /// Name of the resource.
+    pub name: String,
+    /// What you need it for, shown to others waiting.
+    pub purpose: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ReleaseResourceArgs {
+    /// Name of the resource.
+    pub name: String,
+}
+
 #[derive(Clone)]
 pub struct TuidoMcp {
     key: ListKey,
@@ -320,8 +350,10 @@ impl TuidoMcp {
     }
 }
 
+/// The service's `NotFound("agent")`. Exact: other not-found messages can
+/// name an agent label (`agent:3f2a neither holds nor waits for …`).
 fn is_unknown_agent(e: &ErrorBody) -> bool {
-    e.code == ErrorCode::NotFound && e.message.contains("agent")
+    e.code == ErrorCode::NotFound && e.message == "not found: agent"
 }
 
 /// Turn a call outcome into a tool result with the notices footer; an error
@@ -374,12 +406,63 @@ fn render_agents(agents: &[Agent], me: &str) -> serde_json::Value {
             serde_json::json!({
                 "agent": a.label(),
                 "actor": a.actor,
-                "state": a.hc_state,
+                "state": a.shown_state(),
                 "you": a.id == me,
             })
         })
         .collect();
     serde_json::Value::Array(rows)
+}
+
+/// `12s`, `4m`, `2h`, `3d`.
+fn age(since: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let s = (now - since).num_seconds().max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
+/// `tuido / 3: running smoke tests (4m)`; without a purpose `tuido / 3 (4m)`.
+fn holder_line(h: &ResourceHolder, now: DateTime<Utc>) -> String {
+    match &h.purpose {
+        Some(p) => format!("{}: {p} ({})", h.label, age(h.since, now)),
+        None => format!("{} ({})", h.label, age(h.since, now)),
+    }
+}
+
+fn render_resource(r: &Resource, now: DateTime<Utc>) -> serde_json::Value {
+    let lines =
+        |hs: &[ResourceHolder]| -> Vec<String> { hs.iter().map(|h| holder_line(h, now)).collect() };
+    let mut v = serde_json::json!({
+        "name": r.name,
+        "slots": r.slots,
+        "held_by": lines(&r.holders),
+        "queue": lines(&r.queue),
+    });
+    if let Some(d) = &r.description {
+        v["description"] = d.clone().into();
+    }
+    v
+}
+
+const QUEUED_HINT: &str = "you'll get a 'tuido:' notice when it's yours";
+
+fn render_acquired(
+    held: bool,
+    position: Option<u32>,
+    held_by: &[ResourceHolder],
+) -> CallToolResult {
+    if held {
+        return json(serde_json::json!({ "held": true }));
+    }
+    let now = Utc::now();
+    let held_by: Vec<String> = held_by.iter().map(|h| holder_line(h, now)).collect();
+    let mut r = json(serde_json::json!({ "queued": position, "held_by": held_by }));
+    r.content.push(ContentBlock::text(QUEUED_HINT));
+    r
 }
 
 fn error(msg: String) -> CallToolResult {
@@ -726,6 +809,96 @@ impl TuidoMcp {
             other => error(format!("unexpected reply: {other:?}")),
         }))
     }
+
+    #[tool(
+        description = "Shared resources (global, across repositories): name, slots, description, held_by and queue (each 'who: purpose (for how long)')."
+    )]
+    async fn list_resources(
+        &self,
+        Parameters(_): Parameters<ResourceListArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let r = self.call("reader", Request::ListResources).await;
+        Ok(finish(r, |resp| match resp {
+            Response::Resources { resources } => {
+                let now = Utc::now();
+                let rs: Vec<_> = resources.iter().map(|r| render_resource(r, now)).collect();
+                json(serde_json::json!({ "resources": rs }))
+            }
+            other => error(format!("unexpected reply: {other:?}")),
+        }))
+    }
+
+    #[tool(
+        description = "Define a shared resource (hardware, a test device, anything only so many may use at once), or change an existing one's slots or description."
+    )]
+    async fn define_resource(
+        &self,
+        Parameters(a): Parameters<DefineResourceArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let actor = self.actor(None, &ctx);
+        let req = Request::DefineResource {
+            name: a.name,
+            slots: a.slots,
+            description: a.description,
+        };
+        let r = self.call(&actor, req).await;
+        Ok(finish(r, |resp| match resp {
+            Response::Resources { resources } => {
+                let now = Utc::now();
+                match resources.first() {
+                    Some(r) => json(serde_json::json!({ "resource": render_resource(r, now) })),
+                    None => error("no resource in reply".into()),
+                }
+            }
+            other => error(format!("unexpected reply: {other:?}")),
+        }))
+    }
+
+    #[tool(
+        description = "Acquire a shared resource before using it. Returns held, or queued with your position and who holds it; when queued, do other work: a 'tuido:' notice tells you when it's yours. Release it as soon as you're done."
+    )]
+    async fn acquire_resource(
+        &self,
+        Parameters(a): Parameters<AcquireResourceArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let actor = self.actor(None, &ctx);
+        let req = Request::AcquireResource {
+            name: a.name,
+            purpose: a.purpose,
+        };
+        let r = self.call(&actor, req).await;
+        Ok(finish(r, |resp| match resp {
+            Response::Acquired {
+                held,
+                position,
+                held_by,
+            } => render_acquired(held, position, &held_by),
+            other => error(format!("unexpected reply: {other:?}")),
+        }))
+    }
+
+    #[tool(
+        description = "Release a shared resource you hold (the next in line gets it), or leave its queue."
+    )]
+    async fn release_resource(
+        &self,
+        Parameters(a): Parameters<ReleaseResourceArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let actor = self.actor(None, &ctx);
+        let name = a.name;
+        let req = Request::ReleaseResource {
+            name: name.clone(),
+            holder: None,
+        };
+        let r = self.call(&actor, req).await;
+        Ok(finish(r, |resp| match resp {
+            Response::Ok => json(serde_json::json!({ "released": name })),
+            other => error(format!("unexpected reply: {other:?}")),
+        }))
+    }
 }
 
 #[tool_handler]
@@ -775,7 +948,6 @@ impl ServerHandler for TuidoMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use tuido_core::model::Todo;
 
     #[test]
@@ -810,6 +982,82 @@ mod tests {
             waiting_on: Vec::new(),
             claimed_by: None,
         }
+    }
+
+    fn holder(label: &str, purpose: Option<&str>, mins: i64) -> ResourceHolder {
+        ResourceHolder {
+            holder: format!("id-{label}"),
+            label: label.into(),
+            purpose: purpose.map(Into::into),
+            since: Utc::now() - chrono::Duration::minutes(mins),
+        }
+    }
+
+    #[test]
+    fn holder_line_has_label_purpose_and_age() {
+        let h = holder("tuido / 3", Some("running smoke tests"), 4);
+        let now = h.since + chrono::Duration::minutes(4);
+        assert_eq!(holder_line(&h, now), "tuido / 3: running smoke tests (4m)");
+        let h = holder("you", None, 0);
+        assert_eq!(holder_line(&h, h.since), "you (0s)");
+    }
+
+    #[test]
+    fn acquired_renders_held_or_queued() {
+        let r = render_acquired(true, None, &[]);
+        assert_eq!(r.content[0].as_text().unwrap().text, r#"{"held":true}"#);
+        assert_eq!(r.content.len(), 1);
+        let r = render_acquired(false, Some(2), &[holder("tuido / 3", Some("x"), 1)]);
+        let v: serde_json::Value =
+            serde_json::from_str(&r.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(v["queued"], 2);
+        assert_eq!(v["held_by"][0], "tuido / 3: x (1m)");
+        assert_eq!(
+            r.content[1].as_text().unwrap().text,
+            "you'll get a 'tuido:' notice when it's yours"
+        );
+    }
+
+    #[test]
+    fn agents_show_nudged_as_working() {
+        let now = Utc::now();
+        let a = Agent {
+            id: "me".into(),
+            actor: "claude".into(),
+            key: ListKey {
+                project: "p".into(),
+                branch: None,
+            },
+            pid: 1,
+            host_pid: 2,
+            hc_terminal: None,
+            hc_space: None,
+            hc_tab: None,
+            hc_where: None,
+            hc_state: Some("nudged".into()),
+            registered_at: now,
+            last_seen: now,
+            gone_at: None,
+            idea_batch: None,
+        };
+        assert_eq!(render_agents(&[a], "me")[0]["state"], "working");
+    }
+
+    #[test]
+    fn instructions_mention_resources() {
+        assert!(INSTRUCTIONS.contains("Before using shared hardware or another exclusive resource, acquire_resource it; if queued, do other work until a 'tuido:' notice says it's yours. Release it as soon as you're done."));
+    }
+
+    #[test]
+    fn unknown_agent_is_the_exact_not_found() {
+        let nf = |m: &str| ErrorBody {
+            code: ErrorCode::NotFound,
+            message: m.into(),
+        };
+        assert!(is_unknown_agent(&nf("not found: agent")));
+        assert!(!is_unknown_agent(&nf(
+            "not found: agent:3f2a neither holds nor waits for resource pi"
+        )));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use tuido_core::model::Status;
 use tuido_core::tree::TodoNode;
 
@@ -19,7 +19,8 @@ use super::app::{
 use crate::commands::{status_glyph, status_name};
 
 /// Most important first: narrow panes truncate from the right.
-const KEYS: &str = "q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  C unclaim  ⏎ fold";
+const KEYS: &str = "q quit  j/k move  space status  a add  b blocker  / search  v open  A child  e edit  d del  C unclaim  R resources  ⏎ fold";
+const PICKER_KEYS: &str = "resources: ↑/↓ move  ⏎ force-release  esc close";
 const SEARCH_KEYS: &str = "esc back  ⏎ search/open  ↑/↓ hits  tab this list/all  ctrl-d done";
 const DETAIL_KEYS: &str =
     "esc back  ↑/↓ link  ⏎ open  space status  e edit  u url  E describe  o open url";
@@ -56,8 +57,10 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
         Tab::Todos => app.activity.len().min(ACTIVITY_ROWS) as u16,
         Tab::Notes => 0,
     };
-    let [header, sep1, body, sep2, activity, footer] = Layout::vertical([
+    let strip = app.resources_line();
+    let [header, resources, sep1, body, sep2, activity, footer] = Layout::vertical([
         Constraint::Length(1),
+        Constraint::Length(u16::from(strip.is_some())),
         Constraint::Length(1),
         Constraint::Min(1),
         Constraint::Length(1),
@@ -107,6 +110,9 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
 
     let rule = "─".repeat(frame.area().width as usize);
     let dim = Style::new().fg(Color::DarkGray);
+    if let Some(line) = strip {
+        frame.render_widget(Paragraph::new(Span::styled(line, dim)), resources);
+    }
     frame.render_widget(Paragraph::new(Span::styled(rule.clone(), dim)), sep1);
     frame.render_widget(Paragraph::new(Span::styled(rule, dim)), sep2);
 
@@ -159,8 +165,39 @@ fn draw(frame: &mut Frame, app: &mut App, hits: &mut HitMap) {
         .collect();
     frame.render_widget(Paragraph::new(lines), activity);
 
+    if let Mode::PickResource { selected } = app.mode {
+        render_picker(frame, app, selected, body);
+    }
+
     let foot = footer_line(app, KEYS);
     frame.render_widget(Paragraph::new(foot), footer);
+}
+
+/// The `R` picker, over the bottom of the body: one row per holder
+/// (`pi  ■ tuido / 3: smoke tests`) and per resource with a free slot.
+fn render_picker(frame: &mut Frame, app: &App, selected: usize, body: Rect) {
+    let rows = app.resource_rows();
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|(r, h)| {
+            let text = match h {
+                Some(h) => match &h.purpose {
+                    Some(p) => format!("{}  ■ {}: {p}", r.name, h.label),
+                    None => format!("{}  ■ {}", r.name, h.label),
+                },
+                None => format!("{}  □ free", r.name),
+            };
+            ListItem::new(text)
+        })
+        .collect();
+    let height = (rows.len() as u16 + 2).min(body.height);
+    let area = Rect::new(body.x, body.bottom() - height, body.width, height);
+    frame.render_widget(Clear, area);
+    let list = List::new(items)
+        .block(Block::bordered().title(" resources "))
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    let mut state = ListState::default().with_selected(Some(selected));
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 /// `agents: <label> ●|○ …`: ● working, ○ idle or unknown.
@@ -262,6 +299,13 @@ pub fn footer_line<'a>(app: &App, hint: &'a str) -> Line<'a> {
             format!("Unclaim from {label}? y/n"),
             Style::new().fg(Color::Red),
         )),
+        (Mode::ConfirmForceRelease { name, label, .. }, _) => Line::from(Span::styled(
+            format!("Force-release {name} from {label}? y/n"),
+            Style::new().fg(Color::Red),
+        )),
+        (Mode::PickResource { .. }, _) => {
+            Line::from(Span::styled(PICKER_KEYS, Style::new().fg(Color::Yellow)))
+        }
         (Mode::ConfirmDelete { title, .. }, _) => Line::from(Span::styled(
             format!("delete \"{title}\" and its children? y/n"),
             Style::new().fg(Color::Red),
@@ -648,6 +692,30 @@ mod tests {
         let s = screen(&mut app, 120, 12);
         assert!(s.contains("agents: work/api ● agent:b ○ agent:c ●"), "{s}");
         assert!(s.contains("Implement auth flow ⚑ work/api"), "{s}");
+    }
+
+    #[test]
+    fn resources_strip_and_picker_render() {
+        use crate::tui::app::fixtures::resources;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        let mut app = App::new(&key());
+        let (t, a) = sample();
+        app.set_snapshot(t, a);
+        let plain = screen(&mut app, 90, 14);
+        assert!(!plain.contains("■"), "{plain}");
+        app.set_resources(resources());
+        let s = screen(&mut app, 90, 14);
+        let lines: Vec<&str> = s.lines().collect();
+        // Right under the header.
+        assert!(lines[1].contains("pi ■ tuido / 3 (+2) · phones □□"), "{s}");
+        app.on_key(KeyEvent::from(KeyCode::Char('R')));
+        let s = screen(&mut app, 90, 14);
+        assert!(s.contains("tuido / 3: smoke tests"), "{s}");
+        assert!(s.contains("phones"), "{s}");
+        assert!(s.contains("⏎ force-release"), "{s}");
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        let s = screen(&mut app, 90, 14);
+        assert!(s.contains("Force-release pi from tuido / 3? y/n"), "{s}");
     }
 
     #[test]

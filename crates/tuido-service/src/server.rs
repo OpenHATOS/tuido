@@ -22,6 +22,7 @@ use crate::ServiceError;
 use crate::agents::{AgentReg, HeartbeatOutcome};
 use crate::herdr::Herdr;
 use crate::metrics::Metrics;
+use crate::resources::Acquired;
 use crate::store::{Caller, NewTodo, Notes, Store, TodoChanges};
 use crate::upgrade;
 
@@ -716,12 +717,109 @@ fn execute(
             let todo = store.unclaim(&key, &id, actor)?;
             changed(key, todo)
         }
+        // Resources are global. Names and counts may be logged; purposes
+        // and descriptions are free text and never are.
+        Request::DefineResource {
+            name,
+            slots,
+            description,
+        } => {
+            let now = Utc::now();
+            let r = store.define_resource(&name, slots, description.as_deref(), actor, now)?;
+            // More slots may have freed room for the queue.
+            let grants = store.grant_free(&name, now)?;
+            tracing::info!(resource = %name, slots = r.slots, granted = grants.len(), "resource defined");
+            let r = if grants.is_empty() {
+                r
+            } else {
+                store
+                    .list_resources()?
+                    .into_iter()
+                    .find(|x| x.name == name)
+                    .unwrap_or(r)
+            };
+            fx.grants.extend(grants);
+            (
+                Response::Resources { resources: vec![r] },
+                Some(Event::ResourcesChanged),
+            )
+        }
+        Request::DeleteResource { name } => {
+            if caller.agent.is_some() {
+                return Err(ServiceError::Invalid(
+                    "only the user can delete resources".into(),
+                ));
+            }
+            store.delete_resource(&name, actor, Utc::now())?;
+            tracing::info!(resource = %name, "resource deleted");
+            (Response::Ok, Some(Event::ResourcesChanged))
+        }
+        Request::AcquireResource { name, purpose } => {
+            let holder = holder_of(store, caller)?;
+            let acquired = store.acquire(&name, &holder, purpose.as_deref(), Utc::now())?;
+            let resp = match acquired {
+                Acquired::Held => Response::Acquired {
+                    held: true,
+                    position: None,
+                    held_by: Vec::new(),
+                },
+                Acquired::Queued { position, held_by } => Response::Acquired {
+                    held: false,
+                    position: Some(position),
+                    held_by,
+                },
+            };
+            (resp, Some(Event::ResourcesChanged))
+        }
+        Request::ReleaseResource { name, holder } => {
+            let target = match (caller.agent, holder) {
+                (None, Some(h)) => h,
+                (Some(a), Some(h)) if h != a => {
+                    return Err(ServiceError::Invalid(
+                        "only the user can release another holder's resource".into(),
+                    ));
+                }
+                _ => holder_of(store, caller)?,
+            };
+            let grants = store.release(&name, &target, Utc::now())?;
+            tracing::info!(resource = %name, granted = grants.len(), "resource released");
+            fx.grants.extend(grants);
+            (Response::Ok, Some(Event::ResourcesChanged))
+        }
+        Request::ListResources => (
+            Response::Resources {
+                resources: store.list_resources()?,
+            },
+            None,
+        ),
+        Request::ResourceActivity { limit } => {
+            let limit = limit.unwrap_or(ACTIVITY_DEFAULT).min(ACTIVITY_MAX);
+            (
+                Response::ResourceActivity {
+                    entries: store.resource_activity(limit)?,
+                },
+                None,
+            )
+        }
         Request::Subscribe { .. } => {
             return Err(ServiceError::Invalid(
                 "Subscribe is handled per connection".into(),
             ));
         }
     })
+}
+
+/// Who holds or queues for a resource on this caller's behalf: its agent
+/// (which the service must know; `not_found` makes tuido-mcp register again),
+/// else the user.
+fn holder_of(store: &Store, caller: Caller<'_>) -> Result<String, ServiceError> {
+    match caller.agent {
+        Some(a) => match store.agent(a)? {
+            Some(_) => Ok(a.to_string()),
+            None => Err(ServiceError::NotFound("agent".into())),
+        },
+        None => Ok(crate::resources::USER.to_string()),
+    }
 }
 
 fn notes_response(n: Notes) -> Response {
@@ -1262,6 +1360,205 @@ mod tests {
         assert_eq!(r.notices, ["tuido: resource \"pi\" is yours now"], "{r:?}");
         let r = handle(&state, as_agent(Request::GetList { key: key() }, "c1"));
         assert!(r.notices.is_empty(), "{r:?}");
+    }
+
+    fn define(name: &str, slots: Option<u32>) -> Request {
+        Request::DefineResource {
+            name: name.into(),
+            slots,
+            description: None,
+        }
+    }
+
+    fn acquire(name: &str) -> Request {
+        Request::AcquireResource {
+            name: name.into(),
+            purpose: None,
+        }
+    }
+
+    fn release(name: &str, holder: Option<&str>) -> Request {
+        Request::ReleaseResource {
+            name: name.into(),
+            holder: holder.map(Into::into),
+        }
+    }
+
+    fn drain(rx: &mut broadcast::Receiver<Event>) -> Vec<Event> {
+        let mut evs = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            evs.push(e);
+        }
+        evs
+    }
+
+    fn resources_changed(evs: &[Event]) -> bool {
+        evs.iter().any(|e| matches!(e, Event::ResourcesChanged))
+    }
+
+    #[tokio::test]
+    async fn acquire_queue_and_release_over_handle() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let r = handle(&state, env(define("pi", None), None));
+        assert!(
+            matches!(&r.body, ReplyBody::Ok(Response::Resources { resources }) if resources.len() == 1 && resources[0].name == "pi"),
+            "{r:?}"
+        );
+        let r = handle(&state, as_agent(acquire("pi"), "a1"));
+        assert_eq!(
+            r.body,
+            ReplyBody::Ok(Response::Acquired {
+                held: true,
+                position: None,
+                held_by: vec![]
+            })
+        );
+        // The user (no agent) queues behind a1.
+        let r = handle(&state, env(acquire("pi"), None));
+        match &r.body {
+            ReplyBody::Ok(Response::Acquired {
+                held: false,
+                position: Some(1),
+                held_by,
+            }) => assert_eq!(held_by[0].holder, "a1"),
+            other => panic!("{other:?}"),
+        }
+        let r = handle(&state, as_agent(release("pi", None), "a1"));
+        assert_eq!(r.body, ReplyBody::Ok(Response::Ok), "{r:?}");
+        match handle(&state, env(Request::ListResources, None)).body {
+            ReplyBody::Ok(Response::Resources { resources }) => {
+                assert_eq!(resources[0].holders[0].holder, "user");
+                assert!(resources[0].queue.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        match handle(
+            &state,
+            env(Request::ResourceActivity { limit: Some(2) }, None),
+        )
+        .body
+        {
+            ReplyBody::Ok(Response::ResourceActivity { entries }) => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].action, "granted");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_requests_publish_resources_changed() {
+        let (_t, state) = state();
+        let mut rx = state.events.subscribe();
+        for req in [
+            define("pi", None),
+            acquire("pi"),
+            release("pi", None),
+            Request::DeleteResource { name: "pi".into() },
+        ] {
+            let kind = req.kind();
+            let r = handle(&state, env(req, None));
+            assert!(matches!(r.body, ReplyBody::Ok(_)), "{kind}: {r:?}");
+            assert!(resources_changed(&drain(&mut rx)), "{kind}");
+        }
+        // Reads publish nothing.
+        handle(&state, env(Request::ListResources, None));
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn defining_more_slots_grants_the_queue() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        register(&state, "c1");
+        handle(&state, env(define("pi", None), None));
+        handle(&state, as_agent(acquire("pi"), "a1"));
+        handle(&state, as_agent(acquire("pi"), "c1"));
+        handle(&state, env(define("pi", Some(2)), None));
+        match handle(&state, env(Request::ListResources, None)).body {
+            ReplyBody::Ok(Response::Resources { resources }) => {
+                assert_eq!(resources[0].holders.len(), 2);
+                assert!(resources[0].queue.is_empty());
+            }
+            other => panic!("{other:?}"),
+        }
+        // No herdr: c1's grant rides on its next reply.
+        let r = handle(&state, as_agent(Request::ListResources, "c1"));
+        assert_eq!(r.notices, ["tuido: resource \"pi\" is yours now"], "{r:?}");
+    }
+
+    #[tokio::test]
+    async fn unknown_agent_acquiring_is_not_found() {
+        let (_t, state) = state();
+        handle(&state, env(define("pi", None), None));
+        let r = handle(&state, as_agent(acquire("pi"), "ghost"));
+        assert_eq!(err_code(&r), ErrorCode::NotFound);
+        assert!(
+            matches!(&r.body, ReplyBody::Err(e) if e.message.contains("agent")),
+            "{r:?}"
+        );
+        let r = handle(&state, as_agent(release("pi", None), "ghost"));
+        assert_eq!(err_code(&r), ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn agent_cannot_register_as_user() {
+        let (_t, state) = state();
+        let reg = Request::RegisterAgent {
+            agent_id: "user".into(),
+            key: key(),
+            pid: 1,
+            host_pid: std::process::id(),
+            hc_terminal: None,
+            idea_batch: None,
+        };
+        let r = handle(&state, as_agent(reg, "user"));
+        assert_eq!(err_code(&r), ErrorCode::Invalid);
+    }
+
+    #[tokio::test]
+    async fn purposes_and_descriptions_stay_off_spans() {
+        let (_t, state) = state();
+        register(&state, "a1");
+        let cap = SpanCapture::start();
+        handle(
+            &state,
+            env(
+                Request::DefineResource {
+                    name: "pi".into(),
+                    slots: None,
+                    description: Some("Secret desc 9a1".into()),
+                },
+                None,
+            ),
+        );
+        handle(
+            &state,
+            as_agent(
+                Request::AcquireResource {
+                    name: "pi".into(),
+                    purpose: Some("Secret purpose 9a2".into()),
+                },
+                "a1",
+            ),
+        );
+        handle(
+            &state,
+            env(
+                Request::AcquireResource {
+                    name: "pi".into(),
+                    purpose: Some("x".repeat(2000)),
+                },
+                None,
+            ),
+        );
+        let spans = cap.finish();
+        assert!(!spans.is_empty());
+        for span in &spans {
+            assert!(!leaks(span, "Secret desc 9a1"), "{span:?}");
+            assert!(!leaks(span, "Secret purpose 9a2"), "{span:?}");
+        }
     }
 
     #[test]

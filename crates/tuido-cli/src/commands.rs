@@ -6,12 +6,14 @@ use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use tuido_core::client::{ServiceClient, ensure_running};
 use tuido_core::config::Config;
-use tuido_core::model::{Agent, ListKey, Status, Todo, dependents};
+use tuido_core::model::{
+    Agent, ListKey, Resource, ResourceActivity, ResourceHolder, Status, Todo, dependents,
+};
 use tuido_core::paths::{self, Paths};
 use tuido_core::protocol::{Request, Response, SearchHit};
 use tuido_core::tree::{build_tree, flatten};
 
-use crate::cli::{Command, NotesCommand};
+use crate::cli::{Command, NotesCommand, ResourcesCommand};
 
 /// Actor recorded for changes made from the CLI and TUI.
 pub const USER: &str = "user";
@@ -33,6 +35,7 @@ pub fn command_name(c: &Command) -> &'static str {
         Command::Agents { .. } => "agents",
         Command::Unclaim { .. } => "unclaim",
         Command::Notes { .. } => "notes",
+        Command::Resources { .. } => "resources",
     }
 }
 
@@ -227,6 +230,7 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
                 }
             }
         }
+        Command::Resources { action } => resources(&mut c, action).await?,
         Command::MoveList { from, to } => {
             let from = ListKey {
                 project: key.project.clone(),
@@ -241,6 +245,167 @@ pub async fn run(command: Command, paths: &Paths, config: &Config, key: ListKey)
         }
     }
     Ok(())
+}
+
+async fn list_resources(c: &mut ServiceClient) -> Result<Vec<Resource>> {
+    match c.call(USER, Request::ListResources).await? {
+        Response::Resources { resources } => Ok(resources),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// `tuido resources …`, as the user.
+async fn resources(c: &mut ServiceClient, action: Option<ResourcesCommand>) -> Result<()> {
+    match action {
+        None => print!(
+            "{}",
+            render_resources(&list_resources(c).await?, Utc::now())
+        ),
+        Some(ResourcesCommand::Define {
+            name,
+            slots,
+            description,
+        }) => match c
+            .call(
+                USER,
+                Request::DefineResource {
+                    name,
+                    slots,
+                    description,
+                },
+            )
+            .await?
+        {
+            Response::Resources { resources } => {
+                for r in resources {
+                    let s = if r.slots == 1 { "" } else { "s" };
+                    println!("defined {} ({} slot{s})", r.name, r.slots);
+                }
+            }
+            other => bail!("unexpected reply: {other:?}"),
+        },
+        Some(ResourcesCommand::Acquire { name, purpose }) => {
+            let req = Request::AcquireResource {
+                name: name.clone(),
+                purpose,
+            };
+            match c.call(USER, req).await? {
+                Response::Acquired { held: true, .. } => println!("acquired {name}"),
+                Response::Acquired {
+                    position, held_by, ..
+                } => {
+                    let by: Vec<String> = held_by.iter().map(|h| h.label.clone()).collect();
+                    println!(
+                        "queued for {name} (position {}, held by {})",
+                        position.unwrap_or(0),
+                        by.join(", ")
+                    );
+                }
+                other => bail!("unexpected reply: {other:?}"),
+            }
+        }
+        Some(ResourcesCommand::Release { name, holder }) => {
+            let target = match &holder {
+                Some(given) => {
+                    let list = list_resources(c).await?;
+                    Some(resolve_holder(&list, &name, given)?)
+                }
+                None => None,
+            };
+            let label = target.as_ref().map(|h| h.label.clone());
+            let req = Request::ReleaseResource {
+                name: name.clone(),
+                holder: target.map(|h| h.holder),
+            };
+            c.call(USER, req).await?;
+            match label {
+                Some(l) => println!("released {name} from {l}"),
+                None => println!("released {name}"),
+            }
+        }
+        Some(ResourcesCommand::Rm { name }) => {
+            c.call(USER, Request::DeleteResource { name: name.clone() })
+                .await?;
+            println!("deleted {name}");
+        }
+        Some(ResourcesCommand::Log) => {
+            match c
+                .call(USER, Request::ResourceActivity { limit: None })
+                .await?
+            {
+                Response::ResourceActivity { entries } => {
+                    print!("{}", render_resource_log(&entries, Utc::now()))
+                }
+                other => bail!("unexpected reply: {other:?}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The holder (or waiter) of `name` whose id or label is `given`.
+pub fn resolve_holder(list: &[Resource], name: &str, given: &str) -> Result<ResourceHolder> {
+    let Some(r) = list.iter().find(|r| r.name == name) else {
+        bail!("no resource {name}");
+    };
+    let given = given.trim();
+    r.holders
+        .iter()
+        .chain(&r.queue)
+        .find(|h| h.holder == given || h.label == given)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("nobody called {given:?} holds or waits for {name}"))
+}
+
+/// `who: purpose (4m)`; without a purpose `who (4m)`.
+fn holder_text(h: &ResourceHolder, now: DateTime<Utc>) -> String {
+    let age = ago(h.since, now);
+    let age = age.trim_end_matches(" ago");
+    match &h.purpose {
+        Some(p) => format!("{}: {p} ({age})", h.label),
+        None => format!("{} ({age})", h.label),
+    }
+}
+
+/// `tuido resources`: `<name>  <held>/<slots>  <holders or free>  [N queued]`.
+pub fn render_resources(list: &[Resource], now: DateTime<Utc>) -> String {
+    if list.is_empty() {
+        return "no resources\n".into();
+    }
+    let mut out = String::new();
+    for r in list {
+        let holders = if r.holders.is_empty() {
+            "free".to_string()
+        } else {
+            r.holders
+                .iter()
+                .map(|h| holder_text(h, now))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "{}  {}/{}  {holders}",
+            r.name,
+            r.holders.len(),
+            r.slots
+        ));
+        if !r.queue.is_empty() {
+            out.push_str(&format!("  {} queued", r.queue.len()));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// `tuido resources log`: `<age>  <summary>`, newest first.
+pub fn render_resource_log(entries: &[ResourceActivity], now: DateTime<Utc>) -> String {
+    if entries.is_empty() {
+        return "no resource activity\n".into();
+    }
+    entries
+        .iter()
+        .map(|e| format!("{}  {}\n", ago(e.at, now), e.summary))
+        .collect()
 }
 
 fn init(paths: &Paths) -> Result<()> {
@@ -476,6 +641,47 @@ mod tests {
         );
     }
 
+    fn res_holder(holder: &str, label: &str, purpose: Option<&str>) -> ResourceHolder {
+        ResourceHolder {
+            holder: holder.into(),
+            label: label.into(),
+            purpose: purpose.map(Into::into),
+            since: Utc::now() - chrono::Duration::minutes(4),
+        }
+    }
+
+    #[test]
+    fn render_resources_table() {
+        let list = vec![
+            Resource {
+                name: "phones".into(),
+                slots: 2,
+                description: None,
+                holders: vec![],
+                queue: vec![],
+            },
+            Resource {
+                name: "pi".into(),
+                slots: 1,
+                description: Some("the Pi".into()),
+                holders: vec![res_holder("a1", "tuido / 3", Some("smoke tests"))],
+                queue: vec![res_holder("user", "you", None), res_holder("b", "b", None)],
+            },
+        ];
+        let now = Utc::now();
+        assert_eq!(render_resources(&[], now), "no resources\n");
+        let s = render_resources(&list, now);
+        assert_eq!(
+            s,
+            "phones  0/2  free\npi  1/1  tuido / 3: smoke tests (4m)  2 queued\n"
+        );
+        let h = resolve_holder(&list, "pi", "tuido / 3").unwrap();
+        assert_eq!(h.holder, "a1");
+        assert_eq!(resolve_holder(&list, "pi", "b").unwrap().holder, "b");
+        assert!(resolve_holder(&list, "pi", "zz").is_err());
+        assert!(resolve_holder(&list, "nope", "a1").is_err());
+    }
+
     #[test]
     fn command_names() {
         let add = Command::Add {
@@ -501,7 +707,7 @@ mod tests {
     }
 
     use chrono::Utc;
-    use tuido_core::model::{Status, Todo};
+    use tuido_core::model::{Resource, ResourceHolder, Status, Todo};
     use tuido_core::protocol::SearchHit;
 
     fn todo(id: &str) -> Todo {

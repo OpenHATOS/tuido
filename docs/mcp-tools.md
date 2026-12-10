@@ -19,7 +19,8 @@ started on until it is restarted. Pass `branch` explicitly to follow a switch.
 
 ## Tools
 
-All tools return a single JSON text block. Failures, including the service
+All tools return a single JSON text block (`acquire_resource` adds a second
+when queued; a notices footer may follow, see below). Failures, including the service
 being unavailable, come back as tool errors (`isError: true`) whose text says
 what went wrong. The MCP session itself never fails.
 
@@ -36,7 +37,11 @@ what went wrong. The MCP session itself never fails.
 | `delete_todo` | `id, branch?, actor?` | `{"deleted":"<id>"}` (children too) |
 | `get_activity` | `limit?, branch?` | `{"activity":[{actor,action,summary,at,…}]}`, newest first |
 | `get_notes` | `branch?` | `{"body":"…","updated_at":"<rfc3339> or null"}`; the user's notes for the list (read-only for agents) |
-| `list_agents` | `all?` | `[{agent,actor,state,you}]`: agents working in this list. `agent` is where it runs (`hc_where`, else the terminal, else the actor), `state` the hc state if known, `you` true for this session; gone agents only with `all: true` |
+| `list_agents` | `all?` | `[{agent,actor,state,you}]`: agents working in this list. `agent` is where it runs (`hc_where`, else the terminal, else the actor), `state` the hc state if known (`working`, `idle`, `done`, …; just after a nudge was typed it shows `working`), `you` true for this session; gone agents only with `all: true` |
+| `list_resources` | — | `{"resources":[{name,slots,description?,held_by,queue}]}`: shared resources (global, not per list). `held_by` and `queue` are lines like `"tuido / 3: running smoke tests (4m)"` (`who: purpose (how long)`) |
+| `define_resource` | `name, slots?, description?` | `{"resource":{…}}`; creates or updates. `name` is `[a-z0-9._-]{1,64}`, `slots` 1–64 (default 1) |
+| `acquire_resource` | `name, purpose?` | `{"held":true}`, or `{"queued":2,"held_by":["tuido / 3: running smoke tests (4m)"]}` followed by the text `you'll get a 'tuido:' notice when it's yours` |
+| `release_resource` | `name` | `{"released":"<name>"}`; gives back your hold (the next in line gets it) or leaves the queue |
 
 Statuses shown are effective: `pending`, `in_progress`, `done`, or `blocked`
 (waiting on an open blocker). `update_todo` accepts only `pending`,
@@ -64,6 +69,17 @@ list-wide nudges arrive with later features. They are delivered once, are
 also typed into an idle agent's terminal when `hc` is available, and an error
 reply carries none (they stay pending until the next success).
 
+## Shared resources
+
+Resources are named, global semaphores (a Raspberry Pi, test phones): `slots`
+agents may hold one at once, the rest queue first come, first served. An
+agent appears at most once per queue. When a slot frees up the queue head
+gets it at once, and the footer (or its idle terminal) says
+`tuido: resource "pi" is yours now`. Holds end with `release_resource`, when
+the agent goes gone, or when the user force-releases them (`tuido resources
+release <name> --holder …`, `R` in the TUI). Only the user deletes resources.
+The user can also hold a resource (shown as `you`); agents queue behind it.
+
 ## Intended use
 
 The server sends these instructions to the agent at initialization:
@@ -80,7 +96,9 @@ The server sends these instructions to the agent at initialization:
 > to edit notes. Starting a todo (`in_progress`) claims it for you until you
 > finish it or set it back to `pending`; other agents can't change a todo
 > you've claimed. Lines starting `tuido:` at the end of a reply are notices
-> for you.
+> for you. Before using shared hardware or another exclusive resource,
+> `acquire_resource` it; if queued, do other work until a `tuido:` notice
+> says it's yours. Release it as soon as you're done.
 
 ## Attribution
 

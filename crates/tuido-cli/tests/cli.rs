@@ -348,3 +348,63 @@ fn unclaim_by_short_id() {
     let out = h.ok(&["unclaim", &id], None);
     assert_eq!(out.trim(), format!("not claimed: {id}"), "{out}");
 }
+
+#[test]
+fn resources_define_acquire_release() {
+    use tuido_core::client::ServiceClient;
+    use tuido_core::protocol::{Request, Response};
+    let h = Home::new();
+    assert_eq!(h.ok(&["resources"], None).trim(), "no resources");
+    let out = h.ok(
+        &["resources", "define", "pi", "--description", "the Pi"],
+        None,
+    );
+    assert!(out.contains("defined pi"), "{out}");
+    let out = h.ok(
+        &["resources", "acquire", "pi", "--purpose", "manual test"],
+        None,
+    );
+    assert_eq!(out.trim(), "acquired pi", "{out}");
+    // An agent queues behind the user.
+    register(&h, "agent-one", None);
+    let paths = tuido_core::paths::Paths::from_home(h.tmp.path().join("h"));
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let mut c = ServiceClient::connect(&paths).await.unwrap();
+        let r = c
+            .call_as(
+                "agent:test",
+                Some("agent-one"),
+                Request::AcquireResource {
+                    name: "pi".into(),
+                    purpose: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(r.0, Response::Acquired { held: false, .. }),
+            "{r:?}"
+        );
+    });
+    let table = h.ok(&["resources"], None);
+    assert!(table.contains("pi"), "{table}");
+    assert!(table.contains("you: manual test"), "{table}");
+    assert!(table.contains("1 queued"), "{table}");
+    let out = h.ok(&["resources", "release", "pi"], None);
+    assert_eq!(out.trim(), "released pi", "{out}");
+    let table = h.ok(&["resources"], None);
+    assert!(table.contains("agent:test"), "{table}");
+    // Force-release the agent's hold by its label.
+    let out = h.ok(
+        &["resources", "release", "pi", "--holder", "agent:test"],
+        None,
+    );
+    assert_eq!(out.trim(), "released pi from agent:test", "{out}");
+    let bad = h.run(&["resources", "release", "pi", "--holder", "nobody"], None);
+    assert!(!bad.status.success());
+    let log = h.ok(&["resources", "log"], None);
+    assert!(log.contains("was granted \"pi\""), "{log}");
+    assert_eq!(h.ok(&["resources", "rm", "pi"], None).trim(), "deleted pi");
+    assert_eq!(h.ok(&["resources"], None).trim(), "no resources");
+}

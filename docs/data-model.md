@@ -3,7 +3,8 @@
 Types: `crates/tuido-core/src/model.rs`. Schema:
 `crates/tuido-service/migrations/` (`0001_init.sql`, then
 `0002_links_url_description_search.sql`, `0003_notes.sql`,
-`0004_agents_claims.sql`; the database is at schema version 4).
+`0004_agents_claims.sql`, `0005_resources.sql`; the database is at schema
+version 5).
 
 ## List keys
 
@@ -126,6 +127,27 @@ status or runs `Unclaim`. While claimed, other agents' writes to the todo
 (including moving or deleting it or an ancestor) are refused with `conflict`.
 `Todo.claimed_by` is the claimer's label: `hc_where`, else `hc_terminal`, else
 `actor`.
+
+## Shared resources
+
+Added in schema version 5 (`0005_resources.sql`). Resources are **global**,
+not per list: a test device doesn't care which repository uses it.
+
+| Table | Columns | Notes |
+|---|---|---|
+| `resources` | `name` (primary key), `slots` (1–64, default 1), `description?`, `created_at`, `created_by` | `name` matches `[a-z0-9._-]{1,64}`; `description` at most 1 KiB |
+| `resource_holds` | `name`, `holder`, `purpose?`, `acquired_at` | one row per held slot; `(name, holder)` is unique |
+| `resource_queue` | `name`, `holder`, `purpose?`, `enqueued_at`, `seq` | FIFO by `seq`; a holder appears at most once per resource and never both holds and waits |
+| `resource_activity` | `id`, `name`, `actor`, `action`, `summary`, `at` | `defined`, `deleted`, `acquired`, `queued`, `released`, `granted`; summaries never carry purposes or descriptions |
+
+`holder` is an agent id or the literal `user` (the CLI/TUI), so it is not a
+foreign key; no agent may register as `user`. `purpose` is at most 1 KiB.
+When a hold is released, the freed slot goes to the queue head in the same
+transaction (a grant), and so do slots added by `DefineResource`. An agent
+going gone loses its holds and queue places (and the next in line is
+granted); `user` holds are never garbage-collected and only the user
+releases them, or force-releases anyone's. Deleting a resource is user-only
+and refused while it is held.
 
 ## Activity log
 

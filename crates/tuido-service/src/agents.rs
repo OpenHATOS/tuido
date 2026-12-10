@@ -204,6 +204,12 @@ impl Store {
         actor: &str,
         now: DateTime<Utc>,
     ) -> Result<Agent> {
+        // `user` is the CLI/TUI holder of resources; an agent can't be it.
+        if reg.id == crate::resources::USER {
+            return Err(ServiceError::Invalid(
+                "agent id \"user\" is reserved".into(),
+            ));
+        }
         let tx = self.conn.transaction()?;
         let list_id = find_list(&tx, reg.key)?.map(|l| l.id);
         tx.execute(

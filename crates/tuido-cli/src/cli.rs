@@ -81,6 +81,43 @@ pub enum Command {
         #[command(subcommand)]
         action: Option<NotesCommand>,
     },
+    /// Shared resources (global): list them, or define, acquire, release, rm, log.
+    Resources {
+        #[command(subcommand)]
+        action: Option<ResourcesCommand>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ResourcesCommand {
+    /// Create a resource, or change its slots or description.
+    Define {
+        name: String,
+        /// How many can hold it at once (1 to 64).
+        #[arg(long)]
+        slots: Option<u32>,
+        /// What it is; an empty string clears it.
+        #[arg(long)]
+        description: Option<String>,
+    },
+    /// Take a slot as yourself, or queue for one.
+    Acquire {
+        name: String,
+        /// What you need it for, shown to others waiting.
+        #[arg(long)]
+        purpose: Option<String>,
+    },
+    /// Give back your hold (or leave the queue); --holder force-releases another's.
+    Release {
+        name: String,
+        /// The holder to release: an agent label or id.
+        #[arg(long)]
+        holder: Option<String>,
+    },
+    /// Delete a resource (refused while held).
+    Rm { name: String },
+    /// Recent resource activity, newest first.
+    Log,
 }
 
 #[derive(Debug, Subcommand)]
@@ -182,6 +219,58 @@ mod tests {
         assert!(matches!(c.command, Some(Command::Agents { all: true })));
         let c = Cli::try_parse_from(["tuido", "unclaim", "abc"]).unwrap();
         assert!(matches!(c.command, Some(Command::Unclaim { id }) if id == "abc"));
+    }
+
+    #[test]
+    fn parses_resources() {
+        let c = Cli::try_parse_from(["tuido", "resources"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::Resources { action: None })
+        ));
+        let c = Cli::try_parse_from([
+            "tuido",
+            "resources",
+            "define",
+            "pi",
+            "--slots",
+            "2",
+            "--description",
+            "the Pi",
+        ])
+        .unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::Resources {
+                action: Some(ResourcesCommand::Define { name, slots: Some(2), description: Some(_) })
+            }) if name == "pi"
+        ));
+        let c =
+            Cli::try_parse_from(["tuido", "resources", "acquire", "pi", "--purpose", "x"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::Resources {
+                action: Some(ResourcesCommand::Acquire {
+                    purpose: Some(_),
+                    ..
+                })
+            })
+        ));
+        let c =
+            Cli::try_parse_from(["tuido", "resources", "release", "pi", "--holder", "t1"]).unwrap();
+        assert!(matches!(
+            c.command,
+            Some(Command::Resources {
+                action: Some(ResourcesCommand::Release { holder: Some(h), .. })
+            }) if h == "t1"
+        ));
+        for sub in ["rm", "log"] {
+            let mut args = vec!["tuido", "resources", sub];
+            if sub == "rm" {
+                args.push("pi");
+            }
+            assert!(Cli::try_parse_from(args).is_ok(), "{sub}");
+        }
     }
 
     #[test]

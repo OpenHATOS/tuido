@@ -70,6 +70,12 @@ fn lists_tools_without_service() {
             .unwrap_or("")
             .contains("blocks")
     );
+    assert!(
+        init["result"]["instructions"]
+            .as_str()
+            .unwrap_or("")
+            .contains("acquire_resource it")
+    );
     send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
     send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
     let list = wait_for(2);
@@ -83,15 +89,19 @@ fn lists_tools_without_service() {
     assert_eq!(
         names,
         [
+            "acquire_resource",
             "add_blocker",
             "add_todo",
+            "define_resource",
             "delete_todo",
             "get_activity",
             "get_notes",
             "get_todo",
             "list_agents",
+            "list_resources",
             "list_todos",
             "move_todo",
+            "release_resource",
             "remove_blocker",
             "search_todos",
             "update_todo"
@@ -642,4 +652,68 @@ fn tool_call_recovers_when_the_service_forgot_the_agent() {
     );
     assert!(started["result"]["isError"] != true, "{started}");
     mcp.close();
+}
+
+fn last_text(reply: &Value) -> String {
+    reply["result"]["content"]
+        .as_array()
+        .and_then(|c| c.last())
+        .and_then(|c| c["text"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn acquire_queue_and_grant_between_two_mcp() {
+    let home = Home::new();
+    let mut a = Mcp::spawn(&home, "ta", None);
+    let mut b = Mcp::spawn(&home, "tb", None);
+    let defined = a.tool(
+        "define_resource",
+        serde_json::json!({"name": "pi", "description": "the Pi"}),
+    );
+    assert!(defined["result"]["isError"] != true, "{defined}");
+    let got = a.tool(
+        "acquire_resource",
+        serde_json::json!({"name": "pi", "purpose": "running smoke tests"}),
+    );
+    assert!(got["result"]["isError"] != true, "{got}");
+    let v: Value = serde_json::from_str(&text_of(&got)).unwrap();
+    assert_eq!(v, serde_json::json!({"held": true}), "{got}");
+
+    let queued = b.tool("acquire_resource", serde_json::json!({"name": "pi"}));
+    assert!(queued["result"]["isError"] != true, "{queued}");
+    let v: Value = serde_json::from_str(&text_of(&queued)).unwrap();
+    assert_eq!(v["queued"], 1, "{queued}");
+    let held_by = v["held_by"][0].as_str().unwrap();
+    assert!(held_by.contains("ta"), "{held_by}");
+    assert!(held_by.contains(": running smoke tests ("), "{held_by}");
+    assert!(
+        last_text(&queued).contains("you'll get a 'tuido:' notice when it's yours"),
+        "{queued}"
+    );
+
+    let listed = b.tool("list_resources", serde_json::json!({}));
+    let v: Value = serde_json::from_str(&text_of(&listed)).unwrap();
+    assert_eq!(v["resources"][0]["name"], "pi", "{listed}");
+    assert_eq!(v["resources"][0]["queue"].as_array().unwrap().len(), 1);
+
+    let released = a.tool("release_resource", serde_json::json!({"name": "pi"}));
+    assert!(released["result"]["isError"] != true, "{released}");
+    // B's next successful reply carries the grant.
+    let next = b.tool("list_resources", serde_json::json!({}));
+    assert!(
+        last_text(&next).ends_with("resource \"pi\" is yours now"),
+        "{next}"
+    );
+    let v: Value = serde_json::from_str(&text_of(&next)).unwrap();
+    assert!(
+        v["resources"][0]["held_by"][0]
+            .as_str()
+            .unwrap()
+            .contains("tb"),
+        "{next}"
+    );
+    a.close();
+    b.close();
 }

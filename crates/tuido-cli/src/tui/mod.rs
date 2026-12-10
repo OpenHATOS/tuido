@@ -61,6 +61,8 @@ enum Msg {
     Notes(String, Option<DateTime<Utc>>),
     /// The list's live agents, from `ListAgents`.
     Agents(Vec<tuido_core::model::Agent>),
+    /// Every shared resource, from `ListResources`.
+    Resources(Vec<tuido_core::model::Resource>),
     NotesSaved {
         body: String,
         updated_at: Option<DateTime<Utc>>,
@@ -230,6 +232,7 @@ pub async fn run(paths: Paths, config: Config, key: ListKey, restore: Restore) -
             },
             Msg::Redraw => {}
             Msg::Agents(agents) => app.set_agents(agents),
+            Msg::Resources(resources) => app.set_resources(resources),
             Msg::Snapshot(todos, activity) => app.set_snapshot(todos, activity),
             Msg::Connection(c) => app.connection = c,
             Msg::Error(e) => app.message = Some(e),
@@ -565,13 +568,16 @@ async fn sync(
             let _ = tx.send(Msg::Connection(Connection::Live));
             quiet_until = None;
             while let Some(ev) = events.next().await {
-                if let Event::Restarting = ev? {
-                    // The connection drops next; if the restart is deferred,
-                    // the usual reconnect follows.
-                    let _ = tx.send(Msg::Restart);
-                    continue;
+                match ev? {
+                    Event::Restarting => {
+                        // The connection drops next; if the restart is
+                        // deferred, the usual reconnect follows.
+                        let _ = tx.send(Msg::Restart);
+                    }
+                    // Global: only the strip needs refetching.
+                    Event::ResourcesChanged => send_resources(&mut client, &tx).await,
+                    _ => send_snapshot(&mut client, &key, &tx).await?,
                 }
-                send_snapshot(&mut client, &key, &tx).await?;
             }
             Ok(())
         }
@@ -642,7 +648,16 @@ async fn send_snapshot(
         _ => Vec::new(),
     };
     let _ = tx.send(Msg::Agents(agents));
+    send_resources(client, tx).await;
     Ok(())
+}
+
+/// Fetch the resources strip. An error reply (an old service, a failed
+/// call) leaves the previous strip in place.
+async fn send_resources(client: &mut ServiceClient, tx: &UnboundedSender<Msg>) {
+    if let Ok(Response::Resources { resources }) = client.call(USER, Request::ListResources).await {
+        let _ = tx.send(Msg::Resources(resources));
+    }
 }
 
 /// Run `action` inside a `tui_action` span, so the service request shares its trace.
@@ -701,6 +716,10 @@ async fn perform_inner(
         },
         Action::Delete { id } => Request::DeleteTodo { key, id },
         Action::Unclaim(id) => Request::Unclaim { key, id },
+        Action::ForceRelease { name, holder } => Request::ReleaseResource {
+            name,
+            holder: Some(holder),
+        },
         Action::AddBlocker {
             blocks,
             parent_id,

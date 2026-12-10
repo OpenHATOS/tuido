@@ -739,3 +739,81 @@ async fn agent_lifecycle_over_the_wire() {
         other => panic!("{other:?}"),
     }
 }
+
+async fn register_agent(c: &mut ServiceClient, id: &str) {
+    let reg = Request::RegisterAgent {
+        agent_id: id.into(),
+        key: key("main"),
+        pid: 1,
+        host_pid: std::process::id(),
+        hc_terminal: None,
+        idea_batch: None,
+    };
+    c.call_as("claude", Some(id), reg).await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_resource_by_agent_refused() {
+    let r = start().await;
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    register_agent(&mut c, "a1").await;
+    let define = Request::DefineResource {
+        name: "pi".into(),
+        slots: None,
+        description: None,
+    };
+    c.call_as("claude", Some("a1"), define).await.unwrap();
+    let del = || Request::DeleteResource { name: "pi".into() };
+    let e = c.call_as("claude", Some("a1"), del()).await.unwrap_err();
+    assert_eq!(code(e), ErrorCode::Invalid);
+    // The user can.
+    assert_eq!(c.call("user", del()).await.unwrap(), Response::Ok);
+    match c.call("user", Request::ListResources).await.unwrap() {
+        Response::Resources { resources } => assert!(resources.is_empty()),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn force_release_needs_user() {
+    let r = start().await;
+    let mut c = ServiceClient::connect(&r.paths).await.unwrap();
+    register_agent(&mut c, "a1").await;
+    register_agent(&mut c, "b1").await;
+    c.call(
+        "user",
+        Request::DefineResource {
+            name: "pi".into(),
+            slots: None,
+            description: None,
+        },
+    )
+    .await
+    .unwrap();
+    let acquire = Request::AcquireResource {
+        name: "pi".into(),
+        purpose: Some("smoke tests".into()),
+    };
+    c.call_as("claude", Some("a1"), acquire).await.unwrap();
+    let force = || Request::ReleaseResource {
+        name: "pi".into(),
+        holder: Some("a1".into()),
+    };
+    // Another agent can't release a1's hold.
+    let e = c.call_as("claude", Some("b1"), force()).await.unwrap_err();
+    assert_eq!(code(e), ErrorCode::Invalid);
+    let holders = |r: Response| match r {
+        Response::Resources { resources } => resources[0].holders.len(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        holders(c.call("user", Request::ListResources).await.unwrap()),
+        1
+    );
+    // The user can.
+    assert_eq!(c.call("user", force()).await.unwrap(), Response::Ok);
+    assert_eq!(
+        holders(c.call("user", Request::ListResources).await.unwrap()),
+        0
+    );
+}
